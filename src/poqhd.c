@@ -1,0 +1,320 @@
+/*
+ * PoqHD - runtime patches for 秦殇 (Prince of Qin, Steam build 8087562).
+ *
+ * Poq.exe is wrapped by SteamStub, so its code section is only decrypted once
+ * the game is running. Patches are therefore applied in memory on the first
+ * DirectDrawCreate call instead of on disk.
+ */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "core.h"
+#include "poqhd.h"
+
+POQHD_CONFIG g_poqhd;
+
+static FILE* g_log;
+static BOOL g_applied;
+static BOOL g_applied_poq;   /* running inside Poq.exe */
+
+static void poqhd_patch_dialogs();
+static void poqhd_block_crash_upload();
+
+void poqhd_log(const char* fmt, ...)
+{
+    if (!g_log)
+        return;
+
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(g_log, fmt, args);
+    va_end(args);
+    fflush(g_log);
+}
+
+typedef struct
+{
+    DWORD rva;      /* address of the instruction */
+    BYTE prefix[6]; /* opcode + modrm + disp32 that must match */
+    DWORD orig;     /* original imm32 */
+    DWORD* value;   /* replacement */
+} IMM_PATCH;
+
+/*
+ * Screen mode switch (two copies: 0x48D20 initial mode set, 0x4A7A0 mode change).
+ * In-game mode = 显示模式 + 6; mode 8 is 1920x1080 fullscreen / 1705x960 windowed.
+ *   mov dword ptr [ebx+228h], imm32   ; width
+ *   mov dword ptr [ebx+22Ch], imm32   ; height
+ */
+static BOOL poqhd_patch_imms(BYTE* base, IMM_PATCH* p, int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        BYTE* ins = base + p[i].rva;
+
+        if (memcmp(ins, p[i].prefix, 6) != 0 || *(DWORD*)(ins + 6) != p[i].orig)
+        {
+            poqhd_log("signature mismatch at rva %08X, unsupported Poq.exe build\n", (unsigned)p[i].rva);
+            return FALSE;
+        }
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        BYTE* ins = base + p[i].rva;
+        DWORD old_protect;
+
+        VirtualProtect(ins + 6, 4, PAGE_EXECUTE_READWRITE, &old_protect);
+        *(DWORD*)(ins + 6) = *p[i].value;
+        VirtualProtect(ins + 6, 4, old_protect, &old_protect);
+        poqhd_log("rva %08X: %u -> %u\n", (unsigned)p[i].rva, (unsigned)p[i].orig, (unsigned)*p[i].value);
+    }
+
+    return TRUE;
+}
+
+static void poqhd_load_config()
+{
+    char* ini = g_config.ini_path;
+
+    g_poqhd.width = GetPrivateProfileIntA("PoqHD", "width", 0, ini);
+    g_poqhd.height = GetPrivateProfileIntA("PoqHD", "height", 0, ini);
+    g_poqhd.ambient = GetPrivateProfileIntA("PoqHD", "ambient", 1, ini);
+    g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
+    g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
+    g_poqhd.music_stream = GetPrivateProfileIntA("PoqHD", "music_stream", 1, ini);
+    g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 0, ini);
+    g_poqhd.skip_intro = GetPrivateProfileIntA("PoqHD", "skip_intro", 0, ini);
+    g_poqhd.fps = GetPrivateProfileIntA("PoqHD", "fps", 0, ini);
+    g_poqhd.light_smooth = GetPrivateProfileIntA("PoqHD", "light_smooth", 2, ini);
+    g_poqhd.filter_stretch = GetPrivateProfileIntA("PoqHD", "filter_stretch", 1, ini);
+    g_poqhd.video_mp4 = GetPrivateProfileIntA("PoqHD", "video_mp4", 1, ini);
+    g_poqhd.weather_hd = GetPrivateProfileIntA("PoqHD", "weather_hd", 1, ini);
+    g_poqhd.effect_glow = GetPrivateProfileIntA("PoqHD", "effect_glow", 1, ini);
+    g_poqhd.frame_pacing = GetPrivateProfileIntA("PoqHD", "frame_pacing", 0, ini);
+
+    if (g_poqhd.frame_pacing < 0 || g_poqhd.frame_pacing > 2)
+        g_poqhd.frame_pacing = 0;
+    g_poqhd.text_weight = GetPrivateProfileIntA("PoqHD", "text_weight", FW_NORMAL, ini);
+
+    char buf[64];
+    GetPrivateProfileStringA("PoqHD", "text_font", "Microsoft YaHei", buf, sizeof(buf), ini);
+    MultiByteToWideChar(CP_UTF8, 0, buf, -1, g_poqhd.text_font, 64);
+
+    GetPrivateProfileStringA("PoqHD", "text_scale", "1.0", buf, sizeof(buf), ini);
+    g_poqhd.text_scale = (float)atof(buf);
+
+    if (g_poqhd.text_scale < 0.5f || g_poqhd.text_scale > 2.0f)
+        g_poqhd.text_scale = 1.0f;
+
+    GetPrivateProfileStringA("PoqHD", "ui_scale", "1.0", buf, sizeof(buf), ini);
+    g_poqhd.ui_scale = (float)atof(buf);
+
+    if (g_poqhd.ui_scale > 3.0f)
+        g_poqhd.ui_scale = 3.0f;
+}
+
+void poqhd_init()
+{
+    if (g_applied)
+        return;
+
+    g_applied = TRUE;
+
+    if (_strcmpi(g_config.process_file_name, "poq") != 0)
+        return;
+
+    g_applied_poq = TRUE;
+
+    char path[MAX_PATH];
+    _snprintf(path, sizeof(path) - 1, "%spoqhd.log", g_config.game_path);
+    g_log = fopen(path, "w");
+
+    poqhd_load_config();
+    poqhd_log("PoqHD: width=%d height=%d ambient=%d\n", g_poqhd.width, g_poqhd.height, g_poqhd.ambient);
+
+    BYTE* base = (BYTE*)GetModuleHandleA(NULL);
+
+    poqhd_log("locale: ANSI code page %u, %s\n", GetACP(),
+        poqhd_locale_active() ? "game text converted as GBK" : "already GBK, nothing to do");
+
+    poqhd_text_init();
+    poqhd_ui_init();
+    poqhd_video_init();
+    poqhd_audio_init();
+    poqhd_light_init();
+    poqhd_fix_init();
+    poqhd_pacing_init();
+    poqhd_weather_init();
+    poqhd_glow_init();
+    poqhd_laa_init();
+    poqhd_memlog_init();
+    poqhd_patch_dialogs();
+    poqhd_block_crash_upload();
+
+    if (g_poqhd.width > 0 && g_poqhd.height > 0)
+    {
+        static const BYTE w228[6] = { 0xC7, 0x83, 0x28, 0x02, 0x00, 0x00 };
+        static const BYTE h22c[6] = { 0xC7, 0x83, 0x2C, 0x02, 0x00, 0x00 };
+        DWORD* w = (DWORD*)&g_poqhd.width;
+        DWORD* h = (DWORD*)&g_poqhd.height;
+
+        IMM_PATCH res[] = {
+            { 0x48E8C, {0}, 1920, w }, { 0x48E96, {0}, 1080, h },
+            { 0x4A8CA, {0}, 1920, w }, { 0x4A8D4, {0}, 1080, h },
+            { 0x48E76, {0}, 1705, w }, { 0x48E80, {0}, 960, h },
+            { 0x4A8B4, {0}, 1705, w }, { 0x4A8BE, {0}, 960, h },
+        };
+
+        for (int i = 0; i < (int)(sizeof(res) / sizeof(res[0])); i++)
+            memcpy(res[i].prefix, (i % 2) ? h22c : w228, 6);
+
+        if (poqhd_patch_imms(base, res, sizeof(res) / sizeof(res[0])))
+            poqhd_log("in-game resolution patched to %dx%d\n", g_poqhd.width, g_poqhd.height);
+    }
+}
+
+/*
+ * Some prompts (e.g. "save will be overwritten") are real Win32 dialogs created
+ * through MFC, drawn by Windows on top of the game at their 96 DPI pixel size,
+ * which is tiny on a high DPI screen since cnc-ddraw makes the process DPI
+ * aware. Popup dialogs are created DPI unaware with GDI scaling instead, so
+ * Windows scales them to the monitor DPI and still renders their text sharply.
+ */
+typedef HWND(WINAPI* CREATEDIALOGINDIRECTPARAMWPROC)(HINSTANCE, LPCDLGTEMPLATEW, HWND, DLGPROC, LPARAM);
+typedef HWND(WINAPI* CREATEDIALOGINDIRECTPARAMAPROC)(HINSTANCE, LPCDLGTEMPLATEA, HWND, DLGPROC, LPARAM);
+typedef DPI_AWARENESS_CONTEXT(WINAPI* SETTHREADDPIAWARENESSCONTEXTPROC)(DPI_AWARENESS_CONTEXT);
+
+static CREATEDIALOGINDIRECTPARAMWPROC g_create_dialog_w;
+static CREATEDIALOGINDIRECTPARAMAPROC g_create_dialog_a;
+static SETTHREADDPIAWARENESSCONTEXTPROC g_set_thread_dpi;
+
+static BOOL poqhd_dialog_is_popup(const void* tmpl)
+{
+    if (!tmpl)
+        return FALSE;
+
+    /* DLGTEMPLATEEX starts with dlgVer = 1, signature = 0xFFFF; its style is at +12 */
+    const WORD* w = tmpl;
+    DWORD style = (w[0] == 1 && w[1] == 0xFFFF) ? *(const DWORD*)((const BYTE*)tmpl + 12) : ((const DLGTEMPLATE*)tmpl)->style;
+
+    return !(style & WS_CHILD);
+}
+
+static HWND WINAPI poqhd_CreateDialogIndirectParamW(HINSTANCE inst, LPCDLGTEMPLATEW tmpl, HWND parent, DLGPROC proc, LPARAM param)
+{
+    if (!g_set_thread_dpi || !poqhd_dialog_is_popup(tmpl))
+        return g_create_dialog_w(inst, tmpl, parent, proc, param);
+
+    DPI_AWARENESS_CONTEXT prev = g_set_thread_dpi(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
+    HWND hwnd = g_create_dialog_w(inst, tmpl, parent, proc, param);
+    g_set_thread_dpi(prev);
+    return hwnd;
+}
+
+static HWND WINAPI poqhd_CreateDialogIndirectParamA(HINSTANCE inst, LPCDLGTEMPLATEA tmpl, HWND parent, DLGPROC proc, LPARAM param)
+{
+    if (!g_set_thread_dpi || !poqhd_dialog_is_popup(tmpl))
+        return g_create_dialog_a(inst, tmpl, parent, proc, param);
+
+    DPI_AWARENESS_CONTEXT prev = g_set_thread_dpi(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
+    HWND hwnd = g_create_dialog_a(inst, tmpl, parent, proc, param);
+    g_set_thread_dpi(prev);
+    return hwnd;
+}
+
+/* replaces a module's import of dll!func, returns the previous target */
+static void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* hook)
+{
+    BYTE* base = (BYTE*)mod;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+
+    if (!dir->VirtualAddress)
+        return NULL;
+
+    for (IMAGE_IMPORT_DESCRIPTOR* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir->VirtualAddress); d->Name; d++)
+    {
+        if (_strcmpi((char*)(base + d->Name), dll) != 0 || !d->OriginalFirstThunk)
+            continue;
+
+        IMAGE_THUNK_DATA* names = (IMAGE_THUNK_DATA*)(base + d->OriginalFirstThunk);
+        IMAGE_THUNK_DATA* iat = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
+
+        for (; names->u1.AddressOfData; names++, iat++)
+        {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+                continue;
+
+            IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
+
+            if (strcmp((char*)ibn->Name, func) == 0)
+            {
+                void* prev = (void*)iat->u1.Function;
+                DWORD old_protect;
+
+                VirtualProtect(&iat->u1.Function, 4, PAGE_READWRITE, &old_protect);
+                iat->u1.Function = (DWORD)hook;
+                VirtualProtect(&iat->u1.Function, 4, old_protect, &old_protect);
+                return prev;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+static void poqhd_patch_dialogs()
+{
+    HMODULE mfc = GetModuleHandleA("mfc140.dll");
+    g_set_thread_dpi = (SETTHREADDPIAWARENESSCONTEXTPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "SetThreadDpiAwarenessContext");
+
+    if (!mfc || !g_set_thread_dpi)
+        return;
+
+    g_create_dialog_w = poqhd_patch_import(mfc, "USER32.dll", "CreateDialogIndirectParamW", (void*)poqhd_CreateDialogIndirectParamW);
+    g_create_dialog_a = poqhd_patch_import(mfc, "USER32.dll", "CreateDialogIndirectParamA", (void*)poqhd_CreateDialogIndirectParamA);
+
+    if (!g_create_dialog_a)
+        g_create_dialog_a = (CREATEDIALOGINDIRECTPARAMAPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "CreateDialogIndirectParamA");
+
+    poqhd_log("dialogs: DPI scaled popups (A %s, W %s)\n", g_create_dialog_a ? "ok" : "-", g_create_dialog_w ? "ok" : "-");
+}
+
+/*
+ * The game's BugTrap crash handler (0xAF1FB0) saves a dump locally and then
+ * uploads it by FTP to a hard-coded server with credentials from Game.ini.
+ * InternetOpenA is only used there; failing it skips the upload (the handler
+ * checks the handle and cleans up), the local dump is still written.
+ */
+static void* WINAPI poqhd_InternetOpenA(LPCSTR agent, DWORD access, LPCSTR proxy, LPCSTR bypass, DWORD flags)
+{
+    poqhd_log("crash report upload blocked\n");
+    SetLastError(ERROR_ACCESS_DENIED);
+    return NULL;
+}
+
+static void poqhd_block_crash_upload()
+{
+    void** slot = (void**)((BYTE*)GetModuleHandleA(NULL) + 0x557D74);   /* POQ.exe import of WININET!InternetOpenA */
+    HMODULE wininet = GetModuleHandleA("wininet.dll");
+    void* real = wininet ? (void*)GetProcAddress(wininet, "InternetOpenA") : NULL;
+    DWORD old_protect;
+
+    if (!real || *slot != real)
+    {
+        poqhd_log("crash upload: import mismatch, not blocked\n");
+        return;
+    }
+
+    VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
+    *slot = (void*)poqhd_InternetOpenA;
+    VirtualProtect(slot, 4, old_protect, &old_protect);
+    poqhd_log("crash upload: blocked (local dumps kept)\n");
+}
+
+HMODULE poqhd_gfx_module()
+{
+    return GetModuleHandleA("Gfx3D.dll");
+}

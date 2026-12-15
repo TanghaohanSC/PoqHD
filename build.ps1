@@ -1,0 +1,31 @@
+# Builds the PoqHD DirectDraw layer (ddraw.dll) with llvm-mingw.
+$ErrorActionPreference = 'Stop'
+$p   = Split-Path -Parent $MyInvocation.MyCommand.Path
+# llvm-mingw (https://github.com/mstorsjo/llvm-mingw): on PATH, or unpacked into ..\toolchain
+$cc = (Get-Command i686-w64-mingw32-gcc -ErrorAction SilentlyContinue).Source
+if (-not $cc) {
+    $bin = (Get-ChildItem "$p\..\toolchain\*\bin" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    if (-not $bin) { throw 'llvm-mingw not found: put its bin folder on PATH or unpack it into ..\toolchain' }
+    $cc = "$bin\i686-w64-mingw32-gcc.exe"
+}
+$obj = "$p\obj"
+New-Item -ItemType Directory -Force $obj | Out-Null
+
+$cflags = @("-I$p\inc", '-O2', '-Wall', '-std=gnu99', '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-unknown-pragmas',
+    '-Wno-int-to-pointer-cast', '-Wno-pointer-to-int-cast', '-Wno-incompatible-pointer-types', '-Wno-incompatible-function-pointer-types')
+$objs = @()
+$fail = $false
+foreach ($c in Get-ChildItem "$p\src" -Filter *.c) {
+    $o = "$obj\$($c.BaseName).o"
+    $objs += $o
+    if (-not (Test-Path $o) -or (Get-Item $o).LastWriteTime -lt $c.LastWriteTime -or
+        (Get-ChildItem "$p\inc" | Where-Object { $_.LastWriteTime -gt (Get-Item $o).LastWriteTime })) {
+        $out = & $cc @cflags -c $c.FullName -o $o 2>&1
+        if ($LASTEXITCODE -ne 0) { $fail = $true; Remove-Item $o -ErrorAction SilentlyContinue }
+        $out | Where-Object { "$_" -match 'error|warning' } | ForEach-Object { "$_" }
+    }
+}
+if ($fail) { throw 'compile failed' }
+& $cc '-Wl,--enable-stdcall-fixup' -s -static -shared -o "$p\ddraw.dll" @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid 2>&1
+if ($LASTEXITCODE -ne 0) { throw 'link failed' }
+Get-Item "$p\ddraw.dll" | Select-Object Name, Length, LastWriteTime

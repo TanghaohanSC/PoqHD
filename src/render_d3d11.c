@@ -1,0 +1,1677 @@
+/*
+ * PoqHD Direct3D 11 renderer.
+ *
+ * Presents through a DXGI flip-model swap chain, which lets a borderless
+ * full screen window bypass the compositor (independent flip) the way an
+ * exclusive mode used to, without its mode switches and alt-tab problems.
+ *
+ * Every frame is composed from:
+ *   - the blurred ambient fill behind letterbox bars (800x600 menus),
+ *   - the game frame (16 bit primary), upscaled with a cubic filter and
+ *     optionally debanded (smooths the 565 steps of the engine's lighting),
+ *   - the vector text overlay of the screen text,
+ *   - the UI windows, their vector text and the cursor (poqhd_ui.c).
+ */
+#define COBJMACROS
+#include <windows.h>
+#include <initguid.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <stdio.h>
+#include <time.h>
+#include "render_d3d11.h"
+#include "lodepng.h"
+#include "core.h"
+#include "poqhd.h"
+
+#define MAX_LAYERS POQHD_MAX_UI_LAYERS
+
+/* IDXGISwapChain2 (dxgi1_3.h, not in this SDK): the two methods used, by vtable slot */
+#define DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT 64
+DEFINE_GUID(IID_IDXGISwapChain2_, 0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
+typedef HRESULT(STDMETHODCALLTYPE* SETMAXFRAMELATENCYPROC)(void* This, UINT latency);
+typedef HANDLE(STDMETHODCALLTYPE* GETFRAMELATENCYOBJECTPROC)(void* This);
+#define SWAPCHAIN2_SET_MAX_FRAME_LATENCY 31
+#define SWAPCHAIN2_GET_FRAME_LATENCY_OBJECT 33
+
+/* tearing support for variable refresh displays (dxgi1_5.h): IDXGIFactory5::CheckFeatureSupport */
+DEFINE_GUID(IID_IDXGIFactory5_, 0x7632e1f5, 0xee65, 0x4dca, 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d);
+typedef HRESULT(STDMETHODCALLTYPE* CHECKFEATURESUPPORTPROC)(void* This, int feature, void* data, UINT size);
+#define FACTORY5_CHECK_FEATURE_SUPPORT 28
+#define DXGI_FEATURE_PRESENT_ALLOW_TEARING_ 0
+#define DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING_ 2048
+#define DXGI_PRESENT_ALLOW_TEARING_ 0x200
+
+typedef struct
+{
+    float dst[4];       /* x0, y0, x1, y1 in NDC */
+    float uv[4];        /* u0, v0, u1, v1 */
+    float p0[4];
+    float p1[4];
+} D3D11CONSTANTS;
+
+typedef struct
+{
+    ID3D11Texture2D* tex;
+    ID3D11ShaderResourceView* srv;
+    int w, h;
+} D3D11TEX;
+
+typedef struct
+{
+    HMODULE d3d11_dll;
+    HWND hwnd;
+    ID3D11Device* device;
+    ID3D11DeviceContext* ctx;
+    IDXGISwapChain1* swapchain;
+    HANDLE frame_wait;              /* signalled when the swap chain can take a frame without blocking */
+    UINT sc_flags;                  /* swap chain flags, ResizeBuffers needs the same */
+    BOOL tearing;                   /* frames can be presented immediately (variable refresh) */
+    ID3D11RenderTargetView* rtv;
+    int bb_w, bb_h;
+
+    ID3D11VertexShader* vs;
+    ID3D11PixelShader* ps_copy;
+    ID3D11PixelShader* ps_world;
+    ID3D11PixelShader* ps_ambient;
+    ID3D11PixelShader* ps_light;
+    ID3D11PixelShader* ps_solid;
+    ID3D11BlendState* blend_mul;        /* dst * src colour: window background darkening */
+    ID3D11Buffer* cb;
+    ID3D11SamplerState* point;
+    ID3D11SamplerState* linear;
+    ID3D11BlendState* blend;
+    ID3D11RasterizerState* raster;
+
+    D3D11TEX frame;                 /* the game's primary surface, dynamic */
+
+    /* GPU light: unlit colour | light << 16 per pixel, and the lit frame at full precision */
+    D3D11TEX gl;
+    BOOL gl_on;
+    ID3D11Texture2D* lit_tex;
+    ID3D11ShaderResourceView* lit_srv;
+    ID3D11RenderTargetView* lit_rtv;
+    ID3D11Buffer* cb_k;    DXGI_FORMAT frame_fmt;
+    BOOL frame_565;                 /* the GPU samples B5G6R5 directly */
+    WORD* frame_cpu;                /* 16 bit copy when it can not */
+    int frame_bpp;
+
+    D3D11TEX text;                  /* screen text overlay, backbuffer size */
+
+    D3D11TEX ui[MAX_LAYERS];
+    void* ui_key[MAX_LAYERS];
+    DWORD ui_serial[MAX_LAYERS];
+    D3D11TEX ui_text[MAX_LAYERS];
+    DWORD ui_text_serial[MAX_LAYERS];
+
+    D3D11TEX cursor;
+    DWORD cursor_serial;
+
+    D3D11TEX fps;                   /* frame rate counter */
+    DWORD fps_serial;
+    D3D11TEX menu;                  /* settings overlay */
+    DWORD menu_serial;
+    D3D11TEX video;                 /* Media Foundation video frame, dynamic */
+    DWORD video_serial;
+
+    /* weather particles */
+    ID3D11VertexShader* vs_particle;
+    ID3D11PixelShader* ps_particle;
+    ID3D11Buffer* particles;
+    ID3D11ShaderResourceView* particles_srv;
+    POQHD_PARTICLE* particle_copy;
+
+    DWORD* scratch;
+    size_t scratch_size;
+
+    float frame_no;
+    LONG screenshot;
+} D3D11RENDERER;
+
+static D3D11RENDERER g_d3d11;
+
+/* ID3DBlob, declared here to avoid depending on d3dcompiler headers */
+typedef struct D3DBLOB D3DBLOB;
+typedef struct D3DBLOBVTBL
+{
+    HRESULT(WINAPI* QueryInterface)(D3DBLOB*, REFIID, void**);
+    ULONG(WINAPI* AddRef)(D3DBLOB*);
+    ULONG(WINAPI* Release)(D3DBLOB*);
+    LPVOID(WINAPI* GetBufferPointer)(D3DBLOB*);
+    SIZE_T(WINAPI* GetBufferSize)(D3DBLOB*);
+} D3DBLOBVTBL;
+struct D3DBLOB { D3DBLOBVTBL* lpVtbl; };
+
+typedef HRESULT(WINAPI* D3DCOMPILEPROC)(
+    LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT, D3DBLOB**, D3DBLOB**);
+
+typedef HRESULT(WINAPI* D3D11CREATEDEVICEPROC)(
+    IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+    ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+
+static const char SHADERS_HLSL[] =
+    "Texture2D t0 : register(t0);\n"
+    "SamplerState s0 : register(s0);\n"
+    "cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; };\n"
+    "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "\n"
+    "VO vs_main(uint id : SV_VertexID)\n"
+    "{\n"
+    "    float2 t = float2(id & 1, id >> 1);\n"
+    "    VO o;\n"
+    "    o.pos = float4(lerp(dst.xy, dst.zw, t), 0, 1);\n"
+    "    o.uv = lerp(uvr.xy, uvr.zw, t);\n"
+    "    return o;\n"
+    "}\n"
+    "\n"
+    "float4 ps_copy(VO i) : SV_Target { return t0.Sample(s0, i.uv); }\n"
+    "float4 ps_solid(VO i) : SV_Target { return p0; }\n"
+    "\n"
+    /*
+     * GPU light: pixels the engine's light pass wrote (and nothing else drew
+     * over) come as unlit 565 colour + light (level * 256); they are lit here
+     * with the per level factors, interpolated, at full precision. Below
+     * factor 1 half a 565 step is taken off like the CPU pass, so both agree
+     * on brightness. Everything else is the frame as it is.
+     */
+    "Texture2D<uint> t1 : register(t1);\n"
+    "cbuffer ck : register(b1) { float4 K[18]; };\n"
+    "float4 ps_light(VO i) : SV_Target\n"
+    "{\n"
+    "    int3 p = int3(i.pos.xy, 0);\n"
+    "    float3 c = t0.Load(p).rgb;\n"
+    "    uint e = t1.Load(p);\n"
+    "    uint lv = e >> 16;\n"
+    "    if (lv != 0xFFFF)\n"
+    "    {\n"
+    "        uint u = e & 0xFFFF;\n"
+    "        float3 v = float3((u >> 11) & 31, (u >> 5) & 63, u & 31);\n"
+    "        float lf = lv / 256.0;\n"
+    "        int l = min((int)lf, 16);\n"
+    "        float3 k = lerp(K[l].rgb, K[l + 1].rgb, saturate(lf - l));\n"
+    "        float3 o = v * k - (k < 0.9999 ? 0.5 : 0.0);\n"
+    "        c = saturate(o / float3(31, 63, 31));\n"
+    "    }\n"
+    "    return float4(c, 1);\n"
+    "}\n"
+    "\n"
+    "float3 fetch(float2 uv) { return t0.SampleLevel(s0, uv, 0).rgb; }\n"
+    "\n"
+    /* Catmull-Rom in 9 bilinear taps; p1 = size, 1/size */
+    "float3 cubic(float2 uv)\n"
+    "{\n"
+    "    float2 sp = uv * p1.xy;\n"
+    "    float2 tc = floor(sp - 0.5) + 0.5;\n"
+    "    float2 f = sp - tc;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 a = (tc - 1.0) * p1.zw, b = (tc + w2 / w12) * p1.zw, c = (tc + 2.0) * p1.zw;\n"
+    "    float3 r =\n"
+    "        (fetch(float2(a.x, a.y)) * w0.x + fetch(float2(b.x, a.y)) * w12.x + fetch(float2(c.x, a.y)) * w3.x) * w0.y +\n"
+    "        (fetch(float2(a.x, b.y)) * w0.x + fetch(float2(b.x, b.y)) * w12.x + fetch(float2(c.x, b.y)) * w3.x) * w12.y +\n"
+    "        (fetch(float2(a.x, c.y)) * w0.x + fetch(float2(b.x, c.y)) * w12.x + fetch(float2(c.x, c.y)) * w3.x) * w3.y;\n"
+    "    return saturate(r);\n"
+    "}\n"
+    "\n"
+    "float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }\n"
+    "\n"
+    /* Lanczos 2: 4x4 texels, sinc(x) sinc(x / 2) weights */
+    "float2 lz(float2 x)\n"
+    "{\n"
+    "    x = abs(x) * 3.14159265 + 1e-5;\n"
+    "    return x >= 6.2831853 ? 0 : sin(x) * sin(x * 0.5) / (x * x * 0.5);\n"
+    "}\n"
+    "float3 lanczos(float2 uv)\n"
+    "{\n"
+    "    float2 sp = uv * p1.xy - 0.5;\n"
+    "    float2 b = floor(sp), f = sp - b;\n"
+    "    int2 mx = int2(p1.xy) - 1;\n"
+    "    float3 acc = 0; float ws = 0;\n"
+    "    [unroll] for (int j = -1; j <= 2; j++)\n"
+    "    [unroll] for (int i = -1; i <= 2; i++)\n"
+    "    {\n"
+    "        float2 w2 = lz(float2(i, j) - f);\n"
+    "        float w = w2.x * w2.y;\n"
+    "        acc += t0.Load(int3(clamp(int2(b) + int2(i, j), 0, mx), 0)).rgb * w; ws += w;\n"
+    "    }\n"
+    "    return saturate(acc / ws);\n"
+    "}\n"    "\n"
+    /*
+     * p0.x = filter (0 nearest, 1 bilinear, 2 cubic), p0.y = deband radius
+     * in source pixels (0 off), p0.z = frame number (dither seed).
+     * Deband: neighbours at two radii that differ from the pixel by at most
+     * about one 565 step are averaged in, real edges are left alone.
+     */
+    "float4 ps_world(VO i) : SV_Target\n"
+    "{\n"
+    "    float3 c;\n"
+    "    if (p0.x < 0.5) c = t0.Load(int3(min(int2(i.uv * p1.xy), int2(p1.xy) - 1), 0)).rgb;\n"
+    "    else if (p0.x < 1.5) c = fetch(i.uv);\n"
+    "    else if (p0.x < 2.5) c = cubic(i.uv);\n"
+    "    else c = lanczos(i.uv);\n"
+    "    if (p0.y > 0)\n"
+    "    {\n"
+    "        const float3 thr = float3(1.25 / 31.0, 1.25 / 63.0, 1.25 / 31.0);\n"
+    "        float a = hash(i.pos.xy) * 6.2831853;\n"
+    "        float3 sum = c; float n = 1;\n"
+    "        [unroll] for (int k = 0; k < 8; k++)\n"
+    "        {\n"
+    "            float r = (k < 4 ? 0.4 : 1.0) * p0.y;\n"
+    "            float ang = a + k * 1.5707963 + (k < 4 ? 0.0 : 0.7853982);\n"
+    "            float3 s = fetch(i.uv + float2(cos(ang), sin(ang)) * r * p1.zw);\n"
+    "            if (all(abs(s - c) <= thr)) { sum += s; n += 1; }\n"
+    "        }\n"
+    "        c = sum / n + (hash(i.pos.xy + p0.z) - 0.5) / 255.0;\n"
+    "    }\n"
+    "    return float4(c, 1);\n"
+    "}\n"
+    "\n"
+    /* blurred, darkened frame behind letterbox bars; p0.xy = tap spacing in uv */
+    "float4 ps_ambient(VO i) : SV_Target\n"
+    "{\n"
+    "    float3 acc = 0; float wsum = 0;\n"
+    "    [unroll] for (int y = -3; y <= 3; y++)\n"
+    "    [unroll] for (int x = -3; x <= 3; x++)\n"
+    "    {\n"
+    "        float w = exp(-(x * x + y * y) / 12.0);\n"
+    "        acc += fetch(i.uv + float2(x, y) * p0.xy) * w; wsum += w;\n"
+    "    }\n"
+    "    return float4(acc / wsum * 0.65, 1);\n"
+    "}\n"
+    "\n"
+    /*
+     * Weather particles, 3 float4 each: tail.xy head.xy | width kind | rgba.
+     * dst.xy = scale, dst.zw = offset from logical to backbuffer pixels,
+     * p0.xy = backbuffer size. Six vertices per particle, no vertex buffer.
+     * Rain: a quad along tail -> head, uv.x across (-1..1), uv.y along (0..1).
+     * Snow: a square around head, uv in -1..1.
+     */
+    "Buffer<float4> pbuf : register(t2);\n"
+    "struct PO { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; float kind : TEXCOORD1; };\n"
+    "PO vs_particle(uint id : SV_VertexID)\n"
+    "{\n"
+    "    uint i = id / 6, c = id % 6;\n"
+    "    uint k = c < 3 ? c : (c == 3 ? 2 : (c == 4 ? 1 : 3));\n"
+    "    float4 a = pbuf.Load(i * 3), b = pbuf.Load(i * 3 + 1), col = pbuf.Load(i * 3 + 2);\n"
+    "    float2 t = a.xy * dst.xy + dst.zw, h = a.zw * dst.xy + dst.zw;\n"
+    "    float w = b.x * dst.x;\n"
+    "    float side = (k & 1) ? 1.0 : -1.0, along = (k >> 1) ? 1.0 : 0.0;\n"
+    "    float2 p, uv;\n"
+    "    if (b.y > 0.5)\n"
+    "    {\n"
+    "        uv = float2(side, along * 2 - 1);\n"
+    "        p = h + uv * w;\n"
+    "    }\n"
+    "    else\n"
+    "    {\n"
+    "        float2 d = h - t; float len = length(d);\n"
+    "        float2 dir = len > 0.001 ? d / len : float2(0, 1);\n"
+    "        float2 n = float2(-dir.y, dir.x);\n"
+    "        float hw = max(w * 0.5, 0.75);\n"
+    "        p = lerp(t - dir * hw, h + dir * hw, along) + n * side * (hw + 0.75);\n"
+    "        uv = float2(side, along);\n"
+    "    }\n"
+    "    PO o;\n"
+    "    o.pos = float4(p.x / p0.x * 2 - 1, 1 - p.y / p0.y * 2, 0, 1);\n"
+    "    o.uv = uv; o.col = col; o.kind = b.y;\n"
+    "    return o;\n"
+    "}\n"
+    "float4 ps_particle(PO i) : SV_Target\n"
+    "{\n"
+    "    float a;\n"
+    "    if (i.kind > 0.5) { a = saturate(1 - length(i.uv)); a = a * a * (3 - 2 * a); }\n"
+    "    else { float x = saturate(1 - abs(i.uv.x)); a = x * x * (3 - 2 * x) * i.uv.y * i.uv.y; }\n"
+    "    a *= i.col.a;\n"
+    "    return float4(i.col.rgb * a, a);\n"
+    "}\n";
+
+#define SAFE_RELEASE(type, p) do { if (p) { type##_Release(p); (p) = NULL; } } while (0)
+
+static void d3d11_tex_free(D3D11TEX* t)
+{
+    SAFE_RELEASE(ID3D11ShaderResourceView, t->srv);
+    SAFE_RELEASE(ID3D11Texture2D, t->tex);
+    t->w = t->h = 0;
+}
+
+static BOOL d3d11_tex_alloc(D3D11TEX* t, int w, int h, DXGI_FORMAT fmt, BOOL dynamic)
+{
+    if (t->tex && t->w == w && t->h == h)
+        return TRUE;
+
+    d3d11_tex_free(t);
+
+    if (w <= 0 || h <= 0)
+        return FALSE;
+
+    D3D11_TEXTURE2D_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = fmt;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = dynamic ? D3D11_CPU_ACCESS_WRITE : 0;
+
+    if (FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &t->tex)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)t->tex, NULL, &t->srv)))
+    {
+        d3d11_tex_free(t);
+        return FALSE;
+    }
+
+    t->w = w;
+    t->h = h;
+    return TRUE;
+}
+
+static DWORD* d3d11_scratch(size_t pixels)
+{
+    if (g_d3d11.scratch_size < pixels)
+    {
+        free(g_d3d11.scratch);
+        g_d3d11.scratch = malloc(pixels * 4);
+        g_d3d11.scratch_size = g_d3d11.scratch ? pixels : 0;
+    }
+
+    return g_d3d11.scratch;
+}
+
+BOOL d3d11_is_available()
+{
+    HMODULE dll = real_LoadLibraryA("d3d11.dll");
+    HMODULE dxgi = real_LoadLibraryA("dxgi.dll");
+
+    /* CreateDXGIFactory2 (Windows 8.1+) as a proxy for flip-model support */
+    return dll && dxgi &&
+        real_GetProcAddress(dll, "D3D11CreateDevice") &&
+        real_GetProcAddress(dxgi, "CreateDXGIFactory2");
+}
+
+static BOOL d3d11_compile(D3DCOMPILEPROC compile, const char* entry, const char* target, D3DBLOB** code)
+{
+    D3DBLOB* errors = NULL;
+
+    HRESULT hr = compile(
+        SHADERS_HLSL, sizeof(SHADERS_HLSL) - 1, "poqhd", NULL, NULL, entry, target, 1 << 15 /* optimization level 3 */,
+        0, code, &errors);
+
+    if (FAILED(hr) || !*code)
+    {
+        poqhd_log("d3d11: compiling %s failed %08X %s\n", entry, (unsigned)hr,
+            errors ? (char*)errors->lpVtbl->GetBufferPointer(errors) : "");
+    }
+
+    if (errors)
+        errors->lpVtbl->Release(errors);
+
+    return SUCCEEDED(hr) && *code;
+}
+
+static BOOL d3d11_create_shaders()
+{
+    HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
+    D3DCOMPILEPROC compile = compiler ? (D3DCOMPILEPROC)GetProcAddress(compiler, "D3DCompile") : NULL;
+
+    if (!compile)
+    {
+        poqhd_log("d3d11: d3dcompiler_47.dll not available\n");
+        return FALSE;
+    }
+
+    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid" };
+    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid };
+    D3DBLOB* code = NULL;
+    BOOL ok = TRUE;
+
+    if (d3d11_compile(compile, "vs_main", "vs_4_0", &code))
+    {
+        ok = SUCCEEDED(ID3D11Device_CreateVertexShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.vs));
+
+        code->lpVtbl->Release(code);
+    }
+    else
+    {
+        ok = FALSE;
+    }
+
+    /* weather particles; the renderer works without them */
+    if (ok && d3d11_compile(compile, "vs_particle", "vs_4_0", &code))
+    {
+        ID3D11Device_CreateVertexShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.vs_particle);
+        code->lpVtbl->Release(code);
+    }
+
+    if (ok && d3d11_compile(compile, "ps_particle", "ps_4_0", &code))
+    {
+        ID3D11Device_CreatePixelShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_particle);
+        code->lpVtbl->Release(code);
+    }
+
+    for (int i = 0; ok && i < 5; i++)
+    {
+        code = NULL;
+
+        if (!d3d11_compile(compile, ps_entries[i], "ps_4_0", &code))
+            return FALSE;
+
+        ok = SUCCEEDED(ID3D11Device_CreatePixelShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, ps[i]));
+
+        code->lpVtbl->Release(code);
+    }
+
+    return ok;
+}
+
+static BOOL d3d11_create_states()
+{
+    D3D11_BUFFER_DESC bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.ByteWidth = sizeof(D3D11CONSTANTS);
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    D3D11_SAMPLER_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+
+    D3D11_BLEND_DESC bld;
+    memset(&bld, 0, sizeof(bld));
+    bld.RenderTarget[0].BlendEnable = TRUE;
+    bld.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;            /* layers are premultiplied */
+    bld.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bld.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bld.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+
+    D3D11_RASTERIZER_DESC rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+
+    BOOL ok = SUCCEEDED(ID3D11Device_CreateBuffer(g_d3d11.device, &bd, NULL, &g_d3d11.cb));
+
+    bd.ByteWidth = 18 * 16;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateBuffer(g_d3d11.device, &bd, NULL, &g_d3d11.cb_k));
+
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateSamplerState(g_d3d11.device, &sd, &g_d3d11.point));
+
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateSamplerState(g_d3d11.device, &sd, &g_d3d11.linear));
+
+    ok = ok && SUCCEEDED(ID3D11Device_CreateBlendState(g_d3d11.device, &bld, &g_d3d11.blend));
+
+    bld.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    bld.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;
+    bld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateBlendState(g_d3d11.device, &bld, &g_d3d11.blend_mul));
+    ok = ok && SUCCEEDED(ID3D11Device_CreateRasterizerState(g_d3d11.device, &rd, &g_d3d11.raster));
+
+    return ok;
+}
+
+static BOOL d3d11_create_swapchain()
+{
+    IDXGIDevice1* dxgi_device = NULL;
+    IDXGIAdapter* adapter = NULL;
+    IDXGIFactory2* factory = NULL;
+    BOOL ok = FALSE;
+
+    if (SUCCEEDED(ID3D11Device_QueryInterface(g_d3d11.device, &IID_IDXGIDevice1, (void**)&dxgi_device)) &&
+        SUCCEEDED(IDXGIDevice1_GetAdapter(dxgi_device, &adapter)) &&
+        SUCCEEDED(IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void**)&factory)))
+    {
+        DXGI_ADAPTER_DESC ad;
+
+        if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &ad)))
+            poqhd_log("d3d11: adapter %ls\n", ad.Description);
+
+        IDXGIDevice1_SetMaximumFrameLatency(dxgi_device, 1);
+
+        DXGI_SWAP_CHAIN_DESC1 desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.Width = g_ddraw.render.width;
+        desc.Height = g_ddraw.render.height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+        /* allowed to tear, so variable refresh can follow the game (only used with frame_pacing=1) */
+        IUnknown* factory5 = NULL;
+        BOOL tearing = FALSE;
+
+        if (SUCCEEDED(IDXGIFactory2_QueryInterface(factory, &IID_IDXGIFactory5_, (void**)&factory5)))
+        {
+            void** vtbl = *(void***)factory5;
+
+            if (FAILED(((CHECKFEATURESUPPORTPROC)vtbl[FACTORY5_CHECK_FEATURE_SUPPORT])(
+                factory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING_, &tearing, sizeof(tearing))))
+            {
+                tearing = FALSE;
+            }
+
+            IUnknown_Release(factory5);
+        }
+
+        if (tearing)
+            desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING_;
+
+        HRESULT hr = IDXGIFactory2_CreateSwapChainForHwnd(
+            factory, (IUnknown*)g_d3d11.device, g_ddraw.hwnd, &desc, NULL, NULL, &g_d3d11.swapchain);
+
+        if (FAILED(hr))
+        {
+            /* Windows 8.1 */
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+
+            hr = IDXGIFactory2_CreateSwapChainForHwnd(
+                factory, (IUnknown*)g_d3d11.device, g_ddraw.hwnd, &desc, NULL, NULL, &g_d3d11.swapchain);
+        }
+
+        if (SUCCEEDED(hr))
+        {
+            /* the game handles alt+enter itself (or not at all) */
+            IDXGIFactory2_MakeWindowAssociation(factory, g_ddraw.hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+            g_d3d11.bb_w = desc.Width;
+            g_d3d11.bb_h = desc.Height;
+            g_d3d11.sc_flags = desc.Flags;
+            g_d3d11.tearing = tearing;
+            poqhd_log("d3d11: variable refresh presentation %s\n", tearing ? "supported" : "not supported");
+            ok = TRUE;
+
+            IUnknown* sc2 = NULL;
+
+            if (SUCCEEDED(IDXGISwapChain1_QueryInterface(g_d3d11.swapchain, &IID_IDXGISwapChain2_, (void**)&sc2)))
+            {
+                void** vtbl = *(void***)sc2;
+                ((SETMAXFRAMELATENCYPROC)vtbl[SWAPCHAIN2_SET_MAX_FRAME_LATENCY])(sc2, 1);
+                g_d3d11.frame_wait = ((GETFRAMELATENCYOBJECTPROC)vtbl[SWAPCHAIN2_GET_FRAME_LATENCY_OBJECT])(sc2);
+                IUnknown_Release(sc2);
+            }
+        }
+        else
+        {
+            poqhd_log("d3d11: CreateSwapChainForHwnd failed %08X\n", (unsigned)hr);
+        }
+    }
+
+    SAFE_RELEASE(IDXGIFactory2, factory);
+    SAFE_RELEASE(IDXGIAdapter, adapter);
+    SAFE_RELEASE(IDXGIDevice1, dxgi_device);
+
+    return ok;
+}
+
+static void d3d11_light_free()
+{
+    d3d11_tex_free(&g_d3d11.gl);
+    SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lit_rtv);
+    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lit_srv);
+    SAFE_RELEASE(ID3D11Texture2D, g_d3d11.lit_tex);
+    g_d3d11.gl_on = FALSE;
+}
+
+/* GPU light: the light input (dynamic) and the lit frame (float render target), game resolution */
+static void d3d11_light_alloc(int w, int h)
+{
+    D3D11_TEXTURE2D_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
+    if (!d3d11_tex_alloc(&g_d3d11.gl, w, h, DXGI_FORMAT_R32_UINT, TRUE) ||
+        FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &g_d3d11.lit_tex)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.lit_tex, NULL, &g_d3d11.lit_srv)) ||
+        FAILED(ID3D11Device_CreateRenderTargetView(g_d3d11.device, (ID3D11Resource*)g_d3d11.lit_tex, NULL, &g_d3d11.lit_rtv)))
+    {
+        poqhd_log("d3d11: GPU light resources failed\n");
+        d3d11_light_free();
+    }
+}
+
+/* (re)creates everything that depends on the display mode */
+static BOOL d3d11_resize()
+{
+    SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.rtv);
+    ID3D11DeviceContext_ClearState(g_d3d11.ctx);
+
+    if (g_d3d11.bb_w != (int)g_ddraw.render.width || g_d3d11.bb_h != (int)g_ddraw.render.height)
+    {
+        HRESULT hr = IDXGISwapChain1_ResizeBuffers(
+            g_d3d11.swapchain, 0, g_ddraw.render.width, g_ddraw.render.height, DXGI_FORMAT_UNKNOWN,
+            g_d3d11.sc_flags);
+
+        if (FAILED(hr))
+        {
+            poqhd_log("d3d11: ResizeBuffers %dx%d failed %08X\n", g_ddraw.render.width, g_ddraw.render.height, (unsigned)hr);
+            return FALSE;
+        }
+
+        g_d3d11.bb_w = g_ddraw.render.width;
+        g_d3d11.bb_h = g_ddraw.render.height;
+    }
+
+    ID3D11Texture2D* bb = NULL;
+
+    if (FAILED(IDXGISwapChain1_GetBuffer(g_d3d11.swapchain, 0, &IID_ID3D11Texture2D, (void**)&bb)))
+        return FALSE;
+
+    HRESULT hr = ID3D11Device_CreateRenderTargetView(g_d3d11.device, (ID3D11Resource*)bb, NULL, &g_d3d11.rtv);
+    ID3D11Texture2D_Release(bb);
+
+    if (FAILED(hr))
+        return FALSE;
+
+    if (g_ddraw.bpp != 16 && g_ddraw.bpp != 32)
+    {
+        poqhd_log("d3d11: %d bpp is not supported\n", g_ddraw.bpp);
+        return FALSE;
+    }
+
+    /* 16 bit frames are sampled as B5G6R5 where the GPU can (all D3D11.1 hardware) */
+    UINT support = 0;
+
+    g_d3d11.frame_565 =
+        g_ddraw.bpp == 16 &&
+        SUCCEEDED(ID3D11Device_CheckFormatSupport(g_d3d11.device, DXGI_FORMAT_B5G6R5_UNORM, &support)) &&
+        (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
+
+    g_d3d11.frame_fmt = g_d3d11.frame_565 ? DXGI_FORMAT_B5G6R5_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    g_d3d11.frame_bpp = g_ddraw.bpp;
+
+    d3d11_tex_free(&g_d3d11.frame);
+
+    if (!d3d11_tex_alloc(&g_d3d11.frame, g_ddraw.width, g_ddraw.height, g_d3d11.frame_fmt, TRUE))
+    {
+        poqhd_log("d3d11: frame texture %dx%d failed\n", g_ddraw.width, g_ddraw.height);
+        return FALSE;
+    }
+
+    d3d11_light_free();
+
+    if (g_ddraw.bpp == 32)
+        d3d11_light_alloc(g_ddraw.width, g_ddraw.height);
+
+    free(g_d3d11.frame_cpu);
+    g_d3d11.frame_cpu = NULL;
+
+    if (g_ddraw.bpp == 16 && !g_d3d11.frame_565)
+    {
+        g_d3d11.frame_cpu = malloc((size_t)g_ddraw.width * g_ddraw.height * 2);
+
+        if (!g_d3d11.frame_cpu)
+            return FALSE;
+    }
+
+    d3d11_tex_free(&g_d3d11.text);
+
+    if (g_poqhd.hdtext)
+        d3d11_tex_alloc(&g_d3d11.text, g_ddraw.render.width, g_ddraw.render.height, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE);
+
+    /* force a rebuild for the new size */
+    poqhd_text_frame(NULL, 0, NULL, 0);
+
+    InterlockedExchange(&g_ddraw.render.surface_updated, TRUE);
+
+    poqhd_log("d3d11: %dx%d %dbpp (%s) on %dx%d\n", g_ddraw.width, g_ddraw.height, g_ddraw.bpp,
+        g_d3d11.frame_565 ? "565" : "converted", g_d3d11.bb_w, g_d3d11.bb_h);
+
+    return TRUE;
+}
+
+BOOL d3d11_create()
+{
+    if (g_d3d11.device && g_d3d11.swapchain && g_d3d11.hwnd == g_ddraw.hwnd)
+        return d3d11_resize();
+
+    d3d11_release();
+
+    if (!g_d3d11.d3d11_dll)
+        g_d3d11.d3d11_dll = real_LoadLibraryA("d3d11.dll");
+
+    D3D11CREATEDEVICEPROC create_device =
+        g_d3d11.d3d11_dll ? (D3D11CREATEDEVICEPROC)real_GetProcAddress(g_d3d11.d3d11_dll, "D3D11CreateDevice") : NULL;
+
+    if (!create_device)
+        return FALSE;
+
+    static const D3D_FEATURE_LEVEL levels[] =
+    {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+    };
+
+    D3D_FEATURE_LEVEL level;
+    HRESULT hr = create_device(
+        NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, levels, 4, D3D11_SDK_VERSION, &g_d3d11.device, &level, &g_d3d11.ctx);
+
+    if (FAILED(hr))
+    {
+        /* runtimes without 11_1 reject the whole list */
+        hr = create_device(
+            NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, levels + 1, 3, D3D11_SDK_VERSION, &g_d3d11.device, &level, &g_d3d11.ctx);
+    }
+
+    if (FAILED(hr))
+    {
+        poqhd_log("d3d11: D3D11CreateDevice failed %08X\n", (unsigned)hr);
+        return FALSE;
+    }
+
+    g_d3d11.hwnd = g_ddraw.hwnd;
+
+    if (!d3d11_create_shaders() || !d3d11_create_states() || !d3d11_create_swapchain())
+    {
+        d3d11_release();
+        return FALSE;
+    }
+
+    poqhd_log("d3d11: device created, feature level %X\n", (unsigned)level);
+
+    return d3d11_resize();
+}
+
+BOOL d3d11_release()
+{
+    if (g_d3d11.ctx)
+        ID3D11DeviceContext_ClearState(g_d3d11.ctx);
+
+    d3d11_tex_free(&g_d3d11.frame);
+    d3d11_tex_free(&g_d3d11.text);
+    d3d11_tex_free(&g_d3d11.cursor);
+    d3d11_light_free();
+    d3d11_tex_free(&g_d3d11.fps);
+    d3d11_tex_free(&g_d3d11.menu);
+    d3d11_tex_free(&g_d3d11.video);
+
+    for (int i = 0; i < MAX_LAYERS; i++)
+    {
+        d3d11_tex_free(&g_d3d11.ui[i]);
+        d3d11_tex_free(&g_d3d11.ui_text[i]);
+        g_d3d11.ui_key[i] = NULL;
+    }
+
+    SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.rtv);
+    SAFE_RELEASE(IDXGISwapChain1, g_d3d11.swapchain);
+
+    if (g_d3d11.frame_wait)
+    {
+        CloseHandle(g_d3d11.frame_wait);
+        g_d3d11.frame_wait = NULL;
+    }
+    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.particles_srv);
+    SAFE_RELEASE(ID3D11Buffer, g_d3d11.particles);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_particle);
+    SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_particle);
+    SAFE_RELEASE(ID3D11RasterizerState, g_d3d11.raster);
+    SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend);
+    SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend_mul);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_solid);
+    SAFE_RELEASE(ID3D11SamplerState, g_d3d11.linear);
+    SAFE_RELEASE(ID3D11SamplerState, g_d3d11.point);
+    SAFE_RELEASE(ID3D11Buffer, g_d3d11.cb);
+    SAFE_RELEASE(ID3D11Buffer, g_d3d11.cb_k);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_light);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_ambient);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_world);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_copy);
+    SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs);
+
+    if (g_d3d11.ctx)
+    {
+        ID3D11DeviceContext_Flush(g_d3d11.ctx);
+        SAFE_RELEASE(ID3D11DeviceContext, g_d3d11.ctx);
+    }
+
+    SAFE_RELEASE(ID3D11Device, g_d3d11.device);
+
+    free(g_d3d11.frame_cpu);
+    g_d3d11.frame_cpu = NULL;
+    g_d3d11.bb_w = g_d3d11.bb_h = 0;
+    g_d3d11.hwnd = NULL;
+
+    return TRUE;
+}
+
+/* draws a textured quad; x/y in backbuffer pixels */
+static void d3d11_quad(
+    ID3D11ShaderResourceView* srv, ID3D11PixelShader* ps, ID3D11SamplerState* sampler,
+    float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, const float* p0, const float* p1)
+{
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return;
+
+    D3D11CONSTANTS* c = m.pData;
+    c->dst[0] = x0 / g_d3d11.bb_w * 2.0f - 1.0f;
+    c->dst[1] = 1.0f - y0 / g_d3d11.bb_h * 2.0f;
+    c->dst[2] = x1 / g_d3d11.bb_w * 2.0f - 1.0f;
+    c->dst[3] = 1.0f - y1 / g_d3d11.bb_h * 2.0f;
+    c->uv[0] = u0;
+    c->uv[1] = v0;
+    c->uv[2] = u1;
+    c->uv[3] = v1;
+    memcpy(c->p0, p0 ? p0 : (float[4]) { 0 }, sizeof(c->p0));
+    memcpy(c->p1, p1 ? p1 : (float[4]) { 0 }, sizeof(c->p1));
+
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
+
+    ID3D11DeviceContext_PSSetShader(g_d3d11.ctx, ps, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 0, 1, &srv);
+    ID3D11DeviceContext_PSSetSamplers(g_d3d11.ctx, 0, 1, &sampler);
+    ID3D11DeviceContext_Draw(g_d3d11.ctx, 4, 0);
+}
+
+static void d3d11_upload(D3D11TEX* t, const void* pixels, int pitch)
+{
+    ID3D11DeviceContext_UpdateSubresource(g_d3d11.ctx, (ID3D11Resource*)t->tex, 0, NULL, pixels, pitch, 0);
+}
+
+/* the frame to upload: the primary's pixels and GPU light input, taken under g_ddraw.cs */
+typedef struct
+{
+    BYTE* bits;
+    int pitch;
+    int bpp;
+    DWORD* gl;
+    BOOL gl_valid;
+    int width;
+} FRAMESRC;
+
+/* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
+static BOOL d3d11_upload_frame(const FRAMESRC* f)
+{
+    D3D11_MAPPED_SUBRESOURCE m;
+    BOOL text_changed = FALSE;
+
+    if (FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return FALSE;
+
+    if (g_d3d11.frame_cpu)
+    {
+        /* no B5G6R5 support: the text pass works on a 16 bit copy, then convert */
+        int pitch = g_ddraw.width * 2;
+
+        blt_clean((BYTE*)g_d3d11.frame_cpu, 0, 0, g_ddraw.width, g_ddraw.height, pitch,
+            f->bits, 0, 0, f->pitch, 16);
+
+        text_changed = poqhd_text_frame(g_d3d11.frame_cpu, pitch, f->bits, f->pitch);
+
+        blt_rgb565_to_rgba8888(m.pData, 0, 0, g_ddraw.width, g_ddraw.height, m.RowPitch,
+            g_d3d11.frame_cpu, 0, 0, pitch);
+
+        /* the converters write RGBA, the texture is BGRA */
+        for (int y = 0; y < g_ddraw.height; y++)
+        {
+            DWORD* p = (DWORD*)((BYTE*)m.pData + y * m.RowPitch);
+
+            for (int x = 0; x < g_ddraw.width; x++)
+                p[x] = (p[x] & 0xFF00FF00) | ((p[x] >> 16) & 0xFF) | ((p[x] & 0xFF) << 16);
+        }
+    }
+    else
+    {
+        blt_clean(m.pData, 0, 0, g_ddraw.width, g_ddraw.height, m.RowPitch,
+            f->bits, 0, 0, f->pitch, f->bpp);
+
+        text_changed = poqhd_text_frame(m.pData, m.RowPitch, f->bits, f->pitch);
+    }
+
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0);
+
+    /* GPU light input, when the frame copy produced one */
+    g_d3d11.gl_on = FALSE;
+
+    if (g_poqhd.light_smooth == 2 && f->gl && f->gl_valid && g_d3d11.gl.tex &&
+        SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gl.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        for (int y = 0; y < g_ddraw.height; y++)
+            memcpy((BYTE*)m.pData + y * m.RowPitch, f->gl + y * f->width, (size_t)g_ddraw.width * 4);
+
+        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gl.tex, 0);
+        g_d3d11.gl_on = TRUE;
+
+        static DWORD last_log;
+
+        if (GetTickCount() - last_log > 30000)
+        {
+            int lit = 0, n = 0;
+
+            for (int i = 0; i < g_ddraw.width * g_ddraw.height; i += 7, n++)
+                lit += (f->gl[i] >> 16) != LIGHT_NONE;
+
+            poqhd_log("d3d11: GPU light active, %d%% of the frame\n", n ? lit * 100 / n : 0);
+            last_log = GetTickCount();
+        }
+    }
+
+    return text_changed;
+}
+
+/* lights the frame on the GPU when there is light input; returns the texture the world passes read */
+static ID3D11ShaderResourceView* d3d11_light_pass()
+{
+    float k[18][4];
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (!g_d3d11.gl_on || !g_d3d11.lit_rtv || g_poqhd.light_smooth != 2 || !poqhd_light_factors(k) ||
+        FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb_k, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        return g_d3d11.frame.srv;
+    }
+
+    memcpy(m.pData, k, sizeof(k));
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb_k, 0);
+
+    D3D11_VIEWPORT lit_vp = { 0, 0, (float)g_ddraw.width, (float)g_ddraw.height, 0, 1 };
+    D3D11_VIEWPORT bb_vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
+    ID3D11ShaderResourceView* none = NULL;
+
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.lit_rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &lit_vp);
+    ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 1, 1, &g_d3d11.cb_k);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &g_d3d11.gl.srv);
+
+    d3d11_quad(g_d3d11.frame.srv, g_d3d11.ps_light, g_d3d11.point,
+        0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 0, 1, 1, NULL, NULL);
+
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &none);
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &bb_vp);
+
+    return g_d3d11.lit_srv;
+}
+
+/* src_w x src_h is the source size, it fills the backbuffer like "cover" */
+static void d3d11_draw_ambient(ID3D11ShaderResourceView* src, int src_w, int src_h)
+{
+    if (!g_poqhd.ambient || !src)
+        return;
+
+    /* "cover" the whole render area with the source frame, cropping the overflow */
+    float src_aspect = (float)src_w / src_h;
+    float dst_aspect = (float)g_d3d11.bb_w / g_d3d11.bb_h;
+    float u0 = 0.0f, u1 = 1.0f, v0 = 0.0f, v1 = 1.0f;
+
+    if (dst_aspect > src_aspect)
+    {
+        float f = src_aspect / dst_aspect;
+        v0 = (1.0f - f) / 2.0f;
+        v1 = (1.0f + f) / 2.0f;
+    }
+    else
+    {
+        float f = dst_aspect / src_aspect;
+        u0 = (1.0f - f) / 2.0f;
+        u1 = (1.0f + f) / 2.0f;
+    }
+
+    /* taps ~3.5% of the frame apart, 7x7 kernel (blur radius ~10% of the frame) */
+    float p0[4] = { 0.035f, 0.035f, 0, 0 };
+
+    d3d11_quad(src, g_d3d11.ps_ambient, g_d3d11.linear,
+        0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, u0, v0, u1, v1, p0, NULL);
+}
+
+static void d3d11_draw_frame(ID3D11ShaderResourceView* src)
+{
+    float x0 = (float)g_ddraw.render.viewport.x;
+    float y0 = (float)g_ddraw.render.viewport.y;
+    float x1 = x0 + g_ddraw.render.viewport.width;
+    float y1 = y0 + g_ddraw.render.viewport.height;
+
+    BOOL scaled = g_ddraw.render.viewport.width != g_ddraw.width || g_ddraw.render.viewport.height != g_ddraw.height;
+
+    float filter =
+        !scaled || g_config.filter == FILTER_NEAREST ? 0.0f :
+        g_config.filter == FILTER_LINEAR ? 1.0f : g_config.filter == 3 ? 3.0f : 2.0f;
+
+    /* the deband radius (outer ring) is given for a 1080p frame and scales with it */
+    float deband = g_poqhd.deband > 0 ? g_poqhd.deband * g_ddraw.height / 1080.0f : 0.0f;
+
+    float p0[4] = { filter, deband, g_d3d11.frame_no, 0 };
+    float p1[4] = { (float)g_ddraw.width, (float)g_ddraw.height, 1.0f / g_ddraw.width, 1.0f / g_ddraw.height };
+
+    d3d11_quad(src, g_d3d11.ps_world, g_d3d11.linear, x0, y0, x1, y1, 0, 0, 1, 1, p0, p1);
+}
+
+#define MAX_DRAWN_PARTICLES 8192
+
+/* rain and snow of the frame on screen, over the world (poqhd_weather.c) */
+static void d3d11_draw_weather()
+{
+    if (!g_d3d11.vs_particle || !g_d3d11.ps_particle || !g_poqhd.weather_hd)
+        return;
+
+    if (!g_d3d11.particle_copy)
+        g_d3d11.particle_copy = malloc(MAX_DRAWN_PARTICLES * sizeof(POQHD_PARTICLE));
+
+    int n = g_d3d11.particle_copy ? poqhd_weather_particles(g_d3d11.particle_copy, MAX_DRAWN_PARTICLES) : 0;
+
+    if (n <= 0)
+        return;
+
+    if (!g_d3d11.particles)
+    {
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.ByteWidth = MAX_DRAWN_PARTICLES * sizeof(POQHD_PARTICLE);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.FirstElement = 0;
+        sd.Buffer.NumElements = MAX_DRAWN_PARTICLES * 3;
+
+        if (FAILED(ID3D11Device_CreateBuffer(g_d3d11.device, &bd, NULL, &g_d3d11.particles)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.particles, &sd, &g_d3d11.particles_srv)))
+        {
+            poqhd_log("d3d11: particle buffer failed\n");
+            SAFE_RELEASE(ID3D11Buffer, g_d3d11.particles);
+            SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_particle);
+            return;
+        }
+    }
+
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.particles, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return;
+
+    memcpy(m.pData, g_d3d11.particle_copy, n * sizeof(POQHD_PARTICLE));
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.particles, 0);
+
+    if (FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return;
+
+    /* logical game pixels -> backbuffer pixels, as the world frame is placed */
+    D3D11CONSTANTS* c = m.pData;
+    memset(c, 0, sizeof(*c));
+    c->dst[0] = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    c->dst[1] = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    c->dst[2] = (float)g_ddraw.render.viewport.x;
+    c->dst[3] = (float)g_ddraw.render.viewport.y;
+    c->p0[0] = (float)g_d3d11.bb_w;
+    c->p0[1] = (float)g_d3d11.bb_h;
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
+
+    ID3D11ShaderResourceView* none = NULL;
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs_particle, NULL, 0);
+    ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 2, 1, &g_d3d11.particles_srv);
+    ID3D11DeviceContext_PSSetShader(g_d3d11.ctx, g_d3d11.ps_particle, NULL, 0);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ID3D11DeviceContext_Draw(g_d3d11.ctx, n * 6, 0);
+
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 2, 1, &none);
+    ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs, NULL, 0);
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+}
+
+/* a playing Media Foundation video replaces the game's frame; FALSE when none is playing */
+static BOOL d3d11_draw_video(BOOL* new_frame)
+{
+    DWORD* pixels;
+    int w, h;
+    DWORD serial;
+
+    if (!poqhd_mf_frame(&pixels, &w, &h, &serial))
+        return FALSE;
+
+    if (!d3d11_tex_alloc(&g_d3d11.video, w, h, DXGI_FORMAT_B8G8R8X8_UNORM, TRUE))
+        return FALSE;
+
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (serial != g_d3d11.video_serial &&
+        SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.video.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        poqhd_mf_frame_lock();
+
+        /* the frame may have been replaced by one of another size meanwhile */
+        if (poqhd_mf_frame(&pixels, &w, &h, &serial) && w == g_d3d11.video.w && h == g_d3d11.video.h)
+        {
+            for (int y = 0; y < h; y++)
+                memcpy((BYTE*)m.pData + y * m.RowPitch, pixels + (size_t)y * w, (size_t)w * 4);
+
+            g_d3d11.video_serial = serial;
+            *new_frame = TRUE;
+        }
+
+        poqhd_mf_frame_unlock();
+        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.video.tex, 0);
+    }
+
+    /* fit the display, keeping the aspect ratio */
+    float k = min((float)g_d3d11.bb_w / w, (float)g_d3d11.bb_h / h);
+    float dw = w * k, dh = h * k;
+    float x0 = (g_d3d11.bb_w - dw) / 2, y0 = (g_d3d11.bb_h - dh) / 2;
+
+    float filter = g_config.filter == FILTER_NEAREST ? 0.0f :
+        g_config.filter == FILTER_LINEAR ? 1.0f : g_config.filter == 3 ? 3.0f : 2.0f;
+
+    float p0[4] = { filter, 0, g_d3d11.frame_no, 0 };
+    float p1[4] = { (float)w, (float)h, 1.0f / w, 1.0f / h };
+
+    /* black bars around the picture, like a film */
+    d3d11_quad(g_d3d11.video.srv, g_d3d11.ps_world, g_d3d11.linear, x0, y0, x0 + dw, y0 + dh, 0, 0, 1, 1, p0, p1);
+    return TRUE;
+}
+
+static void d3d11_draw_text()
+{
+    if (!g_d3d11.text.srv)
+        return;
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+
+    d3d11_quad(g_d3d11.text.srv, g_d3d11.ps_copy, g_d3d11.point,
+        0, 0, (float)g_d3d11.text.w, (float)g_d3d11.text.h, 0, 0, 1, 1, NULL, NULL);
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+}
+
+static void d3d11_upload_ui_layer(int slot, POQHD_UI_LAYER* l)
+{
+    D3D11TEX* t = &g_d3d11.ui[slot];
+
+    if (t->w != l->w || t->h != l->h)
+        g_d3d11.ui_key[slot] = NULL;
+
+    if (!d3d11_tex_alloc(t, l->w, l->h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
+        return;
+
+    if (g_d3d11.ui_key[slot] == l->key && g_d3d11.ui_serial[slot] == l->serial)
+        return;
+
+    DWORD* dst = d3d11_scratch((size_t)l->w * l->h);
+
+    if (!dst)
+        return;
+
+    /* RGB565 with a magenta key -> premultiplied BGRA */
+    for (int i = 0, n = l->w * l->h; i < n; i++)
+    {
+        WORD c = l->pixels[i];
+
+        if (c == 0xF81F)
+        {
+            dst[i] = 0;
+        }
+        else
+        {
+            DWORD r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+            dst[i] = 0xFF000000 | (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+        }
+    }
+
+    d3d11_upload(t, dst, l->w * 4);
+    g_d3d11.ui_key[slot] = l->key;
+    g_d3d11.ui_serial[slot] = l->serial;
+}
+
+/* renders a UI window's vector text at display resolution into its text texture */
+static BOOL d3d11_upload_ui_text(int slot, POQHD_UI_LAYER* l, float scale)
+{
+    int w = (int)(l->w * scale + 0.5f), h = (int)(l->h * scale + 0.5f);
+    D3D11TEX* t = &g_d3d11.ui_text[slot];
+
+    if (w <= 0 || h <= 0)
+        return FALSE;
+
+    if (t->w != w || t->h != h)
+        g_d3d11.ui_text_serial[slot] = 0;
+
+    if (!d3d11_tex_alloc(t, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
+        return FALSE;
+
+    if (g_d3d11.ui_text_serial[slot] != l->serial)
+    {
+        DWORD* buf = d3d11_scratch((size_t)w * h);
+
+        if (!buf)
+            return FALSE;
+
+        memset(buf, 0, (size_t)w * h * 4);
+        poqhd_text_render(buf, w, h, 0, 0, scale, l->glyphs, l->glyph_count);
+        d3d11_upload(t, buf, w * 4);
+        g_d3d11.ui_text_serial[slot] = l->serial;
+    }
+
+    return TRUE;
+}
+
+static void d3d11_draw_ui()
+{
+    POQHD_UI_LAYER* layers;
+
+    poqhd_ui_lock();
+
+    int n = min(poqhd_ui_layers(&layers), MAX_LAYERS);
+    POQHD_UI_CURSOR* c = poqhd_ui_cursor();
+
+    if (n <= 0 && !c)
+    {
+        poqhd_ui_unlock();
+        return;
+    }
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+
+    float sx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    float sy = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    float ox = (float)g_ddraw.render.viewport.x;
+    float oy = (float)g_ddraw.render.viewport.y;
+
+    for (int i = 0; i < n; i++)
+    {
+        POQHD_UI_LAYER* l = &layers[i];
+
+        d3d11_upload_ui_layer(i, l);
+
+        if (!g_d3d11.ui[i].srv)
+            continue;
+
+        float x0 = ox + l->dx * sx, y0 = oy + l->dy * sy;
+        float x1 = ox + (l->dx + l->dw) * sx, y1 = oy + (l->dy + l->dh) * sy;
+
+        /* translucent background: darken what is under the window, at its scaled place */
+        if (l->dim_count > 0 && l->w > 0 && l->h > 0)
+        {
+            float kx = (x1 - x0) / l->w, ky = (y1 - y0) / l->h;
+            float p0[4] = { l->dim_rgb[0], l->dim_rgb[1], l->dim_rgb[2], 1 };
+
+            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend_mul, NULL, 0xFFFFFFFF);
+
+            for (int k = 0; k < l->dim_count; k++)
+            {
+                RECT* r = &l->dims[k];
+                d3d11_quad(NULL, g_d3d11.ps_solid, g_d3d11.point,
+                    x0 + r->left * kx, y0 + r->top * ky, x0 + r->right * kx, y0 + r->bottom * ky, 0, 0, 1, 1, p0, NULL);
+            }
+
+            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+        }
+
+        d3d11_quad(g_d3d11.ui[i].srv, g_d3d11.ps_copy, g_d3d11.linear, x0, y0, x1, y1, 0, 0, 1, 1, NULL, NULL);
+
+        if (l->glyph_count > 0 && d3d11_upload_ui_text(i, l, l->dw * sx / l->w))
+            d3d11_quad(g_d3d11.ui_text[i].srv, g_d3d11.ps_copy, g_d3d11.point, x0, y0, x1, y1, 0, 0, 1, 1, NULL, NULL);
+    }
+
+    /* the game cursor, at the real mouse position and UI scale */
+    if (c && d3d11_tex_alloc(&g_d3d11.cursor, c->w, c->h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
+    {
+        if (g_d3d11.cursor_serial != c->serial)
+        {
+            d3d11_upload(&g_d3d11.cursor, c->pixels, c->w * 4);
+            g_d3d11.cursor_serial = c->serial;
+        }
+
+        POINT pt;
+
+        if (real_GetCursorPos(&pt) && real_ScreenToClient(g_ddraw.hwnd, &pt))
+        {
+            float k = sx * g_poqhd.ui_scale;
+            float x0 = pt.x + c->ox * k, y0 = pt.y + c->oy * k;
+
+            d3d11_quad(g_d3d11.cursor.srv, g_d3d11.ps_copy, g_d3d11.linear,
+                x0, y0, x0 + c->w * k, y0 + c->h * k, 0, 0, 1, 1, NULL, NULL);
+        }
+    }
+
+    poqhd_ui_unlock();
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+}
+
+/* an overlay image at its pixel size; serial tells when it has to be uploaded again */
+static void d3d11_draw_image(D3D11TEX* t, DWORD* serial, POQHD_IMAGE* img, float x, float y)
+{
+    if (!img || !d3d11_tex_alloc(t, img->w, img->h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
+        return;
+
+    if (*serial != img->serial || t->w != img->w)
+    {
+        d3d11_upload(t, img->pixels, img->w * 4);
+        *serial = img->serial;
+    }
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+    d3d11_quad(t->srv, g_d3d11.ps_copy, g_d3d11.point, x, y, x + img->w, y + img->h, 0, 0, 1, 1, NULL, NULL);
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+}
+
+typedef struct
+{
+    DWORD* pixels;      /* RGBA */
+    int w, h;
+} D3D11SHOT;
+
+static DWORD WINAPI d3d11_screenshot_save(LPVOID param)
+{
+    D3D11SHOT* s = param;
+    char filename[MAX_PATH];
+    char str_time[64];
+    time_t t = time(NULL);
+
+    CreateDirectoryA(g_config.screenshot_dir, NULL);
+    strftime(str_time, sizeof(str_time), "%Y-%m-%d_%H-%M-%S", localtime(&t));
+
+    for (int i = 0; i < 100; i++)
+    {
+        _snprintf(filename, sizeof(filename) - 1, i ? "%spoq_%s_%d.png" : "%spoq_%s.png",
+            g_config.screenshot_dir, str_time, i);
+
+        filename[sizeof(filename) - 1] = 0;
+
+        if (!FILE_EXISTS(filename))
+            break;
+    }
+
+    unsigned error = lodepng_encode32_file(filename, (unsigned char*)s->pixels, s->w, s->h);
+    poqhd_log("screenshot: %s %s\n", filename, error ? lodepng_error_text(error) : "saved");
+
+    free(s->pixels);
+    free(s);
+    return 0;
+}
+
+/* copies the finished backbuffer (display resolution) and saves it as PNG on another thread */
+static void d3d11_capture()
+{
+    ID3D11Texture2D* bb = NULL;
+    ID3D11Texture2D* staging = NULL;
+
+    if (FAILED(IDXGISwapChain1_GetBuffer(g_d3d11.swapchain, 0, &IID_ID3D11Texture2D, (void**)&bb)))
+        return;
+
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(bb, &desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &staging)))
+    {
+        ID3D11DeviceContext_CopyResource(g_d3d11.ctx, (ID3D11Resource*)staging, (ID3D11Resource*)bb);
+
+        D3D11SHOT* s = calloc(1, sizeof(*s));
+        DWORD* px = malloc((size_t)desc.Width * desc.Height * 4);
+
+        if (s && px && SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)staging, 0, D3D11_MAP_READ, 0, &m)))
+        {
+            for (UINT y = 0; y < desc.Height; y++)
+            {
+                DWORD* src = (DWORD*)((BYTE*)m.pData + y * m.RowPitch);
+                DWORD* dst = px + y * desc.Width;
+
+                for (UINT x = 0; x < desc.Width; x++)
+                    dst[x] = 0xFF000000 | (src[x] & 0x00FF00) | ((src[x] >> 16) & 0xFF) | ((src[x] & 0xFF) << 16);
+            }
+
+            ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)staging, 0);
+
+            s->pixels = px;
+            s->w = desc.Width;
+            s->h = desc.Height;
+
+            HANDLE thread = CreateThread(NULL, 0, d3d11_screenshot_save, s, 0, NULL);
+
+            if (thread)
+            {
+                CloseHandle(thread);
+                s = NULL;
+                px = NULL;
+            }
+        }
+
+        free(px);
+        free(s);
+        ID3D11Texture2D_Release(staging);
+    }
+
+    ID3D11Texture2D_Release(bb);
+}
+
+void d3d11_screenshot()
+{
+    InterlockedExchange(&g_d3d11.screenshot, TRUE);
+    ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
+}
+
+static void d3d11_device_lost(HRESULT hr)
+{
+    poqhd_log("d3d11: device lost %08X (reason %08X), recreating\n", (unsigned)hr,
+        g_d3d11.device ? (unsigned)ID3D11Device_GetDeviceRemovedReason(g_d3d11.device) : 0);
+
+    d3d11_release();
+
+    for (int i = 0; i < 20 && g_ddraw.render.run; i++)
+    {
+        if (d3d11_create())
+            break;
+
+        d3d11_release();
+        Sleep(250);
+    }
+
+    InterlockedExchange(&g_ddraw.render.surface_updated, TRUE);
+}
+
+DWORD WINAPI d3d11_render_main(void)
+{
+    Sleep(250);
+
+    /*
+     * Wait until the swap chain can take a frame first, then for the game's next
+     * frame: Present never blocks and always shows the newest game frame.
+     */
+    while (g_ddraw.render.run &&
+        (!g_d3d11.frame_wait || WaitForSingleObject(g_d3d11.frame_wait, 100) != WAIT_FAILED) &&
+        WaitForSingleObject(g_ddraw.render.sem, INFINITE) != WAIT_FAILED &&
+        g_ddraw.render.run)
+    {
+        BOOL text_changed = FALSE;
+        BOOL game_frame = FALSE;
+
+        if (!g_d3d11.swapchain || !g_d3d11.rtv)
+        {
+            Sleep(50);
+            continue;
+        }
+
+        EnterCriticalSection(&g_ddraw.cs);
+
+        static int last_bpp;
+        if (g_ddraw.primary && g_ddraw.primary->bpp != last_bpp)
+        {
+            last_bpp = g_ddraw.primary->bpp;
+            poqhd_log("d3d11: primary %dx%d %dbpp, mode %dbpp\n", g_ddraw.primary->width, g_ddraw.primary->height, last_bpp, g_ddraw.bpp);
+        }
+
+        if (g_ddraw.primary &&
+            g_ddraw.primary->bpp == g_ddraw.bpp &&
+            g_ddraw.primary->width == g_ddraw.width &&
+            g_ddraw.primary->height == g_ddraw.height &&
+            g_d3d11.frame.w == (int)g_ddraw.width &&
+            g_d3d11.frame.h == (int)g_ddraw.height &&
+            g_d3d11.frame_bpp == g_ddraw.bpp)
+        {
+            if (InterlockedExchange(&g_ddraw.render.surface_updated, FALSE))
+            {
+                SURFACE* p = g_ddraw.primary;
+
+                /*
+                 * Triple buffered primary: the latest frame's slot is marked as
+                 * being read and uploaded without the lock, the game meanwhile
+                 * fills another slot. A single buffer is uploaded under the lock.
+                 */
+                if (p->slot_count > 0)
+                {
+                    p->slot_reading = p->slot_latest;
+                    FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width };
+                    LeaveCriticalSection(&g_ddraw.cs);
+
+                    text_changed = d3d11_upload_frame(&f);
+
+                    EnterCriticalSection(&g_ddraw.cs);
+
+                    if (g_ddraw.primary == p)
+                        p->slot_reading = -1;
+                }
+                else
+                {
+                    FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width };
+                    text_changed = d3d11_upload_frame(&f);
+                }
+
+                game_frame = TRUE;
+            }
+
+        }
+
+        LeaveCriticalSection(&g_ddraw.cs);
+
+        /*
+         * Locked to the display, every present takes a refresh: while the game
+         * delivers frames, only those are presented, so none is pushed back by
+         * one in between (cursor, overlay); they wait for the next game frame.
+         */
+        static DWORD last_game_frame;
+
+        if (game_frame)
+            last_game_frame = GetTickCount();
+        else if (poqhd_pacing_locked() && GetTickCount() - last_game_frame < 100)
+            continue;
+
+        if (text_changed && g_d3d11.text.tex)
+        {
+            DWORD* overlay = poqhd_text_overlay(g_d3d11.text.w, g_d3d11.text.h);
+
+            if (overlay)
+                d3d11_upload(&g_d3d11.text, overlay, g_d3d11.text.w * 4);
+        }
+
+
+        static const float black[4] = { 0, 0, 0, 1 };
+        D3D11_VIEWPORT vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
+
+        ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(g_d3d11.ctx, g_d3d11.rtv, black);
+        ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &vp);
+        ID3D11DeviceContext_RSSetState(g_d3d11.ctx, g_d3d11.raster);
+        ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ID3D11DeviceContext_IASetInputLayout(g_d3d11.ctx, NULL);
+        ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(g_d3d11.ctx, 0, 1, &g_d3d11.cb);
+        ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 0, 1, &g_d3d11.cb);
+        ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+
+        BOOL video_frame = FALSE;
+
+        if (d3d11_draw_video(&video_frame))
+        {
+            /* a video plays: nothing of the game is shown, the counter shows the video's frame rate */
+            game_frame = video_frame;
+        }
+        else if (g_d3d11.frame.srv)
+        {
+            ID3D11ShaderResourceView* world = d3d11_light_pass();
+
+            if (g_ddraw.render.viewport.x != 0 || g_ddraw.render.viewport.y != 0)
+                d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
+
+            d3d11_draw_frame(world);
+            d3d11_draw_weather();
+            d3d11_draw_text();
+            d3d11_draw_ui();
+        }
+
+        float k = g_d3d11.bb_h / 1080.0f;
+        POQHD_IMAGE* menu = poqhd_menu_image(k);
+
+        d3d11_draw_image(&g_d3d11.fps, &g_d3d11.fps_serial, poqhd_fps_image(game_frame, k), 16 * k, 16 * k);
+
+        if (menu)
+        {
+            d3d11_draw_image(&g_d3d11.menu, &g_d3d11.menu_serial, menu,
+                (float)((g_d3d11.bb_w - menu->w) / 2), (float)((g_d3d11.bb_h - menu->h) / 2));
+        }
+
+        if (InterlockedExchange(&g_d3d11.screenshot, FALSE))
+            d3d11_capture();
+
+        g_d3d11.frame_no = (float)(((int)g_d3d11.frame_no + 1) & 1023);
+
+        /*
+         * frame_pacing: 1 = present at once and let a variable refresh display follow,
+         * 2 (locked) = on vblank, each game frame stays up for the same number of refreshes.
+         */
+        HRESULT hr;
+
+        if (g_poqhd.frame_pacing == 1 && g_d3d11.tearing && !g_config.vsync)
+            hr = IDXGISwapChain1_Present(g_d3d11.swapchain, 0, DXGI_PRESENT_ALLOW_TEARING_);
+        else
+            hr = IDXGISwapChain1_Present(g_d3d11.swapchain, g_config.vsync || poqhd_pacing_locked() ? 1 : 0, 0);
+
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+        {
+            d3d11_device_lost(hr);
+        }
+        else if (hr == DXGI_STATUS_OCCLUDED)
+        {
+            Sleep(10);
+        }
+        else if (!g_ddraw.primary)
+        {
+            /* Force redraw for GDI games (ClueFinders) */
+            RedrawWindow(g_ddraw.hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+
+        if (!g_ddraw.render.run)
+            break;
+
+    }
+
+    return 0;
+}
