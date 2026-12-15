@@ -75,21 +75,29 @@ static BOOL poqhd_patch_imms(BYTE* base, IMM_PATCH* p, int count)
 }
 
 /*
- * Colour depth. The mode switch (both copies) sets 16 bpp, then takes the
- * depth of the first display mode D3D9 lists for the size, so the game ended up
- * in 16 or 32 bpp depending on the driver and the GPU. 32 bpp is what PoqHD is
- * built for: the game still draws in 16 bit back buffers, the 32 bit primary
- * lets the renderer finish the lighting on the GPU at full precision.
- *   mov dword ptr [ebx+230h], 10h               -> 20h
- *   mov eax, [reg+reg+21h] / mov [ebx+230h], eax -> mov dword ptr [ebx+230h], 20h
+ * The mode switch (two copies: initial mode set, mode change). It sets the
+ * mode's size and 16 bpp, then walks the display modes D3D9 lists and takes
+ * size and depth of a listed mode that is not larger:
+ *   mov [ebx+228h], reg          ; width of the listed mode
+ *   mov eax, [reg+reg+1Dh]
+ *   mov [ebx+22Ch], eax          ; height
+ *   mov eax, [reg+reg+21h]
+ *   mov [ebx+230h], eax          ; depth
+ * So the game only ran at sizes the monitor's driver happens to list (no
+ * 1920x1200 on a 16:9 screen) and in 16 or 32 bpp depending on the driver.
+ * The display is ours, any size works: the size stays what the game asked
+ * for, and the depth is always 32 bpp, which PoqHD is built for (the game
+ * still draws in 16 bit back buffers, the 32 bit primary lets the renderer
+ * finish the lighting on the GPU at full precision).
+ *   mov dword ptr [ebx+230h], 10h  -> 20h
+ *   the three stores above         -> mov dword ptr [ebx+230h], 20h and nops
  */
-static void poqhd_force_32bpp(BYTE* base)
+static void poqhd_patch_mode_select(BYTE* base)
 {
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
     static const BYTE set16[10] = { 0xC7, 0x83, 0x30, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00 };
     static const BYTE set32[10] = { 0xC7, 0x83, 0x30, 0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00 };
-    static const BYTE store[6] = { 0x89, 0x83, 0x30, 0x02, 0x00, 0x00 };
     BYTE* fixed[2], *listed[2];
     int n_fixed = 0, n_listed = 0;
 
@@ -98,8 +106,8 @@ static void poqhd_force_32bpp(BYTE* base)
         if (!(sec->Characteristics & IMAGE_SCN_CNT_CODE))
             continue;
 
-        BYTE* p = base + sec->VirtualAddress;
-        BYTE* end = p + sec->Misc.VirtualSize - 10;
+        BYTE* p = base + sec->VirtualAddress + 16;
+        BYTE* end = base + sec->VirtualAddress + sec->Misc.VirtualSize - 10;
 
         for (; p < end; p++)
         {
@@ -110,10 +118,15 @@ static void poqhd_force_32bpp(BYTE* base)
 
                 n_fixed++;
             }
-            else if (p[0] == 0x8B && p[1] == 0x44 && p[3] == 0x21 && memcmp(p + 4, store, 6) == 0)
+            /* p = mov eax, [reg+reg+21h]; the 16 bytes before it are the width and height stores */
+            else if (p[0] == 0x8B && p[1] == 0x44 && p[3] == 0x21 && p[4] == 0x89 && p[5] == 0x83 &&
+                *(DWORD*)(p + 6) == 0x230 &&
+                p[-16] == 0x89 && (p[-15] & 0xC7) == 0x83 && *(DWORD*)(p - 14) == 0x228 &&
+                p[-10] == 0x8B && p[-9] == 0x44 && p[-7] == 0x1D &&
+                p[-6] == 0x89 && p[-5] == 0x83 && *(DWORD*)(p - 4) == 0x22C)
             {
                 if (n_listed < 2)
-                    listed[n_listed] = p;
+                    listed[n_listed] = p - 16;
 
                 n_listed++;
             }
@@ -122,26 +135,78 @@ static void poqhd_force_32bpp(BYTE* base)
 
     if (n_fixed != 2 || n_listed != 2)
     {
-        poqhd_log("colour depth: signature mismatch (%d/%d), left to the game\n", n_fixed, n_listed);
+        poqhd_log("display mode: signature mismatch (%d/%d), left to the game\n", n_fixed, n_listed);
         return;
     }
 
     for (int i = 0; i < 2; i++)
     {
-        BYTE* sites[2] = { fixed[i], listed[i] };
+        DWORD old_protect;
 
-        for (int k = 0; k < 2; k++)
-        {
-            DWORD old_protect;
-            VirtualProtect(sites[k], 10, PAGE_EXECUTE_READWRITE, &old_protect);
-            memcpy(sites[k], set32, 10);
-            VirtualProtect(sites[k], 10, old_protect, &old_protect);
-        }
+        VirtualProtect(fixed[i], 10, PAGE_EXECUTE_READWRITE, &old_protect);
+        memcpy(fixed[i], set32, 10);
+        VirtualProtect(fixed[i], 10, old_protect, &old_protect);
+
+        VirtualProtect(listed[i], 26, PAGE_EXECUTE_READWRITE, &old_protect);
+        memcpy(listed[i], set32, 10);
+        memset(listed[i] + 10, 0x90, 16);
+        VirtualProtect(listed[i], 26, old_protect, &old_protect);
     }
 
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
-    poqhd_log("colour depth: always 32 bpp (rva %X %X %X %X)\n", (unsigned)(fixed[0] - base), (unsigned)(fixed[1] - base),
-        (unsigned)(listed[0] - base), (unsigned)(listed[1] - base));
+    poqhd_log("display mode: any size, always 32 bpp (rva %X %X %X %X)\n", (unsigned)(fixed[0] - base),
+        (unsigned)(fixed[1] - base), (unsigned)(listed[0] - base), (unsigned)(listed[1] - base));
+}
+
+/* the shape of the primary monitor, width / height */
+float poqhd_display_aspect()
+{
+    MONITORINFO mi = { sizeof(mi) };
+    POINT origin = { 0, 0 };
+
+    if (!GetMonitorInfoA(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &mi) || mi.rcMonitor.bottom <= mi.rcMonitor.top)
+        return 16.0f / 9.0f;
+
+    return (float)(mi.rcMonitor.right - mi.rcMonitor.left) / (mi.rcMonitor.bottom - mi.rcMonitor.top);
+}
+
+/*
+ * Automatic in-game size: the primary monitor's native resolution, divided by a
+ * whole number on high resolution screens so the 2002 artwork is not tiny
+ * (1920x1200 stays 1920x1200, 2560x1440 stays, 3840x2160 becomes 1920x1080).
+ */
+void poqhd_auto_size(int aspect, int* w, int* h)
+{
+    MONITORINFO mi = { sizeof(mi) };
+    POINT origin = { 0, 0 };
+    int mw = 1920, mh = 1080;
+
+    if (GetMonitorInfoA(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &mi) && mi.rcMonitor.bottom > mi.rcMonitor.top)
+    {
+        mw = mi.rcMonitor.right - mi.rcMonitor.left;
+        mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    }
+
+    int n = max(1, (mh + 650) / 1300);
+
+    *h = mh / n;
+    *w = aspect == POQHD_ASPECT_DISPLAY ? mw / n : poqhd_aspect_width(aspect, *h);
+}
+
+/* in-game width for a shape (POQHD_ASPECT_*) and height, a multiple of 8 */
+int poqhd_aspect_width(int aspect, int height)
+{
+    float a = aspect == POQHD_ASPECT_16_10 ? 16.0f / 10.0f : aspect == POQHD_ASPECT_21_9 ? 64.0f / 27.0f :
+        aspect == POQHD_ASPECT_16_9 ? 16.0f / 9.0f : poqhd_display_aspect();
+
+    return ((int)(height * a + 4) / 8) * 8;
+}
+
+/* UI windows relative to the world for a UI size in percent: 100% = the UI covers the same part of the screen at any resolution */
+float poqhd_ui_scale_for(int percent, int height)
+{
+    float k = percent / 100.0f * (height > 0 ? height : 1080) / 720.0f;
+    return k < 1.0f ? 1.0f : k > 6.0f ? 6.0f : k;
 }
 
 static void poqhd_load_config()
@@ -150,6 +215,24 @@ static void poqhd_load_config()
 
     g_poqhd.width = GetPrivateProfileIntA("PoqHD", "width", 0, ini);
     g_poqhd.height = GetPrivateProfileIntA("PoqHD", "height", 0, ini);
+
+    /* aspect missing: width and height as written (older ddraw.ini, or any size by hand) */
+    g_poqhd.aspect = GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_CUSTOM, ini);
+
+    if (g_poqhd.aspect >= POQHD_ASPECT_DISPLAY && g_poqhd.aspect <= POQHD_ASPECT_21_9)
+    {
+        /* height 0: automatic */
+        g_poqhd.height_auto = g_poqhd.height <= 0;
+
+        if (g_poqhd.height_auto)
+            poqhd_auto_size(g_poqhd.aspect, &g_poqhd.width, &g_poqhd.height);
+        else
+            g_poqhd.width = poqhd_aspect_width(g_poqhd.aspect, g_poqhd.height);
+    }
+    else
+    {
+        g_poqhd.aspect = POQHD_ASPECT_CUSTOM;
+    }
     g_poqhd.ambient = GetPrivateProfileIntA("PoqHD", "ambient", 1, ini);
     g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
     g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
@@ -178,11 +261,18 @@ static void poqhd_load_config()
     if (g_poqhd.text_scale < 0.5f || g_poqhd.text_scale > 2.0f)
         g_poqhd.text_scale = 1.0f;
 
-    GetPrivateProfileStringA("PoqHD", "ui_scale", "1.0", buf, sizeof(buf), ini);
-    g_poqhd.ui_scale = (float)atof(buf);
+    /* UI size in percent of the screen it covers; older ddraw.ini: ui_scale, relative to the world */
+    int h = g_poqhd.height > 0 ? g_poqhd.height : 1080;
+    g_poqhd.ui_size = GetPrivateProfileIntA("PoqHD", "ui_size", 0, ini);
 
-    if (g_poqhd.ui_scale > 3.0f)
-        g_poqhd.ui_scale = 3.0f;
+    if (g_poqhd.ui_size <= 0)
+    {
+        GetPrivateProfileStringA("PoqHD", "ui_scale", "1.5", buf, sizeof(buf), ini);
+        g_poqhd.ui_size = (int)(atof(buf) * 720.0 / h * 100.0 / 10.0 + 0.5) * 10;
+    }
+
+    g_poqhd.ui_size = max(50, min(g_poqhd.ui_size, 200));
+    g_poqhd.ui_scale = poqhd_ui_scale_for(g_poqhd.ui_size, h);
 }
 
 void poqhd_init()
@@ -202,7 +292,7 @@ void poqhd_init()
     g_log = fopen(path, "w");
 
     poqhd_load_config();
-    poqhd_log("PoqHD: width=%d height=%d ambient=%d\n", g_poqhd.width, g_poqhd.height, g_poqhd.ambient);
+    poqhd_log("PoqHD: in game %dx%d, UI %d%% (%.2fx the world)\n", g_poqhd.width, g_poqhd.height, g_poqhd.ui_size, g_poqhd.ui_scale);
 
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
 
@@ -222,7 +312,7 @@ void poqhd_init()
     poqhd_memlog_init();
     poqhd_patch_dialogs();
     poqhd_block_crash_upload();
-    poqhd_force_32bpp(base);
+    poqhd_patch_mode_select(base);
 
     if (g_poqhd.width > 0 && g_poqhd.height > 0)
     {

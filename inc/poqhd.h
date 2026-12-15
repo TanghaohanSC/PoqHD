@@ -3,10 +3,20 @@
 
 #include <windows.h>
 
+/* in-game picture shape */
+#define POQHD_ASPECT_CUSTOM     -1  /* width and height as written in ddraw.ini */
+#define POQHD_ASPECT_DISPLAY    0   /* the monitor's */
+#define POQHD_ASPECT_16_9       1
+#define POQHD_ASPECT_16_10      2
+#define POQHD_ASPECT_21_9       3
+
 typedef struct
 {
     int width;
     int height;
+    int aspect;             /* POQHD_ASPECT_* */
+    int height_auto;        /* size from the monitor (poqhd_auto_size) */
+    int ui_size;            /* UI size in percent of the screen it covers, 100 = default, 120 = like the 800x600 original */
     int ambient;            /* blurred fill behind letterbox bars */
     int hdtext;             /* re-render bitmap font text as vector text */
     WCHAR text_font[64];
@@ -29,6 +39,10 @@ typedef struct
 extern POQHD_CONFIG g_poqhd;
 
 void poqhd_init();
+float poqhd_display_aspect();
+int poqhd_aspect_width(int aspect, int height);
+void poqhd_auto_size(int aspect, int* w, int* h);
+float poqhd_ui_scale_for(int percent, int height);
 
 /* Gfx3D.dll, the engine's 2D graphics library */
 HMODULE poqhd_gfx_module();

@@ -26,18 +26,24 @@ enum
     IT_MUSIC_LOOP,
     IT_HRTF,
     IT_SKIP_INTRO,
+    IT_ASPECT,
     IT_RESOLUTION,
-    IT_UI_SCALE,
+    IT_UI_SIZE,
     IT_HDTEXT,
     IT_COUNT
 };
 
-static const float UI_SCALES[] = { 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f };
+/* UI size in percent of the screen it covers (100 = default, 120 = like the 800x600 original) */
+static const int UI_SIZES[] = { 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
+#define UI_SIZE_COUNT 10
 
-/* in-game (logical) resolutions; the game lays out any size, the CPU composes every pixel */
-static const int RESOLUTIONS[][2] = { { 1920, 1080 }, { 2560, 1440 }, { 3200, 1800 } };
-#define RESOLUTION_COUNT 3
-
+/*
+ * In-game (logical) heights; the width follows the chosen shape. The game lays
+ * out any size, the CPU composes every pixel: at most a 4K picture's worth.
+ */
+static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200, 1440, 1600, 1800, 2160 };
+#define HEIGHT_COUNT 9
+#define MAX_PIXELS (3840 * 2160)
 static CRITICAL_SECTION g_cs;
 static BOOL g_cs_ready;
 static BOOL g_open;
@@ -45,7 +51,8 @@ static int g_sel;
 static BOOL g_dirty = TRUE;
 
 /* settings that only apply on the next start */
-static float g_ui_scale_next;
+static int g_ui_size_next;
+static int g_aspect_next;
 static int g_hdtext_next;
 static int g_skip_intro_next;
 static int g_width_next, g_height_next;
@@ -63,11 +70,12 @@ static void poqhd_menu_lock()
     {
         InitializeCriticalSection(&g_cs);
         g_cs_ready = TRUE;
-        g_ui_scale_next = g_poqhd.ui_scale;
+        g_ui_size_next = g_poqhd.ui_size;
+        g_aspect_next = g_poqhd.aspect;
         g_hdtext_next = g_poqhd.hdtext;
         g_skip_intro_next = g_poqhd.skip_intro;
         g_width_next = g_poqhd.width;
-        g_height_next = g_poqhd.height;
+        g_height_next = g_poqhd.height_auto ? 0 : g_poqhd.height;
     }
 
     EnterCriticalSection(&g_cs);
@@ -110,6 +118,36 @@ static void poqhd_hrtf_set(BOOL on)
 }
 
 static int g_hrtf_at_start = -2;
+
+/* the in-game size the menu shows for its current choice (0 = automatic) */
+static int poqhd_menu_height()
+{
+    int w, h;
+
+    if (g_height_next > 0)
+        return g_height_next;
+
+    poqhd_auto_size(g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : g_aspect_next, &w, &h);
+    return h;
+}
+
+static void poqhd_menu_size_update()
+{
+    int aspect = g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : g_aspect_next;
+    int w, h;
+
+    if (g_height_next > 0)
+        g_width_next = poqhd_aspect_width(aspect, g_height_next);
+    else
+    {
+        poqhd_auto_size(aspect, &w, &h);
+        g_width_next = w;
+    }
+
+    poqhd_ini_int("PoqHD", "aspect", g_aspect_next);
+    poqhd_ini_int("PoqHD", "height", g_height_next);
+    poqhd_ini_int("PoqHD", "width", g_width_next);
+}
 
 /* the window mode is switched after the menu lock is released: the switch restarts the renderer, which takes that lock */
 static BOOL g_toggle_window;
@@ -174,16 +212,39 @@ static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
         _snwprintf(value, n, L"%s%s", g_skip_intro_next ? L"跳过" : L"播放",
             g_skip_intro_next != g_poqhd.skip_intro ? restart : L"");
         break;
+    case IT_ASPECT:
+    {
+        WCHAR shape[32];
+
+        if (g_aspect_next == POQHD_ASPECT_DISPLAY)
+        {
+            float a = poqhd_display_aspect();
+            _snwprintf(shape, 32, L"跟随显示器（%s）", a > 2.2f ? L"21:9" : a > 1.7f ? L"16:9" : a > 1.5f ? L"16:10" : L"4:3");
+        }
+        else
+        {
+            wcscpy(shape, g_aspect_next == POQHD_ASPECT_16_9 ? L"16:9" : g_aspect_next == POQHD_ASPECT_16_10 ? L"16:10" :
+                g_aspect_next == POQHD_ASPECT_21_9 ? L"21:9" : L"自定义（ddraw.ini）");
+        }
+
+        wcscpy(label, L"画面比例");
+        _snwprintf(value, n, L"%s%s", shape, g_aspect_next != g_poqhd.aspect ? restart : L"");
+        break;
+    }
     case IT_RESOLUTION:
+    {
+        BOOL changed = g_height_next != (g_poqhd.height_auto ? 0 : g_poqhd.height) || g_aspect_next != g_poqhd.aspect;
+
         wcscpy(label, L"游戏内分辨率");
-        _snwprintf(value, n, L"%d×%d%s", g_width_next, g_height_next,
-            g_width_next != g_poqhd.width || g_height_next != g_poqhd.height ? restart : L"");
+        _snwprintf(value, n, L"%s%d×%d%s%s", g_height_next ? L"" : L"自动（", g_width_next, poqhd_menu_height(),
+            g_height_next ? L"" : L"）", changed ? restart : L"");
         break;
-    case IT_UI_SCALE:
-        wcscpy(label, L"界面相对放大");
-        _snwprintf(value, n, L"%.2f×%s", g_ui_scale_next, g_ui_scale_next != g_poqhd.ui_scale ? restart : L"");
-        break;
-    case IT_HDTEXT:
+    }
+    case IT_UI_SIZE:
+        wcscpy(label, L"界面大小");
+        _snwprintf(value, n, L"%d%%%s%s", g_ui_size_next, g_ui_size_next == 120 ? L"（同 800×600 原版）" : L"",
+            g_ui_size_next != g_poqhd.ui_size ? restart : L"");
+        break;    case IT_HDTEXT:
         wcscpy(label, L"高清文字");
         _snwprintf(value, n, L"%s%s", g_hdtext_next ? L"开" : L"关", g_hdtext_next != g_poqhd.hdtext ? restart : L"");
         break;
@@ -245,45 +306,62 @@ static void poqhd_menu_change(int item, int dir)
         g_skip_intro_next = !g_skip_intro_next;
         poqhd_ini_int("PoqHD", "skip_intro", g_skip_intro_next);
         break;
+    case IT_ASPECT:
+        /* custom sizes are only set by hand, the menu cycles the shapes */
+        g_aspect_next = g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : (g_aspect_next + dir + 4) % 4;
+
+        /* a wider shape may push the size over the limit: the largest height that fits */
+        while (g_height_next > 0 && g_height_next > HEIGHTS[1] &&
+            poqhd_aspect_width(g_aspect_next, g_height_next) * g_height_next > MAX_PIXELS)
+        {
+            int i = HEIGHT_COUNT - 1;
+
+            while (i > 1 && HEIGHTS[i] >= g_height_next)
+                i--;
+
+            g_height_next = HEIGHTS[i];
+        }
+
+        poqhd_menu_size_update();
+        break;
     case IT_RESOLUTION:
+    {
+        int aspect = g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : g_aspect_next;
+        int i = 0, count = 1;
+
+        /* automatic, then the heights whose picture is not larger than the limit */
+        while (count < HEIGHT_COUNT && poqhd_aspect_width(aspect, HEIGHTS[count]) * HEIGHTS[count] <= MAX_PIXELS)
+            count++;
+
+        while (i < count - 1 && HEIGHTS[i] < g_height_next)
+            i++;
+
+        /* from a custom size the first step lands on the nearest height */
+        if (g_aspect_next >= 0 || HEIGHTS[i] == g_height_next)
+            i = (i + dir + count) % count;
+
+        /* the UI size is a share of the screen: it stays, only its scale relative to the world changes */
+        g_aspect_next = aspect;
+        g_height_next = HEIGHTS[i];
+        poqhd_menu_size_update();
+        break;
+    }    case IT_UI_SIZE:
     {
         int i = 0;
 
-        while (i < RESOLUTION_COUNT && RESOLUTIONS[i][1] < g_height_next)
+        while (i < UI_SIZE_COUNT - 1 && UI_SIZES[i] < g_ui_size_next)
             i++;
 
-        i = (i + dir + RESOLUTION_COUNT) % RESOLUTION_COUNT;
+        if (UI_SIZES[i] == g_ui_size_next)
+            i = (i + dir + UI_SIZE_COUNT) % UI_SIZE_COUNT;
 
-        /* the UI keeps its size on screen: relative to the world it grows with the resolution */
-        float k = (float)RESOLUTIONS[i][1] / (g_height_next > 0 ? g_height_next : 1080);
-        float ui = g_ui_scale_next * k;
+        g_ui_size_next = UI_SIZES[i];
+        poqhd_ini_int("PoqHD", "ui_size", g_ui_size_next);
 
-        g_ui_scale_next = ui > 3.0f ? 3.0f : ui < 1.0f ? 1.0f : ui;
-        g_width_next = RESOLUTIONS[i][0];
-        g_height_next = RESOLUTIONS[i][1];
-
-        char buf[16];
-        poqhd_ini_int("PoqHD", "width", g_width_next);
-        poqhd_ini_int("PoqHD", "height", g_height_next);
-        _snprintf(buf, sizeof(buf), "%.2f", g_ui_scale_next);
-        WritePrivateProfileStringA("PoqHD", "ui_scale", buf, g_config.ini_path);
+        /* replaced by ui_size */
+        WritePrivateProfileStringA("PoqHD", "ui_scale", NULL, g_config.ini_path);
         break;
-    }
-    case IT_UI_SCALE:
-    {
-        int n = sizeof(UI_SCALES) / sizeof(UI_SCALES[0]), i = 0;
-
-        while (i < n - 1 && UI_SCALES[i] < g_ui_scale_next - 0.01f)
-            i++;
-
-        g_ui_scale_next = UI_SCALES[(i + dir + n) % n];
-
-        char buf[16];
-        _snprintf(buf, sizeof(buf), "%.2f", g_ui_scale_next);
-        WritePrivateProfileStringA("PoqHD", "ui_scale", buf, g_config.ini_path);
-        break;
-    }
-    case IT_HDTEXT:
+    }    case IT_HDTEXT:
         g_hdtext_next = !g_hdtext_next;
         poqhd_ini_int("PoqHD", "hdtext", g_hdtext_next);
         break;
