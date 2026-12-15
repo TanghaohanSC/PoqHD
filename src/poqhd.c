@@ -171,9 +171,8 @@ float poqhd_display_aspect()
 }
 
 /*
- * Automatic in-game size: the primary monitor's native resolution, divided by a
- * whole number on high resolution screens so the 2002 artwork is not tiny
- * (1920x1200 stays 1920x1200, 2560x1440 stays, 3840x2160 becomes 1920x1080).
+ * Automatic in-game size: the primary monitor's native resolution (1920x1200,
+ * 2560x1440, 3840x2160 ...), the width from the chosen shape if it is not the monitor's.
  */
 void poqhd_auto_size(int aspect, int* w, int* h)
 {
@@ -187,10 +186,8 @@ void poqhd_auto_size(int aspect, int* w, int* h)
         mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
     }
 
-    int n = max(1, (mh + 650) / 1300);
-
-    *h = mh / n;
-    *w = aspect == POQHD_ASPECT_DISPLAY ? mw / n : poqhd_aspect_width(aspect, *h);
+    *h = mh;
+    *w = aspect == POQHD_ASPECT_DISPLAY ? mw : poqhd_aspect_width(aspect, mh);
 }
 
 /* in-game width for a shape (POQHD_ASPECT_*) and height, a multiple of 8 */
@@ -218,6 +215,13 @@ static void poqhd_load_config()
 
     /* aspect missing: width and height as written (older ddraw.ini, or any size by hand) */
     g_poqhd.aspect = GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_CUSTOM, ini);
+
+    /* a written size that is one of the shapes counts as that shape (the monitor's first) */
+    for (int a = POQHD_ASPECT_DISPLAY; g_poqhd.aspect == POQHD_ASPECT_CUSTOM && g_poqhd.height > 0 && a <= POQHD_ASPECT_21_9; a++)
+    {
+        if (abs(poqhd_aspect_width(a, g_poqhd.height) - g_poqhd.width) <= 8)
+            g_poqhd.aspect = a;
+    }
 
     if (g_poqhd.aspect >= POQHD_ASPECT_DISPLAY && g_poqhd.aspect <= POQHD_ASPECT_21_9)
     {
