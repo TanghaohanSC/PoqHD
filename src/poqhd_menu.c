@@ -8,6 +8,7 @@
  */
 #include <windows.h>
 #include <stdio.h>
+#include <math.h>
 #include "render_d3d11.h"
 #include "core.h"
 #include "poqhd.h"
@@ -438,6 +439,44 @@ static void poqhd_canvas_blend(TEXTCANVAS* c, POQHD_IMAGE* img, int y0, int y1, 
     }
 }
 
+/* a small filled triangle pointing left (dir -1) or right (dir 1), antialiased by 4x4 supersampling */
+static void poqhd_menu_arrow(POQHD_IMAGE* img, int cx, int cy, int size, int dir, DWORD rgb)
+{
+    float half = size / 2.0f;
+
+    for (int y = cy - size / 2 - 1; y <= cy + size / 2 + 1; y++)
+    {
+        for (int x = cx - size / 2 - 1; x <= cx + size / 2 + 1; x++)
+        {
+            if (x < 0 || y < 0 || x >= img->w || y >= img->h)
+                continue;
+
+            int hits = 0;
+
+            for (int sy = 0; sy < 4; sy++)
+            {
+                for (int sx = 0; sx < 4; sx++)
+                {
+                    float px = (x + (sx + 0.5f) / 4 - cx) * dir, py = y + (sy + 0.5f) / 4 - cy;
+
+                    /* tip at +half, base at -half; height = width */
+                    hits += px >= -half && px <= half && fabsf(py) <= (half - px) / 2;
+                }
+            }
+
+            if (!hits)
+                continue;
+
+            DWORD a = hits * 255 / 16, ia = 255 - a;
+            DWORD* d = &img->pixels[y * img->w + x];
+            DWORD da = (*d >> 24) & 0xFF, dr = (*d >> 16) & 0xFF, dg = (*d >> 8) & 0xFF, db = *d & 0xFF;
+
+            *d = ((a + da * ia / 255) << 24) | ((((rgb >> 16) & 0xFF) * a / 255 + dr * ia / 255) << 16) |
+                ((((rgb >> 8) & 0xFF) * a / 255 + dg * ia / 255) << 8) | ((rgb & 0xFF) * a / 255 + db * ia / 255);
+        }
+    }
+}
+
 static void poqhd_menu_draw(float scale)
 {
     int pad = (int)(28 * scale);
@@ -488,7 +527,8 @@ static void poqhd_menu_draw(float scale)
         poqhd_menu_label(i, label, value, 64);
 
         RECT lr = { pad, pad + row * (2 + i), w / 2, pad + row * (3 + i) };
-        RECT vr = { w * 2 / 5, lr.top, w - pad, lr.bottom };
+        int arrow = max(7, font_px * 3 / 5);
+        RECT vr = { w * 2 / 5 + arrow * 2, lr.top, w - pad, lr.bottom };
 
         DrawTextW(c.dc, label, -1, &lr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         poqhd_canvas_blend(&c, &g_menu_img, lr.top, lr.bottom, i == g_sel ? 0xFFFFFF : 0xC8C8C8);
@@ -496,6 +536,17 @@ static void poqhd_menu_draw(float scale)
 
         DrawTextW(c.dc, value, -1, &vr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         poqhd_canvas_blend(&c, &g_menu_img, vr.top, vr.bottom, i == g_sel ? 0xF0D070 : 0xA0B4C8);
+
+        /* the selected setting: arrows either side of its value, it is changed with Left / Right */
+        if (i == g_sel)
+        {
+            SIZE ext = { 0, 0 };
+            GetTextExtentPoint32W(c.dc, value, (int)wcslen(value), &ext);
+
+            int cy = vr.top + ext.cy / 2;
+            poqhd_menu_arrow(&g_menu_img, vr.left - arrow - arrow / 3, cy, arrow, -1, 0xF0D070);
+            poqhd_menu_arrow(&g_menu_img, vr.left + ext.cx + arrow + arrow / 3, cy, arrow, 1, 0xF0D070);
+        }
         memset(c.bits + lr.top * w, 0, (size_t)w * row * 4);
     }
 

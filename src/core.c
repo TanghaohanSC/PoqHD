@@ -790,6 +790,10 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (msg == WM_KEYDOWN)
             poqhd_menu_key(wp);
 
+        /* screenshots work with the overlay open (it is in the picture) */
+        if (msg == WM_KEYUP && wp == (WPARAM)g_config.screenshot_key && g_ddraw.render.thread)
+            d3d11_screenshot();
+
         return 0;
     }
 
