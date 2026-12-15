@@ -74,6 +74,76 @@ static BOOL poqhd_patch_imms(BYTE* base, IMM_PATCH* p, int count)
     return TRUE;
 }
 
+/*
+ * Colour depth. The mode switch (both copies) sets 16 bpp, then takes the
+ * depth of the first display mode D3D9 lists for the size, so the game ended up
+ * in 16 or 32 bpp depending on the driver and the GPU. 32 bpp is what PoqHD is
+ * built for: the game still draws in 16 bit back buffers, the 32 bit primary
+ * lets the renderer finish the lighting on the GPU at full precision.
+ *   mov dword ptr [ebx+230h], 10h               -> 20h
+ *   mov eax, [reg+reg+21h] / mov [ebx+230h], eax -> mov dword ptr [ebx+230h], 20h
+ */
+static void poqhd_force_32bpp(BYTE* base)
+{
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    static const BYTE set16[10] = { 0xC7, 0x83, 0x30, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00 };
+    static const BYTE set32[10] = { 0xC7, 0x83, 0x30, 0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00 };
+    static const BYTE store[6] = { 0x89, 0x83, 0x30, 0x02, 0x00, 0x00 };
+    BYTE* fixed[2], *listed[2];
+    int n_fixed = 0, n_listed = 0;
+
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+    {
+        if (!(sec->Characteristics & IMAGE_SCN_CNT_CODE))
+            continue;
+
+        BYTE* p = base + sec->VirtualAddress;
+        BYTE* end = p + sec->Misc.VirtualSize - 10;
+
+        for (; p < end; p++)
+        {
+            if (memcmp(p, set16, 10) == 0)
+            {
+                if (n_fixed < 2)
+                    fixed[n_fixed] = p;
+
+                n_fixed++;
+            }
+            else if (p[0] == 0x8B && p[1] == 0x44 && p[3] == 0x21 && memcmp(p + 4, store, 6) == 0)
+            {
+                if (n_listed < 2)
+                    listed[n_listed] = p;
+
+                n_listed++;
+            }
+        }
+    }
+
+    if (n_fixed != 2 || n_listed != 2)
+    {
+        poqhd_log("colour depth: signature mismatch (%d/%d), left to the game\n", n_fixed, n_listed);
+        return;
+    }
+
+    for (int i = 0; i < 2; i++)
+    {
+        BYTE* sites[2] = { fixed[i], listed[i] };
+
+        for (int k = 0; k < 2; k++)
+        {
+            DWORD old_protect;
+            VirtualProtect(sites[k], 10, PAGE_EXECUTE_READWRITE, &old_protect);
+            memcpy(sites[k], set32, 10);
+            VirtualProtect(sites[k], 10, old_protect, &old_protect);
+        }
+    }
+
+    FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+    poqhd_log("colour depth: always 32 bpp (rva %X %X %X %X)\n", (unsigned)(fixed[0] - base), (unsigned)(fixed[1] - base),
+        (unsigned)(listed[0] - base), (unsigned)(listed[1] - base));
+}
+
 static void poqhd_load_config()
 {
     char* ini = g_config.ini_path;
@@ -152,6 +222,7 @@ void poqhd_init()
     poqhd_memlog_init();
     poqhd_patch_dialogs();
     poqhd_block_crash_upload();
+    poqhd_force_32bpp(base);
 
     if (g_poqhd.width > 0 && g_poqhd.height > 0)
     {

@@ -14,6 +14,7 @@
 
 enum
 {
+    IT_WINDOW,
     IT_FILTER,
     IT_PACING,
     IT_DEBAND,
@@ -109,6 +110,9 @@ static void poqhd_hrtf_set(BOOL on)
 
 static int g_hrtf_at_start = -2;
 
+/* the window mode is switched after the menu lock is released: the switch restarts the renderer, which takes that lock */
+static BOOL g_toggle_window;
+
 static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
 {
     static const WCHAR* filters[] = { L"清晰（最近邻）", L"柔和（双线性）", L"锐利（双三次）", L"更锐利（Lanczos）" };
@@ -116,6 +120,10 @@ static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
 
     switch (item)
     {
+    case IT_WINDOW:
+        wcscpy(label, L"显示方式");
+        wcscpy(value, g_config.windowed ? L"窗口（可调大小）" : L"无边框全屏");
+        break;
     case IT_FILTER:
         wcscpy(label, L"画面放大滤镜");
         wcscpy(value, filters[g_config.filter >= 0 && g_config.filter <= 3 ? g_config.filter : 2]);
@@ -185,6 +193,9 @@ static void poqhd_menu_change(int item, int dir)
 {
     switch (item)
     {
+    case IT_WINDOW:
+        g_toggle_window = TRUE;
+        break;
     case IT_FILTER:
         g_config.filter = ((g_config.filter > 3 ? 2 : g_config.filter) + dir + 4) % 4;
         poqhd_ini_int("PoqHD", "filter", g_config.filter);
@@ -283,6 +294,12 @@ BOOL poqhd_menu_is_open()
     return g_open;
 }
 
+/* a setting shown in the menu changed elsewhere (Alt+Enter) */
+void poqhd_menu_refresh()
+{
+    g_dirty = TRUE;
+}
+
 /* WM_KEYDOWN, returns TRUE if the key was used by the overlay */
 BOOL poqhd_menu_key(WPARAM vk)
 {
@@ -319,8 +336,13 @@ BOOL poqhd_menu_key(WPARAM vk)
         break;
     }
 
+    BOOL toggle = g_toggle_window;
+    g_toggle_window = FALSE;
     g_dirty = TRUE;
     poqhd_menu_unlock();
+
+    if (toggle)
+        core_set_windowed(!g_config.windowed);
 
     ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
     return TRUE;
@@ -481,7 +503,7 @@ static void poqhd_menu_draw(float scale)
 
     rc.top = pad + row * (IT_COUNT + 2) + row / 4;
     rc.bottom = h - pad / 2;
-    DrawTextW(c.dc, L"↑↓ 选择　←→ / 回车 修改　Esc / F11 关闭　PrtSc 截图", -1, &rc,
+    DrawTextW(c.dc, L"↑↓ 选择　←→ / 回车 修改　Esc / F11 关闭　Alt+回车 窗口　PrtSc 截图", -1, &rc,
         DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
     poqhd_canvas_blend(&c, &g_menu_img, rc.top, rc.bottom, 0x909090);
 

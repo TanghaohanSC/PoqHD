@@ -156,6 +156,7 @@ typedef struct
 
 BOOL poqhd_menu_key(WPARAM vk);
 BOOL poqhd_menu_is_open();
+void poqhd_menu_refresh();
 POQHD_IMAGE* poqhd_menu_image(float scale);
 POQHD_IMAGE* poqhd_fps_image(BOOL game_frame, float scale);
 

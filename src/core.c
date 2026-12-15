@@ -3,9 +3,10 @@
  *
  * The game believes it runs in an exclusive full screen mode of its own
  * resolution (1920x1080 in game, 800x600 in the menus). The window really
- * is a borderless window covering the monitor at its native resolution; the
- * game picture is scaled into the "viewport" and everything the game learns
- * about the mouse and window geometry is translated into its coordinates.
+ * is a borderless window covering the monitor at its native resolution, or a
+ * normal resizable window (Alt+Enter, F11); the game picture is scaled into
+ * the "viewport" and everything the game learns about the mouse and window
+ * geometry is translated into its coordinates.
  */
 #include <windows.h>
 #include <windowsx.h>
@@ -53,6 +54,20 @@ static void core_load_config()
     char dir[MAX_PATH];
     GetPrivateProfileStringA("PoqHD", "screenshot_dir", ".\\Screenshots\\", dir, sizeof(dir), ini);
     strncpy(g_config.screenshot_dir, dir, sizeof(g_config.screenshot_dir) - 1);
+
+    g_config.windowed = GetPrivateProfileIntA("PoqHD", "window_mode", 0, ini) == 1;
+    g_config.window.left = GetPrivateProfileIntA("PoqHD", "window_x", CW_USEDEFAULT, ini);
+    g_config.window.top = GetPrivateProfileIntA("PoqHD", "window_y", CW_USEDEFAULT, ini);
+    g_config.window.right = GetPrivateProfileIntA("PoqHD", "window_width", 0, ini);
+    g_config.window.bottom = GetPrivateProfileIntA("PoqHD", "window_height", 0, ini);
+    g_config.window_max = GetPrivateProfileIntA("PoqHD", "window_maximized", 0, ini);
+}
+
+static void core_ini_int(const char* key, int value)
+{
+    char buf[16];
+    _snprintf(buf, sizeof(buf), "%d", value);
+    WritePrivateProfileStringA("PoqHD", key, buf, g_config.ini_path);
 }
 
 /* -------------------------------------------------------------------------
@@ -281,7 +296,7 @@ static BOOL WINAPI fake_MoveWindow(HWND hwnd, int x, int y, int cx, int cy, BOOL
 
 static BOOL WINAPI fake_ClipCursor(const RECT* rc)
 {
-    /* the window covers the monitor, confining the cursor is not needed */
+    /* full screen the window covers the monitor; in a window the mouse stays free */
     return core_active() ? TRUE : ClipCursor(rc);
 }
 
@@ -303,7 +318,21 @@ static SHORT WINAPI fake_GetAsyncKeyState(int key)
     if (key == g_config.screenshot_key)
         return 0;
 
+    /* Alt+Enter is ours: the game would switch to its own 800x600 window mode */
+    if (core_active() && (key == VK_RETURN || key == VK_MENU || key == VK_LMENU || key == VK_RMENU) &&
+        (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_RETURN) & 0x8000))
+        return 0;
+
     return GetAsyncKeyState(key);
+}
+
+static SHORT WINAPI fake_GetKeyState(int key)
+{
+    if (core_active() && (key == VK_RETURN || key == VK_MENU || key == VK_LMENU || key == VK_RMENU) &&
+        (GetKeyState(VK_MENU) & 0x8000) && (GetKeyState(VK_RETURN) & 0x8000))
+        return 0;
+
+    return GetKeyState(key);
 }
 
 static void core_map_msg(LPMSG msg)
@@ -422,6 +451,7 @@ static HOOK g_hooks[] =
     { "user32.dll", "ClipCursor", (void*)fake_ClipCursor },
     { "user32.dll", "WindowFromPoint", (void*)fake_WindowFromPoint },
     { "user32.dll", "GetAsyncKeyState", (void*)fake_GetAsyncKeyState },
+    { "user32.dll", "GetKeyState", (void*)fake_GetKeyState },
     { "user32.dll", "PeekMessageA", (void*)fake_PeekMessageA },
     { "user32.dll", "GetMessageA", (void*)fake_GetMessageA },
     { "user32.dll", "ChangeDisplaySettingsA", (void*)fake_ChangeDisplaySettingsA },
@@ -525,7 +555,140 @@ static void core_stop_renderer()
     g_ddraw.render.thread = NULL;
 }
 
-/* covers the monitor with the window and fits the game picture into it */
+/*
+ * Window modes. Borderless: the window covers its monitor. Windowed: a normal
+ * resizable window; it keeps its size through the game's mode changes (the
+ * 800x600 menus are letterboxed in it) and its place is kept in ddraw.ini.
+ */
+static BOOL g_placed;           /* the window has the frame and place of the current mode */
+static BOOL g_in_layout;        /* our own SetWindowPos, its WM_SIZE is not a user resize */
+static BOOL g_sizing;           /* the user is dragging the window frame */
+
+#define WINDOW_STYLE (WS_OVERLAPPEDWINDOW | WS_VISIBLE)
+#define WINDOW_MIN_W 640
+#define WINDOW_MIN_H 360
+
+/* window size for a client size, at the window's DPI */
+static void core_frame_rect(RECT* rc, LONG style, LONG exstyle)
+{
+    static BOOL(WINAPI * adjust_dpi)(RECT*, DWORD, BOOL, DWORD, UINT);
+    static UINT(WINAPI * dpi_for_window)(HWND);
+    static BOOL resolved;
+
+    if (!resolved)
+    {
+        HMODULE user32 = GetModuleHandleA("user32.dll");
+        adjust_dpi = (void*)GetProcAddress(user32, "AdjustWindowRectExForDpi");
+        dpi_for_window = (void*)GetProcAddress(user32, "GetDpiForWindow");
+        resolved = TRUE;
+    }
+
+    if (adjust_dpi && dpi_for_window)
+        adjust_dpi(rc, style, FALSE, exstyle, dpi_for_window(g_ddraw.hwnd));
+    else
+        AdjustWindowRectEx(rc, style, FALSE, exstyle);
+}
+
+static void core_save_window()
+{
+    if (!g_config.windowed || !g_placed || IsIconic(g_ddraw.hwnd))
+        return;
+
+    g_config.window_max = IsZoomed(g_ddraw.hwnd);
+    core_ini_int("window_maximized", g_config.window_max);
+
+    if (g_config.window_max)
+        return;
+
+    RECT wr, cr;
+
+    if (GetWindowRect(g_ddraw.hwnd, &wr) && GetClientRect(g_ddraw.hwnd, &cr) && cr.right > 0 && cr.bottom > 0)
+    {
+        SetRect(&g_config.window, wr.left, wr.top, cr.right, cr.bottom);
+        core_ini_int("window_x", wr.left);
+        core_ini_int("window_y", wr.top);
+        core_ini_int("window_width", cr.right);
+        core_ini_int("window_height", cr.bottom);
+    }
+}
+
+static void core_place_borderless()
+{
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoA(MonitorFromWindow(g_ddraw.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+
+    LONG style = GetWindowLongA(g_ddraw.hwnd, GWL_STYLE);
+    LONG exstyle = GetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE);
+
+    SetWindowLongA(g_ddraw.hwnd, GWL_STYLE,
+        (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME | WS_MAXIMIZE)) |
+        WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE);
+
+    SetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE,
+        exstyle & ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_TOPMOST));
+
+    if (IsIconic(g_ddraw.hwnd) || IsZoomed(g_ddraw.hwnd))
+        ShowWindow(g_ddraw.hwnd, SW_RESTORE);
+
+    SetWindowPos(g_ddraw.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+        mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+}
+
+static void core_place_windowed()
+{
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoA(MonitorFromWindow(g_ddraw.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+
+    LONG style = GetWindowLongA(g_ddraw.hwnd, GWL_STYLE);
+    LONG exstyle = GetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE);
+
+    style = (style & ~(WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE)) | WINDOW_STYLE;
+    exstyle &= ~WS_EX_TOPMOST;
+    SetWindowLongA(g_ddraw.hwnd, GWL_STYLE, style);
+    SetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE, exstyle);
+
+    if (IsIconic(g_ddraw.hwnd) || IsZoomed(g_ddraw.hwnd))
+        ShowWindow(g_ddraw.hwnd, SW_RESTORE);
+
+    int work_w = mi.rcWork.right - mi.rcWork.left, work_h = mi.rcWork.bottom - mi.rcWork.top;
+    int cw = g_config.window.right, ch = g_config.window.bottom;
+
+    /* first time: the game picture's shape at three quarters of the work area */
+    if (cw < WINDOW_MIN_W || ch < WINDOW_MIN_H)
+    {
+        float aspect = g_poqhd.width > 0 && g_poqhd.height > 0 ? (float)g_poqhd.width / g_poqhd.height : 16.0f / 9.0f;
+
+        ch = work_h * 3 / 4;
+        cw = (int)roundf(ch * aspect);
+
+        if (cw > work_w * 3 / 4)
+        {
+            cw = work_w * 3 / 4;
+            ch = (int)roundf(cw / aspect);
+        }
+    }
+
+    RECT rc = { 0, 0, cw, ch };
+    core_frame_rect(&rc, style, exstyle);
+
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    int x = g_config.window.left, y = g_config.window.top;
+    RECT place = { x, y, x + w, y + h };
+
+    /* centred when there is no saved place or it is not on any monitor anymore */
+    if (x == CW_USEDEFAULT || y == CW_USEDEFAULT || !MonitorFromRect(&place, MONITOR_DEFAULTTONULL))
+    {
+        x = mi.rcWork.left + (work_w - w) / 2;
+        y = mi.rcWork.top + max(0, (work_h - h) / 2);
+    }
+
+    SetWindowPos(g_ddraw.hwnd, HWND_NOTOPMOST, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+
+    if (g_config.window_max)
+        ShowWindow(g_ddraw.hwnd, SW_MAXIMIZE);
+}
+
+/* places the window for the current mode (once per mode) and fits the game picture into its client area */
 static void core_layout()
 {
     if (!g_ddraw.hwnd || !g_ddraw.width || !g_ddraw.exclusive)
@@ -533,27 +696,24 @@ static void core_layout()
 
     core_stop_renderer();
 
-    MONITORINFO mi = { sizeof(mi) };
-    GetMonitorInfoA(MonitorFromWindow(g_ddraw.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    if (!g_placed)
+    {
+        g_in_layout = TRUE;
 
-    int w = mi.rcMonitor.right - mi.rcMonitor.left;
-    int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (g_config.windowed)
+            core_place_windowed();
+        else
+            core_place_borderless();
 
-    LONG style = GetWindowLongA(g_ddraw.hwnd, GWL_STYLE);
-    LONG exstyle = GetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE);
+        g_in_layout = FALSE;
+        g_placed = TRUE;
+    }
 
-    SetWindowLongA(g_ddraw.hwnd, GWL_STYLE,
-        (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) |
-        WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE);
+    RECT cr;
+    GetClientRect(g_ddraw.hwnd, &cr);
 
-    SetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE,
-        exstyle & ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_TOPMOST));
-
-    if (IsIconic(g_ddraw.hwnd))
-        ShowWindow(g_ddraw.hwnd, SW_RESTORE);
-
-    SetWindowPos(g_ddraw.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, w, h,
-        SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    int w = max(cr.right, 1);
+    int h = max(cr.bottom, 1);
 
     EnterCriticalSection(&g_ddraw.cs);
 
@@ -591,10 +751,36 @@ static void core_layout()
     g_ddraw.render.thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)d3d11_render_main, NULL, 0, NULL);
     SetThreadPriority(g_ddraw.render.thread, THREAD_PRIORITY_ABOVE_NORMAL);
 
-    poqhd_log("core: %dx%d %dbpp shown at %d,%d %dx%d on %dx%d\n", g_ddraw.width, g_ddraw.height, g_ddraw.bpp,
-        vp->x, vp->y, vp->width, vp->height, w, h);
+    poqhd_log("core: %dx%d %dbpp shown at %d,%d %dx%d in a %dx%d %s\n", g_ddraw.width, g_ddraw.height, g_ddraw.bpp,
+        vp->x, vp->y, vp->width, vp->height, w, h, g_config.windowed ? "window" : "borderless full screen window");
 }
 
+/* the client area changed size (user resize, maximize, DPI change) */
+static void core_refit()
+{
+    RECT cr;
+
+    if (!g_placed || IsIconic(g_ddraw.hwnd) || !GetClientRect(g_ddraw.hwnd, &cr) || cr.right <= 0 || cr.bottom <= 0)
+        return;
+
+    if (cr.right != g_ddraw.render.width || cr.bottom != g_ddraw.render.height)
+        core_layout();
+}
+
+void core_set_windowed(BOOL windowed)
+{
+    windowed = windowed != FALSE;
+
+    if (windowed == g_config.windowed)
+        return;
+
+    core_save_window();
+    g_config.windowed = windowed;
+    core_ini_int("window_mode", windowed);
+    g_placed = FALSE;
+    core_layout();
+    poqhd_menu_refresh();
+}
 static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     /* the PoqHD settings overlay takes keyboard and mouse buttons while it is open */
@@ -606,6 +792,7 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         return 0;
     }
+
 
     switch (msg)
     {
@@ -620,6 +807,10 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* Print Screen only sends key up */
         if (wp == (WPARAM)g_config.screenshot_key && g_ddraw.render.thread)
             d3d11_screenshot();
+
+        /* the game would switch to its own window mode on Alt+Enter */
+        if (msg == WM_SYSKEYUP && wp == VK_RETURN && core_active())
+            return 0;
 
         break;
 
@@ -669,11 +860,100 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         break;
 
+    case WM_SYSKEYDOWN:
+        /* Alt+Enter: borderless full screen <-> window */
+        if (wp == VK_RETURN && (lp & (1 << 29)) && !(lp & (1 << 30)) && core_active())
+        {
+            core_set_windowed(!g_config.windowed);
+            return 0;
+        }
+
+        break;
+
+    case WM_SYSCHAR:
+        /* no beep for Alt+Enter */
+        if (wp == '\r')
+            return 0;
+
+        break;
+
+    case WM_ENTERSIZEMOVE:
+        g_sizing = TRUE;
+        break;
+
+    case WM_EXITSIZEMOVE:
+        g_sizing = FALSE;
+
+        if (core_active() && g_config.windowed)
+        {
+            core_refit();
+            core_save_window();
+        }
+
+        break;
+
+    case WM_WINDOWPOSCHANGED:
+        /*
+         * The game believes it owns a full screen display mode and resets DirectDraw
+         * when it sees its window change size; the window's geometry is ours to handle.
+         * DefWindowProc turns this into WM_SIZE / WM_MOVE.
+         */
+        if (core_active())
+            return DefWindowProcA(hwnd, msg, wp, lp);
+
+        break;
+
+    case WM_MOVE:
+        if (core_active())
+            return 0;
+
+        break;
+
+    case WM_SIZE:
+        if (!core_active())
+            break;
+
+        /* while the frame is dragged the swap chain is stretched, the picture is rebuilt when it is let go */
+        if (g_config.windowed && !g_in_layout && !g_sizing && wp != SIZE_MINIMIZED)
+        {
+            core_refit();
+            core_save_window();
+        }
+
+        return 0;
+
+    case WM_GETMINMAXINFO:
+        if (core_active() && g_config.windowed)
+        {
+            RECT rc = { 0, 0, WINDOW_MIN_W, WINDOW_MIN_H };
+            core_frame_rect(&rc, GetWindowLongA(hwnd, GWL_STYLE), GetWindowLongA(hwnd, GWL_EXSTYLE));
+            ((MINMAXINFO*)lp)->ptMinTrackSize.x = rc.right - rc.left;
+            ((MINMAXINFO*)lp)->ptMinTrackSize.y = rc.bottom - rc.top;
+            return 0;
+        }
+
+        break;
+
+    case 0x02E0: /* WM_DPICHANGED: moved to a monitor with another scale */
+        if (core_active() && g_config.windowed)
+        {
+            RECT* r = (RECT*)lp;
+            SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+
+        break;
+
     case WM_DISPLAYCHANGE:
+        /* the monitor's resolution changed: a borderless window covers it again */
+        if (!g_config.windowed)
+            g_placed = FALSE;
+
         core_layout();
         break;
 
     case WM_DESTROY:
+        core_save_window();
         core_stop_renderer();
         d3d11_release();
         break;
@@ -695,8 +975,13 @@ void core_set_window(HWND hwnd, BOOL exclusive)
             SetWindowLongA(g_ddraw.hwnd, GWL_WNDPROC, (LONG)g_ddraw.wndproc);
 
         g_ddraw.hwnd = hwnd;
+        g_placed = FALSE;
         g_ddraw.wndproc = (WNDPROC)SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)core_wndproc);
     }
+
+    /* the game leaves exclusive mode to recover lost surfaces and may move its window meanwhile: place it again */
+    if (!exclusive)
+        g_placed = FALSE;
 
     g_ddraw.exclusive = exclusive;
 }

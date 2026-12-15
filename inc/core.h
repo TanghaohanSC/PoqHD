@@ -3,7 +3,8 @@
  *
  * Implements only the part of DirectDraw that 秦殇 (Gfx3D.dll CDD) uses,
  * on system memory surfaces, and shows the primary surface through the
- * Direct3D 11 renderer in a borderless window covering the monitor. The
+ * Direct3D 11 renderer in a borderless window covering the monitor or in a
+ * normal window. The
  * display mode is never changed.
  */
 #ifndef CORE_H
@@ -113,6 +114,9 @@ typedef struct
     int filter;                 /* upscaling filter, FILTER_* or 3 = Lanczos */
     BOOL vsync;
     int screenshot_key;
+    BOOL windowed;              /* 0 = borderless full screen, 1 = a normal resizable window */
+    RECT window;                /* windowed: outer position (left, top) and client size (right, bottom) */
+    BOOL window_max;
 } CONFIG;
 
 extern DDSTATE g_ddraw;
@@ -127,6 +131,9 @@ extern CONFIG g_config;
 void core_init();
 void core_set_window(HWND hwnd, BOOL exclusive);
 void core_set_mode(int width, int height, int bpp);
+
+/* switches between borderless full screen and a window; call on the window's thread */
+void core_set_windowed(BOOL windowed);
 void core_signal_frame();
 void core_hook_all();
 
