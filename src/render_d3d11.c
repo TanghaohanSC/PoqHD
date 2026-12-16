@@ -95,7 +95,15 @@ typedef struct
     ID3D11Texture2D* lit_tex;
     ID3D11ShaderResourceView* lit_srv;
     ID3D11RenderTargetView* lit_rtv;
-    ID3D11Buffer* cb_k;    DXGI_FORMAT frame_fmt;
+    ID3D11Buffer* cb_k;
+
+    /* the blurred frame behind the bars, small (stretched to the bars) */
+    ID3D11Texture2D* amb_tex;
+    ID3D11ShaderResourceView* amb_srv;
+    ID3D11RenderTargetView* amb_rtv;
+    int amb_w, amb_h;
+
+    DXGI_FORMAT frame_fmt;
     BOOL frame_565;                 /* the GPU samples B5G6R5 directly */
     WORD* frame_cpu;                /* 16 bit copy when it can not */
     int frame_bpp;
@@ -132,9 +140,44 @@ typedef struct
     WORD* gpu_px;                   /* the frame redone from the records */
     BYTE* gpu_st;                   /* per pixel: 0 not drawn, 1 drawn, 2 drawn in a way not redone */
     short* gpu_owner;               /* the record that drew it last */
+    short* gpu_base;                /* the record that last drew it over everything below */
+    short* gpu_min;                 /* per square: the records before this one are covered there */
     BYTE* gpu_tile;
     int gpu_w, gpu_h;
     float qp2[4];                   /* the next quad's p2 */
+
+    /* GPU drawing in one draw: the pictures in an atlas, the records as a buffer */
+    ID3D11VertexShader* vs_rec;
+    ID3D11PixelShader* ps_batch;
+    ID3D11Texture2D* atlas;
+    ID3D11ShaderResourceView* atlas_srv;
+    ID3D11Buffer* recs;
+    ID3D11ShaderResourceView* recs_srv;
+    float* rec_data;                /* 4 float4 per record */
+    BYTE* occ[POQHD_MAX_ART];       /* per picture: which 8x8 blocks have anything to show */
+
+    /* the frame's light as factors (premultiplied by whether there is light), game resolution */
+    ID3D11Texture2D* lf_tex;
+    ID3D11ShaderResourceView* lf_srv;
+    ID3D11RenderTargetView* lf_rtv;
+    ID3D11PixelShader* ps_lf;
+
+    /*
+     * Covered pixels never shaded: per frame pixel the record that last drew
+     * it over everything below (R16_UINT, game resolution) goes into the
+     * depth buffer, each record is drawn at its own number and only where
+     * that is not below it (early depth test).
+     */
+    D3D11TEX base_tex;
+    ID3D11Texture2D* depth_tex;
+    ID3D11DepthStencilView* dsv;
+    int depth_w, depth_h;
+    ID3D11PixelShader* ps_depth;
+    ID3D11DepthStencilState* ds_write;
+    ID3D11DepthStencilState* ds_test;
+    ID3D11DepthStencilState* ds_off;
+    ID3D11BlendState* blend_none;   /* no colour written */
+    BOOL depth_on;                  /* this frame's records are depth tested */
 
     /* weather particles */
     ID3D11VertexShader* vs_particle;
@@ -151,6 +194,169 @@ typedef struct
 } D3D11RENDERER;
 
 static D3D11RENDERER g_d3d11;
+
+#ifdef POQHD_DEV
+/*
+ * GPU time of the frame's steps (dev build): timestamps around them, read
+ * back four frames later, averaged over 300 frames into the log.
+ */
+#define PROF_MARKS 12
+#define PROF_RING 4
+
+static ID3D11Query* g_prof_dj[PROF_RING];
+static ID3D11Query* g_prof_ts[PROF_RING][PROF_MARKS];
+static const char* g_prof_name[PROF_MARKS];
+static BOOL g_prof_used[PROF_RING][PROF_MARKS];
+static BOOL g_prof_pending[PROF_RING];
+static int g_prof_slot;
+static double g_prof_sum[PROF_MARKS];
+static int g_prof_frames;
+
+static void prof_collect(int s)
+{
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+    UINT64 ts[PROF_MARKS];
+
+    if (!g_prof_pending[s] || ID3D11DeviceContext_GetData(g_d3d11.ctx, (ID3D11Asynchronous*)g_prof_dj[s], &dj, sizeof(dj), 0) != S_OK)
+        return;
+
+    g_prof_pending[s] = FALSE;
+
+    for (int i = 0; i < PROF_MARKS; i++)
+    {
+        if (g_prof_used[s][i] && ID3D11DeviceContext_GetData(g_d3d11.ctx, (ID3D11Asynchronous*)g_prof_ts[s][i], &ts[i], sizeof(UINT64), 0) != S_OK)
+            return;
+    }
+
+    if (dj.Disjoint || !dj.Frequency)
+        return;
+
+    int prev = -1;
+
+    for (int i = 0; i < PROF_MARKS; i++)
+    {
+        if (!g_prof_used[s][i])
+            continue;
+
+        if (prev >= 0)
+            g_prof_sum[i] += (double)(ts[i] - ts[prev]) * 1000.0 / dj.Frequency;
+
+        prev = i;
+    }
+
+    if (++g_prof_frames == 300)
+    {
+        char line[512];
+        int len = 0;
+        double total = 0;
+
+        for (int i = 1; i < PROF_MARKS; i++)
+        {
+            if (g_prof_name[i] && g_prof_sum[i] > 0)
+            {
+                len += _snprintf(line + len, sizeof(line) - len, " %s %.2f", g_prof_name[i], g_prof_sum[i] / g_prof_frames);
+                total += g_prof_sum[i] / g_prof_frames;
+            }
+        }
+
+        poqhd_log("gpu time (ms, %dx%d):%s; total %.2f\n", g_d3d11.bb_w, g_d3d11.bb_h, line, total);
+        memset(g_prof_sum, 0, sizeof(g_prof_sum));
+        g_prof_frames = 0;
+    }
+}
+
+static void prof_begin()
+{
+    int s = g_prof_slot;
+
+    if (!g_prof_dj[s])
+    {
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+
+        if (FAILED(ID3D11Device_CreateQuery(g_d3d11.device, &qd, &g_prof_dj[s])))
+            return;
+
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+
+        for (int i = 0; i < PROF_MARKS; i++)
+            ID3D11Device_CreateQuery(g_d3d11.device, &qd, &g_prof_ts[s][i]);
+    }
+
+    prof_collect(s);
+
+    if (g_prof_pending[s])
+        g_prof_pending[s] = FALSE;    /* not ready after four frames: dropped */
+
+    memset(g_prof_used[s], 0, sizeof(g_prof_used[s]));
+    ID3D11DeviceContext_Begin(g_d3d11.ctx, (ID3D11Asynchronous*)g_prof_dj[s]);
+}
+
+static void prof_mark(int i, const char* name)
+{
+    int s = g_prof_slot;
+
+    if (!g_prof_dj[s] || !g_prof_ts[s][i])
+        return;
+
+    g_prof_name[i] = name;
+    g_prof_used[s][i] = TRUE;
+    ID3D11DeviceContext_End(g_d3d11.ctx, (ID3D11Asynchronous*)g_prof_ts[s][i]);
+}
+
+static void prof_end()
+{
+    int s = g_prof_slot;
+
+    if (!g_prof_dj[s])
+        return;
+
+    ID3D11DeviceContext_End(g_d3d11.ctx, (ID3D11Asynchronous*)g_prof_dj[s]);
+    g_prof_pending[s] = TRUE;
+    g_prof_slot = (s + 1) % PROF_RING;
+}
+#else
+#define prof_begin()
+#define prof_mark(i, name)
+#define prof_end()
+#endif
+
+/*
+ * The atlas of the pictures GPU drawing uses: pages of ATLAS_SIZE squared,
+ * filled shelf by shelf; when it is full it starts over (the pictures of the
+ * frames after are put in again as they are drawn).
+ */
+#define ATLAS_SIZE 4096
+#define BATCH_MAX 16384             /* records (parts of them) in one draw */
+#define ATLAS_PAGES 2
+#define ATLAS_PAD 2
+#define ATLAS_SHELVES 256
+
+typedef struct
+{
+    int y, h, x;
+} ATLAS_SHELF;
+
+typedef struct
+{
+    DWORD gen;                      /* valid when it is the atlas's */
+    short page, x, y;               /* the picture's top left (inside its padding) */
+} ATLAS_LOC;
+
+static struct
+{
+    DWORD gen;
+    ATLAS_SHELF shelf[ATLAS_PAGES][ATLAS_SHELVES];
+    int shelves[ATLAS_PAGES];
+    int bottom[ATLAS_PAGES];
+    ATLAS_LOC loc[POQHD_MAX_ART];
+} g_atlas;
+
+static void d3d11_atlas_reset()
+{
+    g_atlas.gen++;
+    memset(g_atlas.shelves, 0, sizeof(g_atlas.shelves));
+    memset(g_atlas.bottom, 0, sizeof(g_atlas.bottom));
+}
 
 /* ID3DBlob, declared here to avoid depending on d3dcompiler headers */
 typedef struct D3DBLOB D3DBLOB;
@@ -218,8 +424,14 @@ static const char SHADERS_HLSL[] =
     "}\n"
     "\n"
     "float3 fetch(float2 uv) { return t0.SampleLevel(s0, uv, 0).rgb; }\n"
+    /* the frame squares GPU drawing draws (16 frame pixels each) */
+    "Texture2D t6 : register(t6);\n"
+    "bool gpu_square(float2 fp) { return t6.Load(int3(int2(floor(fp / 16)), 0)).r > 0.5; }\n"
     "\n"
-    /* Catmull-Rom in 9 bilinear taps; p1 = size, 1/size */
+    /*
+     * Catmull-Rom in 5 bilinear taps (the 9 tap form without its corners,
+     * whose weights are tiny); p1 = size, 1/size
+     */
     "float3 cubic(float2 uv)\n"
     "{\n"
     "    float2 sp = uv * p1.xy;\n"
@@ -231,11 +443,9 @@ static const char SHADERS_HLSL[] =
     "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
     "    float2 w12 = w1 + w2;\n"
     "    float2 a = (tc - 1.0) * p1.zw, b = (tc + w2 / w12) * p1.zw, c = (tc + 2.0) * p1.zw;\n"
-    "    float3 r =\n"
-    "        (fetch(float2(a.x, a.y)) * w0.x + fetch(float2(b.x, a.y)) * w12.x + fetch(float2(c.x, a.y)) * w3.x) * w0.y +\n"
-    "        (fetch(float2(a.x, b.y)) * w0.x + fetch(float2(b.x, b.y)) * w12.x + fetch(float2(c.x, b.y)) * w3.x) * w12.y +\n"
-    "        (fetch(float2(a.x, c.y)) * w0.x + fetch(float2(b.x, c.y)) * w12.x + fetch(float2(c.x, c.y)) * w3.x) * w3.y;\n"
-    "    return saturate(r);\n"
+    "    float3 r = fetch(float2(b.x, a.y)) * (w12.x * w0.y) + fetch(float2(a.x, b.y)) * (w0.x * w12.y) +\n"
+    "        fetch(b) * (w12.x * w12.y) + fetch(float2(c.x, b.y)) * (w3.x * w12.y) + fetch(float2(b.x, c.y)) * (w12.x * w3.y);\n"
+    "    return saturate(r / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y));\n"
     "}\n"
     "\n"
     "float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }\n"
@@ -269,6 +479,8 @@ static const char SHADERS_HLSL[] =
      */
     "float4 ps_world(VO i) : SV_Target\n"
     "{\n"
+    /* p0.w: GPU drawing draws its squares over this */
+    "    if (p0.w > 0.5 && gpu_square(i.uv * p1.xy)) return 0;\n"
     "    float3 c;\n"
     "    if (p0.x < 0.5) c = t0.Load(int3(min(int2(i.uv * p1.xy), int2(p1.xy) - 1), 0)).rgb;\n"
     "    else if (p0.x < 1.5) c = fetch(i.uv);\n"
@@ -350,8 +562,7 @@ static const char SHADERS_HLSL[] =
      */
     "Texture2D<uint> t3 : register(t3);\n"
     "Texture2D t4 : register(t4);\n"
-    "Texture2D t6 : register(t6);\n"
-    "bool gpu_square(float2 fp) { return t6.Load(int3(int2(floor(fp / 16)), 0)).r > 0.5; }\n"
+
     "float4 ps_hdart(VO i) : SV_Target\n"
     "{\n"
     "    float2 fp = i.uv;\n"
@@ -408,10 +619,9 @@ static const char SHADERS_HLSL[] =
     "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
     "    float2 w12 = w1 + w2;\n"
     "    float2 a = (tc - 1.0) * inv, b = (tc + w2 / w12) * inv, c = (tc + 2.0) * inv;\n"
-    "    return\n"
-    "        (t0.SampleLevel(s0, float2(a.x, a.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, a.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, a.y), 0) * w3.x) * w0.y +\n"
-    "        (t0.SampleLevel(s0, float2(a.x, b.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, b.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, b.y), 0) * w3.x) * w12.y +\n"
-    "        (t0.SampleLevel(s0, float2(a.x, c.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, c.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, c.y), 0) * w3.x) * w3.y;\n"
+    "    return (t0.SampleLevel(s0, float2(b.x, a.y), 0) * (w12.x * w0.y) + t0.SampleLevel(s0, float2(a.x, b.y), 0) * (w0.x * w12.y) +\n"
+    "        t0.SampleLevel(s0, b, 0) * (w12.x * w12.y) + t0.SampleLevel(s0, float2(c.x, b.y), 0) * (w3.x * w12.y) +\n"
+    "        t0.SampleLevel(s0, float2(b.x, c.y), 0) * (w12.x * w3.y)) / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);\n"
     "}\n"
     /*
      * Light at a frame position (p2.zw = frame size): the light records of
@@ -468,6 +678,91 @@ static const char SHADERS_HLSL[] =
     "    if (k & 32)\n"
     "    {\n"
     "        float3 lf = light_at(fp);\n"
+    "        c.rgb = max(c.rgb * lf - (lf < 0.9999 ? 0.5 / float3(31, 63, 31) : 0) * c.a, 0);\n"
+    "    }\n"
+    "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
+    "    return c;\n"
+    "}\n"
+    /*
+     * The records in one draw: 4 float4 each from t8, 6 vertices per record.
+     * a = the part drawn (frame pixels), b = the picture's top left in the
+     * frame and its size, c = its place in the atlas (t7: texel x, y, texels
+     * per frame pixel, page; a fill: its colour), d = opacity, kind (as
+     * ps_rec). dst.xy = frame -> backbuffer scale, dst.zw = offset, p0.xy =
+     * backbuffer size, p2.zw = frame size.
+     */
+    "Texture2DArray ta : register(t7);\n"
+    "Buffer<float4> rbuf : register(t8);\n"
+    "struct RO { float4 pos : SV_Position; float2 fp : TEXCOORD0; nointerpolation float4 b : TEXCOORD1;\n"
+    "    nointerpolation float4 c : TEXCOORD2; nointerpolation float4 d : TEXCOORD3; };\n"
+    "RO vs_rec(uint id : SV_VertexID)\n"
+    "{\n"
+    "    uint i = id / 6, v = id % 6;\n"
+    "    uint k = v < 3 ? v : (v == 3 ? 2 : (v == 4 ? 1 : 3));\n"
+    "    float4 a = rbuf.Load(i * 4);\n"
+    "    float2 fp = lerp(a.xy, a.zw, float2(k & 1, k >> 1));\n"
+    "    float2 p = fp * dst.xy + dst.zw;\n"
+    "    RO o;\n"
+    "    o.pos = float4(p.x / p0.x * 2 - 1, 1 - p.y / p0.y * 2, 0, 1);\n"
+    "    o.fp = fp; o.b = rbuf.Load(i * 4 + 1); o.c = rbuf.Load(i * 4 + 2); o.d = rbuf.Load(i * 4 + 3);\n"
+    "    o.pos.z = o.d.z / 65535.0;\n"
+    "    return o;\n"
+    "}\n"
+    /* the depth of a pixel: the number of the record that covers it (t10, frame pixels) */
+    "Texture2D<uint> tb : register(t10);\n"
+    "float ps_depth(VO i) : SV_Depth\n"
+    "{\n"
+    "    return tb.Load(int3(int2(i.uv), 0)) / 65535.0;\n"
+    "}\n"
+    "float4 cubic_atlas(float2 tp, float page)\n"
+    "{\n"
+    "    float2 size; float n; ta.GetDimensions(size.x, size.y, n);\n"
+    "    float2 inv = 1.0 / size;\n"
+    "    float2 tc = floor(tp - 0.5) + 0.5;\n"
+    "    float2 f = tp - tc;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 a = (tc - 1.0) * inv, b = (tc + w2 / w12) * inv, c = (tc + 2.0) * inv;\n"
+    "    return (ta.SampleLevel(s0, float3(b.x, a.y, page), 0) * (w12.x * w0.y) + ta.SampleLevel(s0, float3(a.x, b.y, page), 0) * (w0.x * w12.y) +\n"
+    "        ta.SampleLevel(s0, float3(b, page), 0) * (w12.x * w12.y) + ta.SampleLevel(s0, float3(c.x, b.y, page), 0) * (w3.x * w12.y) +\n"
+    "        ta.SampleLevel(s0, float3(b.x, c.y, page), 0) * (w12.x * w3.y)) / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);\n"
+    "}\n"
+    /* the light factors of a frame pixel from its light record (t1), as light_at's */
+    "float4 ps_lf(VO i) : SV_Target\n"
+    "{\n"
+    "    uint e = t1.Load(int3(int2(i.uv), 0));\n"
+    "    if ((e >> 16) == 0xFFFF) return 0;\n"
+    "    float lv = (e >> 16) / 256.0;\n"
+    "    int l = min((int)lv, 16);\n"
+    "    return float4(lerp(K[l].rgb, K[l + 1].rgb, saturate(lv - l)), 1);\n"
+    "}\n"
+    "Texture2D tl : register(t9);\n"
+    /* only the squares GPU drawing draws come here */
+    "float4 ps_batch(RO i) : SV_Target\n"
+    "{\n"
+    "    float2 fp = i.fp;\n"
+    "    uint k = (uint)i.d.y;\n"
+    "    float4 c;\n"
+    "    if ((k & 3) == 2) c = float4(i.c.rgb, 1);\n"
+    "    else\n"
+    "    {\n"
+    "        float2 tp = i.c.xy + (fp - i.b.xy) * i.c.z;\n"
+    "        int2 lo = int2(i.c.xy), hi = int2(i.c.xy + i.b.zw * i.c.z) - 1;\n"
+    "        c.rgb = cubic_atlas(tp, i.c.w).rgb;\n"
+    "        c.a = ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a;\n"
+    "        c.rgb *= c.a;\n"
+    "        c = saturate(c);\n"
+    "        c.rgb = min(c.rgb, c.a);\n"
+    "        if ((k & 3) == 1) c = float4(c.a > 0.001 ? c.rgb / c.a : 0, 1);\n"
+    "        c *= i.d.x;\n"
+    "    }\n"
+    "    if (k & 32)\n"
+    "    {\n"
+    "        float4 s = tl.SampleLevel(s0, fp / p2.zw, 0);\n"
+    "        float3 lf = s.a > 1e-4 ? s.rgb / s.a : 1;\n"
     "        c.rgb = max(c.rgb * lf - (lf < 0.9999 ? 0.5 / float3(31, 63, 31) : 0) * c.a, 0);\n"
     "    }\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
@@ -604,6 +899,35 @@ static BOOL d3d11_create_shaders()
         code->lpVtbl->Release(code);
     }
 
+    /* GPU drawing in one draw; without it record by record */
+    if (ok && d3d11_compile(compile, "vs_rec", "vs_4_0", &code))
+    {
+        ID3D11Device_CreateVertexShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.vs_rec);
+        code->lpVtbl->Release(code);
+    }
+
+    if (ok && d3d11_compile(compile, "ps_depth", "ps_4_1", &code))
+    {
+        ID3D11Device_CreatePixelShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_depth);
+        code->lpVtbl->Release(code);
+    }
+
+    if (ok && d3d11_compile(compile, "ps_lf", "ps_4_1", &code))
+    {
+        ID3D11Device_CreatePixelShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_lf);
+        code->lpVtbl->Release(code);
+    }
+
+    if (ok && d3d11_compile(compile, "ps_batch", "ps_4_1", &code))
+    {
+        ID3D11Device_CreatePixelShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_batch);
+        code->lpVtbl->Release(code);
+    }
+
     if (ok && d3d11_compile(compile, "ps_particle", "ps_4_0", &code))
     {
         ID3D11Device_CreatePixelShader(g_d3d11.device,
@@ -678,6 +1002,33 @@ static BOOL d3d11_create_states()
     bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
     ok = ok && SUCCEEDED(ID3D11Device_CreateBlendState(g_d3d11.device, &bld, &g_d3d11.blend_mul));
     ok = ok && SUCCEEDED(ID3D11Device_CreateRasterizerState(g_d3d11.device, &rd, &g_d3d11.raster));
+
+    /* GPU drawing's depth: written by the cover pass, tested (not written) by the records */
+    D3D11_DEPTH_STENCIL_DESC dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.DepthEnable = TRUE;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+
+    if (ok && FAILED(ID3D11Device_CreateDepthStencilState(g_d3d11.device, &dd, &g_d3d11.ds_write)))
+        g_d3d11.ds_write = NULL;
+
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dd.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+
+    if (ok && FAILED(ID3D11Device_CreateDepthStencilState(g_d3d11.device, &dd, &g_d3d11.ds_test)))
+        g_d3d11.ds_test = NULL;
+
+    dd.DepthEnable = FALSE;
+
+    if (ok && FAILED(ID3D11Device_CreateDepthStencilState(g_d3d11.device, &dd, &g_d3d11.ds_off)))
+        g_d3d11.ds_off = NULL;
+
+    bld.RenderTarget[0].BlendEnable = FALSE;
+    bld.RenderTarget[0].RenderTargetWriteMask = 0;
+
+    if (ok && FAILED(ID3D11Device_CreateBlendState(g_d3d11.device, &bld, &g_d3d11.blend_none)))
+        g_d3d11.blend_none = NULL;
 
     return ok;
 }
@@ -779,8 +1130,19 @@ static BOOL d3d11_create_swapchain()
     return ok;
 }
 
+static void d3d11_ambient_free()
+{
+    SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.amb_rtv);
+    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.amb_srv);
+    SAFE_RELEASE(ID3D11Texture2D, g_d3d11.amb_tex);
+    g_d3d11.amb_w = g_d3d11.amb_h = 0;
+}
+
 static void d3d11_light_free()
 {
+    SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lf_rtv);
+    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lf_srv);
+    SAFE_RELEASE(ID3D11Texture2D, g_d3d11.lf_tex);
     d3d11_tex_free(&g_d3d11.gl);
     SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lit_rtv);
     SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lit_srv);
@@ -871,6 +1233,7 @@ static BOOL d3d11_resize()
     }
 
     d3d11_light_free();
+    d3d11_ambient_free();
 
     if (g_ddraw.bpp == 32)
         d3d11_light_alloc(g_ddraw.width, g_ddraw.height);
@@ -962,6 +1325,7 @@ BOOL d3d11_release()
     d3d11_tex_free(&g_d3d11.text);
     d3d11_tex_free(&g_d3d11.cursor);
     d3d11_light_free();
+    d3d11_ambient_free();
     d3d11_tex_free(&g_d3d11.fps);
     d3d11_tex_free(&g_d3d11.menu);
     d3d11_tex_free(&g_d3d11.video);
@@ -1004,6 +1368,25 @@ BOOL d3d11_release()
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_solid);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_hdart);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_rec);
+    SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_rec);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_batch);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_lf);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_depth);
+    SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_write);
+    SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_test);
+    SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_off);
+    SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend_none);
+    SAFE_RELEASE(ID3D11DepthStencilView, g_d3d11.dsv);
+    SAFE_RELEASE(ID3D11Texture2D, g_d3d11.depth_tex);
+    d3d11_tex_free(&g_d3d11.base_tex);
+    g_d3d11.depth_w = g_d3d11.depth_h = 0;
+    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.atlas_srv);
+    SAFE_RELEASE(ID3D11Texture2D, g_d3d11.atlas);
+    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.recs_srv);
+    SAFE_RELEASE(ID3D11Buffer, g_d3d11.recs);
+    free(g_d3d11.rec_data);
+    g_d3d11.rec_data = NULL;
+    d3d11_atlas_reset();
     SAFE_RELEASE(ID3D11SamplerState, g_d3d11.linear);
     SAFE_RELEASE(ID3D11SamplerState, g_d3d11.point);
     SAFE_RELEASE(ID3D11Buffer, g_d3d11.cb);
@@ -1191,8 +1574,10 @@ static void gpu_redo_rows(void* ctx, int b, int e)
     WORD* px = g_d3d11.gpu_px;
     BYTE* st = g_d3d11.gpu_st;
     short* owner = g_d3d11.gpu_owner;
+    short* base_of = g_d3d11.gpu_base;
 
     memset(st + b * W, 0, (size_t)(e - b) * W);
+    memset(base_of + b * W, 0, (size_t)(e - b) * W * 2);
 
     for (int i = 0; i < l->n; i++)
     {
@@ -1274,6 +1659,7 @@ static void gpu_redo_rows(void* ctx, int b, int e)
                 px[row + x] = v;
                 st[row + x] = mark;
                 owner[row + x] = (short)i;
+                base_of[row + x] = (short)i;
             }
         }
     }
@@ -1294,6 +1680,17 @@ static void gpu_compare_rows(void* ctx, int b, int e)
         for (int tx = 0; tx < tw; tx++)
         {
             int why = 0;    /* 0 the same, 1 not drawn, 2 not redone, 3 differs */
+            short low = 32767;
+
+            for (int y = ty * GPU_SQUARE; y < min((ty + 1) * GPU_SQUARE, H); y++)
+            {
+                const short* bo = g_d3d11.gpu_base + y * W;
+
+                for (int x = tx * GPU_SQUARE; x < min((tx + 1) * GPU_SQUARE, W); x++)
+                    low = min(low, bo[x]);
+            }
+
+            g_d3d11.gpu_min[ty * tw + tx] = low;
 
             for (int y = ty * GPU_SQUARE; y < min((ty + 1) * GPU_SQUARE, H) && why < 3; y++)
             {
@@ -1368,6 +1765,10 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
         free(g_d3d11.gpu_st);
         free(g_d3d11.gpu_owner);
         free(g_d3d11.gpu_tile);
+        free(g_d3d11.gpu_base);
+        free(g_d3d11.gpu_min);
+        g_d3d11.gpu_base = malloc((size_t)W * H * 2);
+        g_d3d11.gpu_min = malloc((size_t)tw * th * 2);
         g_d3d11.gpu_px = malloc((size_t)W * H * 2);
         g_d3d11.gpu_st = malloc((size_t)W * H);
         g_d3d11.gpu_owner = malloc((size_t)W * H * 2);
@@ -1380,7 +1781,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     BYTE* st = g_d3d11.gpu_st;
     short* owner = g_d3d11.gpu_owner;
 
-    if (!px || !st || !owner || !g_d3d11.gpu_tile ||
+    if (!px || !st || !owner || !g_d3d11.gpu_tile || !g_d3d11.gpu_base || !g_d3d11.gpu_min ||
         !d3d11_tex_alloc(&g_d3d11.gpu_mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
     {
         g_d3d11.gpu_w = 0;
@@ -1414,6 +1815,16 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
 
         ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0);
         g_d3d11.gpu_on = ok > 0;
+    }
+
+    /* which record covers each pixel, for the depth test */
+    if (g_d3d11.gpu_on && g_d3d11.ps_depth && d3d11_tex_alloc(&g_d3d11.base_tex, W, H, DXGI_FORMAT_R16_UINT, TRUE) &&
+        SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.base_tex.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        for (int y = 0; y < H; y++)
+            memcpy((BYTE*)m.pData + y * m.RowPitch, g_d3d11.gpu_base + y * W, (size_t)W * 2);
+
+        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.base_tex.tex, 0);
     }
 
     static DWORD last_log;
@@ -1503,20 +1914,16 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     }
 }
 
-/* the original picture as a premultiplied texture, with its own alpha channel or without */
-static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a, BOOL with_alpha)
+/*
+ * The original picture as RGBA (straight), with its own alpha channel or
+ * without: see-through pixels coloured like their neighbours. In the scratch
+ * buffer.
+ */
+static DWORD* d3d11_art_pixels(POQHD_ART* a, BOOL with_alpha)
 {
-    D3D11TEX* t = with_alpha ? &g_d3d11.art_rgba_a[art] : &g_d3d11.art_rgba[art];
-
-    if (with_alpha && (!a->alpha || a->alpha == (BYTE*)1))
-        return NULL;
-
-    if (t->tex)
-        return t;
-
     DWORD* rgba = d3d11_scratch((size_t)a->w * a->h);
 
-    if (!rgba || !d3d11_tex_alloc(t, a->w, a->h, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE))
+    if (!rgba)
         return NULL;
 
     for (int i = 0; i < a->w * a->h; i++)
@@ -1581,11 +1988,383 @@ static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a, BOOL with_alpha)
         }
     }
 
+    return rgba;
+}
+
+/* the same as a texture of its own */
+static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a, BOOL with_alpha)
+{
+    D3D11TEX* t = with_alpha ? &g_d3d11.art_rgba_a[art] : &g_d3d11.art_rgba[art];
+
+    if (with_alpha && (!a->alpha || a->alpha == (BYTE*)1))
+        return NULL;
+
+    if (t->tex)
+        return t;
+
+    DWORD* rgba = d3d11_art_pixels(a, with_alpha);
+
+    if (!rgba || !d3d11_tex_alloc(t, a->w, a->h, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE))
+        return NULL;
+
     d3d11_upload(t, rgba, a->w * 4);
     return t;
 }
 
-/* the records, at the screen's resolution, in the squares where they reproduce the frame */
+/* room for a w x h picture (with its padding) in the atlas; FALSE when it is full */
+static BOOL d3d11_atlas_room(int w, int h, int* page, int* x, int* y)
+{
+    int pw = w + 2 * ATLAS_PAD, ph = h + 2 * ATLAS_PAD;
+
+    if (pw > ATLAS_SIZE || ph > ATLAS_SIZE)
+        return FALSE;
+
+    for (int p = 0; p < ATLAS_PAGES; p++)
+    {
+        /* a shelf about as high with room left */
+        for (int s = 0; s < g_atlas.shelves[p]; s++)
+        {
+            ATLAS_SHELF* sh = &g_atlas.shelf[p][s];
+
+            if (sh->h >= ph && sh->h <= ph + ph / 2 + 8 && sh->x + pw <= ATLAS_SIZE)
+            {
+                *page = p;
+                *x = sh->x;
+                *y = sh->y;
+                sh->x += pw;
+                return TRUE;
+            }
+        }
+
+        /* a new shelf */
+        if (g_atlas.shelves[p] < ATLAS_SHELVES && g_atlas.bottom[p] + ph <= ATLAS_SIZE)
+        {
+            ATLAS_SHELF* sh = &g_atlas.shelf[p][g_atlas.shelves[p]++];
+
+            sh->y = g_atlas.bottom[p];
+            sh->h = ph;
+            sh->x = pw;
+            g_atlas.bottom[p] += ph;
+            *page = p;
+            *x = 0;
+            *y = sh->y;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* the picture's place in the atlas, put in now if it is not; FALSE when it can not be */
+static BOOL d3d11_atlas_get(int art, POQHD_ART* a, BOOL with_alpha, ATLAS_LOC* out)
+{
+    ATLAS_LOC* l = &g_atlas.loc[art];
+
+    if (l->gen == g_atlas.gen)
+    {
+        *out = *l;
+        return TRUE;
+    }
+
+    if (with_alpha && (!a->alpha || a->alpha == (BYTE*)1))
+        return FALSE;
+
+    int page, x, y;
+
+    if (!d3d11_atlas_room(a->w, a->h, &page, &x, &y))
+        return FALSE;
+
+    const DWORD* rgba = d3d11_art_pixels(a, with_alpha);
+    int pw = a->w + 2 * ATLAS_PAD, ph = a->h + 2 * ATLAS_PAD;
+    DWORD* padded = rgba ? malloc((size_t)pw * ph * 4) : NULL;
+
+    if (!padded)
+        return FALSE;
+
+    /* the edge pixels repeated around it: the filter reads two pixels past the edge */
+    for (int j = 0; j < ph; j++)
+    {
+        int sy = min(max(j - ATLAS_PAD, 0), a->h - 1);
+
+        for (int i = 0; i < pw; i++)
+            padded[j * pw + i] = rgba[sy * a->w + min(max(i - ATLAS_PAD, 0), a->w - 1)];
+    }
+
+    D3D11_BOX box = { (UINT)x, (UINT)y, 0, (UINT)(x + pw), (UINT)(y + ph), 1 };
+    ID3D11DeviceContext_UpdateSubresource(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.atlas, (UINT)page, &box, padded, pw * 4, 0);
+    free(padded);
+
+    l->gen = g_atlas.gen;
+    l->page = (short)page;
+    l->x = (short)(x + ATLAS_PAD);
+    l->y = (short)(y + ATLAS_PAD);
+    *out = *l;
+    return TRUE;
+}
+
+/* which 8x8 blocks of a picture have anything to show (with its own alpha: alpha above 0) */
+static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
+{
+    if (g_d3d11.occ[art])
+        return g_d3d11.occ[art];
+
+    int bw = (a->w + 7) / 8, bh = (a->h + 7) / 8;
+    BYTE* o = calloc((size_t)bw * bh, 1);
+
+    if (!o)
+        return NULL;
+
+    for (int y = 0; y < a->h; y++)
+    {
+        for (int x = 0; x < a->w; x++)
+        {
+            int i = y * a->w + x;
+
+            if (a->orig[i] != 0xF81F && (!with_alpha || a->alpha[i]))
+                o[(y / 8) * bw + x / 8] = 1;
+        }
+    }
+
+    g_d3d11.occ[art] = o;
+    return o;
+}
+
+/* anything of the picture (at dx, dy) to show in the frame rectangle x0..x1, y0..y1 */
+static BOOL d3d11_art_shows(const BYTE* o, POQHD_ART* a, int dx, int dy, int x0, int y0, int x1, int y1)
+{
+    int bw = (a->w + 7) / 8;
+    int bx0 = max(x0 - dx, 0) / 8, by0 = max(y0 - dy, 0) / 8;
+    int bx1 = (min(x1 - dx, a->w) - 1) / 8, by1 = (min(y1 - dy, a->h) - 1) / 8;
+
+    for (int by = by0; by <= by1; by++)
+    {
+        for (int bx = bx0; bx <= bx1; bx++)
+        {
+            if (o[by * bw + bx])
+                return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* the light factors of the frame (t9), for lit records: one sample a pixel */
+static BOOL d3d11_light_factors()
+{
+    if (!g_d3d11.gl.srv || !g_d3d11.ps_lf)
+        return FALSE;
+
+    if (!g_d3d11.lf_tex)
+    {
+        D3D11_TEXTURE2D_DESC desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.Width = g_ddraw.width;
+        desc.Height = g_ddraw.height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
+        if (FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &g_d3d11.lf_tex)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.lf_tex, NULL, &g_d3d11.lf_srv)) ||
+            FAILED(ID3D11Device_CreateRenderTargetView(g_d3d11.device, (ID3D11Resource*)g_d3d11.lf_tex, NULL, &g_d3d11.lf_rtv)))
+        {
+            SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lf_rtv);
+            SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lf_srv);
+            SAFE_RELEASE(ID3D11Texture2D, g_d3d11.lf_tex);
+            return FALSE;
+        }
+    }
+
+    D3D11_VIEWPORT lvp = { 0, 0, (float)g_ddraw.width, (float)g_ddraw.height, 0, 1 };
+    D3D11_VIEWPORT bb_vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
+    ID3D11ShaderResourceView* none = NULL;
+
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &none);
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.lf_rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &lvp);
+    d3d11_quad(g_d3d11.gl.srv, g_d3d11.ps_lf, g_d3d11.point, 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h,
+        0, 0, (float)g_ddraw.width, (float)g_ddraw.height, NULL, NULL);
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &bb_vp);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &g_d3d11.lf_srv);
+    return TRUE;
+}
+
+/* the depth of the covered pixels, from the frame's cover records; FALSE: drawn without */
+static BOOL d3d11_depth_cover()
+{
+    if (!g_d3d11.ps_depth || !g_d3d11.ds_write || !g_d3d11.ds_test || !g_d3d11.ds_off || !g_d3d11.blend_none || !g_d3d11.base_tex.srv)
+        return FALSE;
+
+    if (g_d3d11.depth_w != g_d3d11.bb_w || g_d3d11.depth_h != g_d3d11.bb_h)
+    {
+        SAFE_RELEASE(ID3D11DepthStencilView, g_d3d11.dsv);
+        SAFE_RELEASE(ID3D11Texture2D, g_d3d11.depth_tex);
+
+        D3D11_TEXTURE2D_DESC desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.Width = g_d3d11.bb_w;
+        desc.Height = g_d3d11.bb_h;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_D16_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+        if (FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &g_d3d11.depth_tex)) ||
+            FAILED(ID3D11Device_CreateDepthStencilView(g_d3d11.device, (ID3D11Resource*)g_d3d11.depth_tex, NULL, &g_d3d11.dsv)))
+        {
+            SAFE_RELEASE(ID3D11Texture2D, g_d3d11.depth_tex);
+            g_d3d11.ps_depth = NULL;    /* not again */
+            return FALSE;
+        }
+
+        g_d3d11.depth_w = g_d3d11.bb_w;
+        g_d3d11.depth_h = g_d3d11.bb_h;
+    }
+
+    float vx = (float)g_ddraw.render.viewport.x, vy = (float)g_ddraw.render.viewport.y;
+
+    ID3D11DeviceContext_ClearDepthStencilView(g_d3d11.ctx, g_d3d11.dsv, D3D11_CLEAR_DEPTH, 0.0f, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, g_d3d11.dsv);
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend_none, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_write, 0);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 10, 1, &g_d3d11.base_tex.srv);
+    d3d11_quad(NULL, g_d3d11.ps_depth, g_d3d11.point, vx, vy, vx + g_ddraw.render.viewport.width, vy + g_ddraw.render.viewport.height,
+        0, 0, (float)g_ddraw.width, (float)g_ddraw.height, NULL, NULL);
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_off, 0);    /* the records drawn alone */
+    return TRUE;
+}
+
+#ifdef POQHD_DEV
+static double g_batch_area;    /* frame pixels drawn by the batch, per frame */
+static int g_batch_parts;
+#endif
+
+static BOOL d3d11_batch_init()
+{
+    if (g_d3d11.atlas)
+        return TRUE;
+
+    if (!g_d3d11.vs_rec || !g_d3d11.ps_batch)
+        return FALSE;
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width = td.Height = ATLAS_SIZE;
+    td.MipLevels = 1;
+    td.ArraySize = ATLAS_PAGES;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray.MipLevels = 1;
+    sd.Texture2DArray.ArraySize = ATLAS_PAGES;
+
+    D3D11_BUFFER_DESC bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.ByteWidth = BATCH_MAX * 4 * 16;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC bsd;
+    memset(&bsd, 0, sizeof(bsd));
+    bsd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    bsd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    bsd.Buffer.FirstElement = 0;
+    bsd.Buffer.NumElements = BATCH_MAX * 4;
+
+    g_d3d11.rec_data = malloc(bd.ByteWidth);
+
+    if (!g_d3d11.rec_data ||
+        FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &td, NULL, &g_d3d11.atlas)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.atlas, &sd, &g_d3d11.atlas_srv)) ||
+        FAILED(ID3D11Device_CreateBuffer(g_d3d11.device, &bd, NULL, &g_d3d11.recs)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.recs, &bsd, &g_d3d11.recs_srv)))
+    {
+        poqhd_log("d3d11: GPU drawing atlas failed\n");
+        SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.atlas_srv);
+        SAFE_RELEASE(ID3D11Texture2D, g_d3d11.atlas);
+        SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.recs_srv);
+        SAFE_RELEASE(ID3D11Buffer, g_d3d11.recs);
+        SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_rec);
+        free(g_d3d11.rec_data);
+        g_d3d11.rec_data = NULL;
+        return FALSE;
+    }
+
+    d3d11_atlas_reset();
+    return TRUE;
+}
+
+/* draws the records gathered so far in one draw */
+static void d3d11_batch_flush(int* n)
+{
+    if (!*n)
+        return;
+
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.recs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        memcpy(m.pData, g_d3d11.rec_data, (size_t)*n * 64);
+        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.recs, 0);
+
+        if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        {
+            D3D11CONSTANTS* c = m.pData;
+            memset(c, 0, sizeof(*c));
+            c->dst[0] = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+            c->dst[1] = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+            c->dst[2] = (float)g_ddraw.render.viewport.x;
+            c->dst[3] = (float)g_ddraw.render.viewport.y;
+            c->p0[0] = (float)g_d3d11.bb_w;
+            c->p0[1] = (float)g_d3d11.bb_h;
+            c->p2[2] = (float)g_ddraw.width;
+            c->p2[3] = (float)g_ddraw.height;
+            ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
+
+            ID3D11ShaderResourceView* none = NULL;
+
+            ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs_rec, NULL, 0);
+            ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 8, 1, &g_d3d11.recs_srv);
+            ID3D11DeviceContext_PSSetShader(g_d3d11.ctx, g_d3d11.ps_batch, NULL, 0);
+            ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 7, 1, &g_d3d11.atlas_srv);
+            ID3D11DeviceContext_PSSetSamplers(g_d3d11.ctx, 0, 1, &g_d3d11.linear);
+            ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+            if (g_d3d11.depth_on)
+                ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_test, 0);
+
+            ID3D11DeviceContext_Draw(g_d3d11.ctx, *n * 6, 0);
+
+            if (g_d3d11.depth_on)
+                ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_off, 0);
+            ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 8, 1, &none);
+            ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs, NULL, 0);
+        }
+    }
+
+    *n = 0;
+}
+
+/*
+ * The records, at the screen's resolution, in the squares where they
+ * reproduce the frame: in one draw from the atlas; a redrawn (HD) picture
+ * and what does not fit the atlas on its own, in order.
+ */
 static void d3d11_draw_gpu()
 {
     if (!g_d3d11.gpu_on || !g_d3d11.gpu_mask.srv)
@@ -1596,6 +2375,9 @@ static void d3d11_draw_gpu()
     float ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
     float tint = g_poqhd.gpu_draw == 2 ? 16.0f : 0.0f;
     const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+    BOOL batch = d3d11_batch_init();
+    int n = 0;
+    BOOL retried = FALSE;
 
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_d3d11.gpu_mask.srv);
@@ -1605,7 +2387,19 @@ static void d3d11_draw_gpu()
     {
         ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &g_d3d11.gl.srv);
         ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 1, 1, &g_d3d11.cb_k);
+
+        if (batch)
+        {
+            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+            prof_mark(5, "(records)");
+            d3d11_light_factors();
+            prof_mark(6, "light factors");
+            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+        }
     }
+
+    g_d3d11.depth_on = batch && d3d11_depth_cover();
+    prof_mark(7, "cover depth");
 
     for (int i = 0; i < l->n; i++)
     {
@@ -1617,11 +2411,107 @@ static void d3d11_draw_gpu()
 
         int base = r->mode & ~POQHD_REC_LIT;
         float lit = (r->mode & POQHD_REC_LIT) ? 32.0f : 0.0f;
+        POQHD_ART* a = base == POQHD_REC_FILL ? NULL : poqhd_art(r->art);
 
+        if (base != POQHD_REC_FILL && (!a || (base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE && base != POQHD_REC_HALF &&
+            base != POQHD_REC_LEVEL && base != POQHD_REC_ALPHA)))
+            continue;
+
+        BOOL hd = a && a->state == POQHD_ART_DECODED && base != POQHD_REC_ALPHA;
+        float alpha = base == POQHD_REC_HALF ? 0.5f : base == POQHD_REC_LEVEL ? r->param / 16.0f : 1.0f;
+
+        /* into the batch: in the squares drawn by the GPU where it is not covered, row by row */
+        if (batch && !hd)
+        {
+            ATLAS_LOC loc = { 0 };
+
+            if (a && !d3d11_atlas_get(r->art, a, base == POQHD_REC_ALPHA, &loc))
+            {
+                /* the atlas is full: what is gathered is drawn, the atlas starts over (once a frame) */
+                if (!retried)
+                {
+                    d3d11_batch_flush(&n);
+                    d3d11_atlas_reset();
+                    retried = TRUE;
+                }
+
+                if (!d3d11_atlas_get(r->art, a, base == POQHD_REC_ALPHA, &loc))
+                    goto alone;
+            }
+
+            float rec[16];
+
+            if (a)
+            {
+                rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
+                rec[8] = loc.x; rec[9] = loc.y; rec[10] = 1; rec[11] = loc.page;
+                rec[13] = (base == POQHD_REC_OPAQUE ? 1 : 0) + 8 + lit + tint;
+            }
+            else
+            {
+                rec[4] = rec[5] = rec[6] = rec[7] = 0;
+                rec[8] = ((r->color >> 11) & 31) / 31.0f; rec[9] = ((r->color >> 5) & 63) / 63.0f; rec[10] = (r->color & 31) / 31.0f; rec[11] = 0;
+                rec[13] = 2 + lit + tint;
+            }
+
+            rec[12] = alpha;
+            rec[14] = (float)i;    /* its depth */
+            rec[15] = 0;
+
+            /* the blocks of the picture with anything in them (an opaque paint shows all) */
+            const BYTE* occ = a && base != POQHD_REC_OPAQUE ? d3d11_art_occ(r->art, a, base == POQHD_REC_ALPHA) : NULL;
+
+            int tw = (g_ddraw.width + GPU_SQUARE - 1) / GPU_SQUARE;
+            int sx0 = (int)fx0 / GPU_SQUARE, sx1 = ((int)fx1 - 1) / GPU_SQUARE;
+            int sy0 = (int)fy0 / GPU_SQUARE, sy1 = ((int)fy1 - 1) / GPU_SQUARE;
+
+            for (int sy = sy0; sy <= sy1; sy++)
+            {
+                for (int sx = sx0; sx <= sx1; sx++)
+                {
+                    int s = sy * tw + sx;
+
+#define SHOWN(c) (g_d3d11.gpu_tile[sy * tw + (c)] == 255 && i >= g_d3d11.gpu_min[sy * tw + (c)] && \
+    (!occ || d3d11_art_shows(occ, a, r->dx, r->dy, (c) * GPU_SQUARE, sy * GPU_SQUARE, ((c) + 1) * GPU_SQUARE, (sy + 1) * GPU_SQUARE)))
+
+                    if (!SHOWN(sx))
+                        continue;
+
+                    /* a run of such squares */
+                    int ex = sx;
+
+                    while (ex + 1 <= sx1 && SHOWN(ex + 1))
+                        ex++;
+#undef SHOWN
+
+                    if (n == BATCH_MAX)
+                        d3d11_batch_flush(&n);
+
+                    float* q = g_d3d11.rec_data + n * 16;
+
+                    memcpy(q, rec, sizeof(rec));
+                    q[0] = max(fx0, (float)(sx * GPU_SQUARE));
+                    q[1] = max(fy0, (float)(sy * GPU_SQUARE));
+                    q[2] = min(fx1, (float)((ex + 1) * GPU_SQUARE));
+                    q[3] = min(fy1, (float)((sy + 1) * GPU_SQUARE));
+                    n++;
+#ifdef POQHD_DEV
+                    g_batch_parts++;
+                    g_batch_area += (q[2] - q[0]) * (q[3] - q[1]);
+#endif
+                    sx = ex;
+                }
+            }
+
+            continue;
+        }
+
+    alone:
+        d3d11_batch_flush(&n);
         g_d3d11.qp2[2] = (float)g_ddraw.width;
         g_d3d11.qp2[3] = (float)g_ddraw.height;
 
-        if (base == POQHD_REC_FILL)
+        if (!a)
         {
             float p0[4] = { ((r->color >> 11) & 31) / 31.0f, ((r->color >> 5) & 63) / 63.0f, (r->color & 31) / 31.0f, 0 };
             float p1[4] = { 0, 0, 1, 2 + tint + lit };
@@ -1631,17 +2521,11 @@ static void d3d11_draw_gpu()
             continue;
         }
 
-        POQHD_ART* a = poqhd_art(r->art);
-
-        if (!a || (base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE && base != POQHD_REC_HALF && base != POQHD_REC_LEVEL &&
-            base != POQHD_REC_ALPHA))
-            continue;
-
         D3D11TEX* t = NULL;
         float kind = (base == POQHD_REC_OPAQUE ? 1 : 0) + lit;
         float u0 = 0, us = 1;
 
-        if (a->state == POQHD_ART_DECODED && base != POQHD_REC_ALPHA)
+        if (hd)
         {
             t = &g_d3d11.art_hd[r->art];
 
@@ -1667,7 +2551,6 @@ static void d3d11_draw_gpu()
             kind += 8;
         }
 
-        float alpha = base == POQHD_REC_HALF ? 0.5f : base == POQHD_REC_LEVEL ? r->param / 16.0f : 1.0f;
         float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
         float p1[4] = { u0, us, alpha, kind + tint };
 
@@ -1677,11 +2560,23 @@ static void d3d11_draw_gpu()
             vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
     }
 
+    d3d11_batch_flush(&n);
+
     ID3D11ShaderResourceView* none = NULL;
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &none);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 7, 1, &none);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &none);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 10, 1, &none);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
-}
 
+    if (g_d3d11.depth_on)
+    {
+        ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, NULL);
+        ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, NULL, 0);
+    }
+
+    g_d3d11.depth_on = FALSE;
+}
 /* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
 static BOOL d3d11_upload_frame(const FRAMESRC* f)
 {
@@ -1833,13 +2728,65 @@ static void d3d11_draw_ambient(ID3D11ShaderResourceView* src, int src_w, int src
         u1 = (1.0f + f) / 2.0f;
     }
 
-    /* taps ~3.5% of the frame apart, 7x7 kernel (blur radius ~10% of the frame) */
-    float p0[4] = { 0.035f, 0.035f, 0, 0 };
+    /*
+     * Blurred at a small size (it has no detail to lose: taps ~3.5% of the
+     * frame apart, 7x7 kernel, blur radius ~10%), then stretched into the
+     * bars only: the frame covers the rest.
+     */
+    int aw = 192, ah = max(16, 192 * g_d3d11.bb_h / max(g_d3d11.bb_w, 1));
 
+    if (g_d3d11.amb_w != aw || g_d3d11.amb_h != ah)
+    {
+        d3d11_ambient_free();
+
+        D3D11_TEXTURE2D_DESC desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.Width = aw;
+        desc.Height = ah;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;    /* no steps in the stretched gradient */
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
+        if (FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &g_d3d11.amb_tex)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.amb_tex, NULL, &g_d3d11.amb_srv)) ||
+            FAILED(ID3D11Device_CreateRenderTargetView(g_d3d11.device, (ID3D11Resource*)g_d3d11.amb_tex, NULL, &g_d3d11.amb_rtv)))
+        {
+            d3d11_ambient_free();
+            return;
+        }
+
+        g_d3d11.amb_w = aw;
+        g_d3d11.amb_h = ah;
+    }
+
+    float p0[4] = { 0.035f, 0.035f, 0, 0 };
+    D3D11_VIEWPORT amb_vp = { 0, 0, (float)aw, (float)ah, 0, 1 };
+    D3D11_VIEWPORT bb_vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
+
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.amb_rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &amb_vp);
     d3d11_quad(src, g_d3d11.ps_ambient, g_d3d11.linear,
         0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, u0, v0, u1, v1, p0, NULL);
-}
+    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &bb_vp);
 
+    /* the bars: above, below, left and right of the frame */
+    float bw = (float)g_d3d11.bb_w, bh = (float)g_d3d11.bb_h;
+    float x0 = (float)g_ddraw.render.viewport.x, y0 = (float)g_ddraw.render.viewport.y;
+    float x1 = x0 + g_ddraw.render.viewport.width, y1 = y0 + g_ddraw.render.viewport.height;
+    float bars[4][4] = { { 0, 0, bw, y0 }, { 0, y1, bw, bh }, { 0, y0, x0, y1 }, { x1, y0, bw, y1 } };
+
+    for (int i = 0; i < 4; i++)
+    {
+        float* b = bars[i];
+
+        if (b[2] > b[0] && b[3] > b[1])
+            d3d11_quad(g_d3d11.amb_srv, g_d3d11.ps_copy, g_d3d11.linear, b[0], b[1], b[2], b[3], b[0] / bw, b[1] / bh, b[2] / bw, b[3] / bh, NULL, NULL);
+    }
+}
 /* the redrawn pictures the frame shows, over the upscaled frame */
 static void d3d11_draw_hdart()
 {
@@ -1923,8 +2870,12 @@ static void d3d11_draw_frame(ID3D11ShaderResourceView* src)
     /* the deband radius (outer ring) is given for a 1080p frame and scales with it */
     float deband = g_poqhd.deband > 0 ? g_poqhd.deband * g_ddraw.height / 1080.0f : 0.0f;
 
-    float p0[4] = { filter, deband, g_d3d11.frame_no, 0 };
+    BOOL gpu = g_d3d11.gpu_on && g_d3d11.gpu_mask.srv;
+    float p0[4] = { filter, deband, g_d3d11.frame_no, gpu ? 1.0f : 0.0f };
     float p1[4] = { (float)g_ddraw.width, (float)g_ddraw.height, 1.0f / g_ddraw.width, 1.0f / g_ddraw.height };
+
+    if (gpu)
+        ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_d3d11.gpu_mask.srv);
 
     d3d11_quad(src, g_d3d11.ps_world, g_d3d11.linear, x0, y0, x1, y1, 0, 0, 1, 1, p0, p1);
 }
@@ -2385,6 +3336,7 @@ DWORD WINAPI d3d11_render_main(void)
             continue;
         }
 
+
         EnterCriticalSection(&g_ddraw.cs);
 
         static int last_bpp;
@@ -2460,6 +3412,9 @@ DWORD WINAPI d3d11_render_main(void)
         }
 
 
+        prof_begin();
+        prof_mark(0, "start");
+
         static const float black[4] = { 0, 0, 0, 1 };
         D3D11_VIEWPORT vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
 
@@ -2473,6 +3428,7 @@ DWORD WINAPI d3d11_render_main(void)
         ID3D11DeviceContext_VSSetConstantBuffers(g_d3d11.ctx, 0, 1, &g_d3d11.cb);
         ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 0, 1, &g_d3d11.cb);
         ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+        prof_mark(1, "clear");
 
         BOOL video_frame = FALSE;
 
@@ -2484,11 +3440,14 @@ DWORD WINAPI d3d11_render_main(void)
         else if (g_d3d11.frame.srv)
         {
             ID3D11ShaderResourceView* world = d3d11_light_pass();
+            prof_mark(2, "light");
 
             if (g_ddraw.render.viewport.x != 0 || g_ddraw.render.viewport.y != 0)
                 d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
 
+            prof_mark(3, "sides");
             d3d11_draw_frame(world);
+            prof_mark(4, "frame");
             {
 #ifdef POQHD_DEV
                 LARGE_INTEGER q0, q1, qf;
@@ -2504,16 +3463,21 @@ DWORD WINAPI d3d11_render_main(void)
 
                 if (++n == 300)
                 {
-                    poqhd_log("gpu: draw calls %.2f ms a frame (%d records)\n", sum / n, g_d3d11.hd_list.n);
+                    poqhd_log("gpu: draw calls %.2f ms a frame (%d records, %d parts, %.1f frame pixels per pixel)\n", sum / n, g_d3d11.hd_list.n,
+                        g_batch_parts / n, g_batch_area / n / (g_ddraw.width * g_ddraw.height));
+                    g_batch_parts = 0;
+                    g_batch_area = 0;
                     sum = 0;
                     n = 0;
                 }
 #endif
             }
+            prof_mark(8, "records");
             d3d11_draw_hdart();
             d3d11_draw_weather();
             d3d11_draw_text();
             d3d11_draw_ui();
+            prof_mark(9, "ui");
         }
 
         float k = g_d3d11.bb_h / 1080.0f;
@@ -2529,6 +3493,9 @@ DWORD WINAPI d3d11_render_main(void)
 
         if (InterlockedExchange(&g_d3d11.screenshot, FALSE))
             d3d11_capture();
+
+        prof_mark(10, "overlays");
+        prof_end();
 
         g_d3d11.frame_no = (float)(((int)g_d3d11.frame_no + 1) & 1023);
 

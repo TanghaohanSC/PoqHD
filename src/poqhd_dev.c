@@ -26,7 +26,7 @@ static CREATESBMPPROC g_create_sbmp;
 static char g_dump_dir[MAX_PATH];
 static CRITICAL_SECTION g_dump_cs;
 
-#define DUMP_SEEN 65536
+#define DUMP_SEEN 262144
 static DWORD g_seen[DUMP_SEEN];
 static int g_seen_n;
 
@@ -323,9 +323,11 @@ static void dev_lib_dump()
 
     fclose(lf);
 }
+static CREATEXBMPPROC g_create_xbmp_next;    /* what the import pointed at */
+
 static int __cdecl dev_create_xbmp(void* data, BYTE** paper)
 {
-    int r = g_create_xbmp(data, paper);
+    int r = g_create_xbmp_next(data, paper);
 
     /* the menus run at 800x600; in a game the world's sprites are not wanted */
     if (r && paper && *paper && g_ddraw.width <= 800)
@@ -828,8 +830,12 @@ void poqhd_dev_init()
     CreateDirectoryA(g_dump_dir, NULL);
 
     g_create_sbmp = (CREATESBMPPROC)GetProcAddress(gfx, "?CreateSbmp@@YAPAVSBMP@@HH@Z");
-    g_create_xbmp = (CREATEXBMPPROC)dev_patch_import((BYTE*)GetModuleHandleA(NULL),
-        (void*)GetProcAddress(gfx, "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z"), (void*)dev_create_xbmp);
+    /* after hdart's hook when it has one; the Lib export reads with the game's own */
+    void* create = (void*)GetProcAddress(gfx, "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z");
+    void* hd = poqhd_hdart_xbmp_hook();
+
+    g_create_xbmp_next = (CREATEXBMPPROC)dev_patch_import((BYTE*)GetModuleHandleA(NULL), hd ? hd : create, (void*)dev_create_xbmp);
+    g_create_xbmp = g_create_xbmp_next ? (CREATEXBMPPROC)create : NULL;
 
     poqhd_log("dev: art dump %s to %s\n", g_create_xbmp && g_create_sbmp ? "on" : "unavailable", g_dump_dir);
 

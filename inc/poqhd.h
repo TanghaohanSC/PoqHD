@@ -193,7 +193,8 @@ BOOL poqhd_hdart_on();
 POQHD_ART* poqhd_art(int i);
 DWORD poqhd_art_hash(const WORD* px, int w, int h);
 void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color);
-BOOL poqhd_gpu_draw();      /* every picture recorded, the frame drawn by the GPU */
+BOOL poqhd_gpu_draw();
+void* poqhd_hdart_xbmp_hook();      /* every picture recorded, the frame drawn by the GPU */
 void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend);
 void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s, BOOL keyed);
 void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d, DWORD color);

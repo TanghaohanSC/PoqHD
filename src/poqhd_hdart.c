@@ -1300,6 +1300,12 @@ static void* hdart_import_patch(BYTE* base, void* fn, void* hook)
     return found;
 }
 
+/* CreateXBmp as hdart took it over (the dev build's dump goes after it), NULL if it did not */
+void* poqhd_hdart_xbmp_hook()
+{
+    return g_create_xbmp ? (void*)hdart_create_xbmp : NULL;
+}
+
 void poqhd_hdart_init()
 {
     HMODULE gfx = GetModuleHandleA("Gfx3D.dll");
