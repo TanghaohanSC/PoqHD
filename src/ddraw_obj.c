@@ -141,6 +141,36 @@ static void dd_gl_invalidate(SURFACE* s, const RECT* rc)
         for (int x = r.left; x < r.right; x++)
             s->gl[y * s->width + x] = (DWORD)LIGHT_NONE << 16;
 }
+/*
+ * The same for the frame's records: the game drawing on the primary itself
+ * (not the frame copy) changes the latest frame, whose records were taken with
+ * it; there they no longer say what is drawn. All of it: no records (the GPU
+ * shows the frame as it is); a part: the frame shows through there.
+ */
+static void dd_hd_invalidate(SURFACE* s, const RECT* rc)
+{
+    if (!s->primary || s->slot_count <= 0)
+        return;
+
+    EnterCriticalSection(&g_ddraw.cs);
+
+    POQHD_ART_LIST* l = s->slot_latest >= 0 ? s->slot_hd[s->slot_latest] : NULL;
+
+    if (l && l->n)
+    {
+        RECT r = { 0, 0, (LONG)s->width, (LONG)s->height };
+
+        if (rc)
+            IntersectRect(&r, &r, rc);
+
+        if (r.left <= 0 && r.top <= 0 && r.right >= (LONG)s->width && r.bottom >= (LONG)s->height)
+            l->n = 0;
+        else if (!IsRectEmpty(&r))
+            poqhd_hdart_list_other(l, s->width, s->height, r);
+    }
+
+    LeaveCriticalSection(&g_ddraw.cs);
+}
 /* -------------------------------------------------------------------------
  * pixel formats
  */
@@ -850,7 +880,10 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
 
     /* the frame copy (16 bit source, unkeyed) fills the GPU light buffer itself */
     if (!(src && src->bpp == 16 && This->bpp == 32 && !(flags & (DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE | DDBLT_COLORFILL))))
+    {
         dd_gl_invalidate(This, &d);
+        dd_hd_invalidate(This, &d);
+    }
 
     if (flags & DDBLT_COLORFILL)
     {
@@ -906,7 +939,10 @@ static HRESULT WINAPI dds_BltFast(SURFACE* This, DWORD x, DWORD y, SURFACE* src,
     dd_lock_pair(This);
 
     if (!(src->bpp == 16 && This->bpp == 32 && !((flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey)))
+    {
         dd_gl_invalidate(This, &d);
+        dd_hd_invalidate(This, &d);
+    }
 
     dd_copy(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey, src->colorkey);
     poqhd_hdart_blt(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey);
@@ -1041,6 +1077,7 @@ static HRESULT WINAPI dds_ReleaseDC(SURFACE* This, HDC dc)
     This->dc = NULL;
     LeaveCriticalSection(&This->cs);
     dd_gl_invalidate(This, NULL);
+    dd_hd_invalidate(This, NULL);
 
     if (This->primary)
         core_signal_frame();
@@ -1091,6 +1128,7 @@ static HRESULT WINAPI dds_Unlock(SURFACE* This, LPRECT rect)
 {
     POQHD_TRACE("dd.Unlock", NULL, This, 0, 0, 0, 0, 0);
     dd_gl_invalidate(This, NULL);
+    dd_hd_invalidate(This, NULL);
 
     if (This->primary)
         core_signal_frame();

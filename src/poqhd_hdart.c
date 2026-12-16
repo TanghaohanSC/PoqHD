@@ -1114,8 +1114,8 @@ static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 {
     int r = g_create_xbmp(data, paper);
 
-    /* the menus only: the world's sprites are not looked at */
-    if (!r || !paper || !*paper || !g_poqhd.menu)
+    /* the menus and dialogs being made only: the world's sprites are not looked at */
+    if (!r || !paper || !*paper || !(g_poqhd.menu || poqhd_menus_creating_dialog()))
         return r;
 
     BYTE* p = *paper;
@@ -1564,6 +1564,12 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
 void poqhd_hdart_add(SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
     hdart_list_add(&s->hd, s->width, s->height, art, dx, dy, r, mode, param, color);
+}
+
+/* a part of a list's picture drawn some other way: there the picture shows through (ddraw_obj.c, the frames of the primary) */
+void poqhd_hdart_list_other(POQHD_ART_LIST* l, int w, int h, RECT r)
+{
+    hdart_list_add(&l, w, h, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
 }
 
 /*
@@ -3238,7 +3244,6 @@ void poqhd_hdart_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s, B
 
     BOOL all = poqhd_gpu_draw() && dst->bpp == 16;
     BOOL listed = src->hd && src->hd->n;
-
     if (!listed && !all)
         return;
 

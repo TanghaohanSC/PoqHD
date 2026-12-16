@@ -1567,7 +1567,14 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     static DWORD last_log;
     static int last_ok = -1;
 
-    if (GetTickCount() - last_log > 5000 && ok != last_ok)
+    /* a frame much unlike the game's is logged at once (dev: single bad frames, e.g. after switching a setting) */
+    static DWORD last_bad;
+    BOOL bad = j.count[3] > 200 && GetTickCount() - last_bad > 500;
+
+    if (bad)
+        last_bad = GetTickCount();
+
+    if ((GetTickCount() - last_log > 5000 && ok != last_ok) || bad)
     {
         last_log = GetTickCount();
         last_ok = ok;

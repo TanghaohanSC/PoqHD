@@ -130,19 +130,38 @@ static BOOL menus_patch_size(BYTE* base)
     return TRUE;
 }
 
-#ifdef POQHD_DEV
-/* which page is made (the background pictures it creates are logged by poqhd_hdart.c) */
-#define RVA_DIALOG_CREATE   0xFE7A0     /* cdecl (name, CDialogBox** out, parent, ?, show), the dialogs of DialogInfo.ini */
+/*
+ * A dialog of DialogInfo.ini being made: the pictures it loads are looked at
+ * by poqhd_hdart.c (its background may be laid out again) even in the game,
+ * where the world's pictures are not.
+ */
+#define RVA_DIALOG_CREATE   0xFE7A0     /* cdecl (name, CDialogBox** out, parent, ?, show) */
 typedef int(__cdecl* DIALOGCREATEPROC)(const char* name, void** out, void* parent, int a, int b);
 static DIALOGCREATEPROC g_dialog_create;
+static DWORD g_creating_thread;
+static int g_creating;
 
 static int __cdecl menus_dialog_create(const char* name, void** out, void* parent, int a, int b)
 {
+#ifdef POQHD_DEV
     poqhd_log("menus: dialog %s\n", name ? name : "?");
-    return g_dialog_create(name, out, parent, a, b);
-}
 #endif
+    DWORD thread = g_creating_thread;
 
+    g_creating_thread = GetCurrentThreadId();
+    g_creating++;
+
+    int r = g_dialog_create(name, out, parent, a, b);
+
+    g_creating--;
+    g_creating_thread = thread;
+    return r;
+}
+
+BOOL poqhd_menus_creating_dialog()
+{
+    return g_creating > 0 && g_creating_thread == GetCurrentThreadId();
+}
 /* ---- the layout ---- */
 
 /*
@@ -629,9 +648,7 @@ void poqhd_menus_init()
 
     g_mode_tramp[0] = (MODEPROC)menus_hook(base + RVA_MODE_SET, (void*)menus_mode_set_hook);
     g_mode_tramp[1] = (MODEPROC)menus_hook(base + RVA_MODE_CHANGE, (void*)menus_mode_change_hook);
-#ifdef POQHD_DEV
     g_dialog_create = (DIALOGCREATEPROC)menus_hook(base + RVA_DIALOG_CREATE, (void*)menus_dialog_create);
-#endif
     poqhd_settings_init();
 
     if (!menus_patch_size(base))

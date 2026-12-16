@@ -63,6 +63,7 @@ float poqhd_ui_scale_for(int percent, int height);
 void poqhd_menus_init();
 void poqhd_menus_size(int* w, int* h);
 BOOL poqhd_menus_laid_out();
+BOOL poqhd_menus_creating_dialog();
 
 /* PoqHD's settings in the game's settings panel (poqhd_settings.c): a section added from row Y0 of the panel (568x373), ADD rows; hdart/settings_panel.py reads these */
 #define POQHD_SETTINGS_Y0 338
@@ -263,6 +264,7 @@ BOOL poqhd_hdart_on();
 POQHD_ART* poqhd_art(int i);
 DWORD poqhd_art_hash(const WORD* px, int w, int h);
 void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color);
+void poqhd_hdart_list_other(POQHD_ART_LIST* l, int w, int h, RECT r);
 BOOL poqhd_gpu_draw();              /* every picture recorded, the frame drawn by the GPU */
 void* poqhd_hdart_xbmp_hook();
 void poqhd_art_hd_want(int art);    /* a pack picture's redrawn version read in the background */
