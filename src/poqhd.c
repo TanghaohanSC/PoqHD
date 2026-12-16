@@ -405,7 +405,9 @@ void poqhd_init()
     poqhd_glow_init();
     poqhd_laa_init();
     poqhd_memlog_init();
+#ifdef POQHD_DEV
     poqhd_hang_init();
+#endif
 #ifdef POQHD_DEV
     poqhd_dev_init();
 #endif

@@ -1,8 +1,16 @@
 /*
+ * Development build only (probes are not released).
+ *
  * PoqHD hang log: when the game window stops answering messages for a few
  * seconds, the call stacks of the game's main thread and of the render thread
  * are written to poqhd.log (module + offset), once per hang. A hang otherwise
  * leaves nothing behind: Windows only reports "stopped responding".
+ *
+ * Threads are never suspended to look at them: GetThreadContext on another
+ * thread has the kernel take the context in that thread (a kernel APC) and
+ * wait for it. A suspended thread whose suspender ends first (the process
+ * exits while one is being looked at: ExitProcess ends every other thread)
+ * stays suspended for good, and the process never ends.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -12,6 +20,8 @@
 #include <tlhelp32.h>
 #include "core.h"
 #include "poqhd.h"
+
+#ifdef POQHD_DEV
 
 #define HANG_AFTER_MS   3000
 
@@ -46,7 +56,7 @@ static BOOL hang_is_code(DWORD addr)
 
 static void hang_log_thread(const char* what, DWORD tid)
 {
-    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
 
     if (!t)
         return;
@@ -55,57 +65,51 @@ static void hang_log_thread(const char* what, DWORD tid)
     memset(&ctx, 0, sizeof(ctx));
     ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
 
-    if (SuspendThread(t) != (DWORD)-1)
+    if (GetThreadContext(t, &ctx))
     {
-        if (GetThreadContext(t, &ctx))
+        char line[2048], where[128];
+        int len;
+
+        hang_describe(ctx.Eip, where, sizeof(where));
+        len = _snprintf(line, sizeof(line), "hang: %s thread %u at %s, stack:", what, (unsigned)tid, where);
+
+        /*
+         * Return addresses on the stack (frame pointers are not reliable in
+         * every module). The stack is copied page by page: reading it
+         * directly would fault on its guard page.
+         */
+        static DWORD sp[2048];
+        BYTE* at = (BYTE*)ctx.Esp;
+        int words = 0, found = 0;
+
+        while (words < 2048)
         {
-            char line[2048], where[128];
-            int len;
+            SIZE_T chunk = min(4096 - ((DWORD)at & 4095), (SIZE_T)(2048 - words) * 4), got = 0;
 
-            hang_describe(ctx.Eip, where, sizeof(where));
-            len = _snprintf(line, sizeof(line), "hang: %s thread %u at %s, stack:", what, (unsigned)tid, where);
+            if (!ReadProcessMemory(GetCurrentProcess(), at, sp + words, chunk, &got) || got != chunk)
+                break;
 
-            /*
-             * Return addresses on the stack (frame pointers are not reliable in
-             * every module). The stack is copied page by page: reading it
-             * directly would fault on its guard page.
-             */
-            static DWORD sp[2048];
-            BYTE* at = (BYTE*)ctx.Esp;
-            int words = 0, found = 0;
-
-            while (words < 2048)
-            {
-                SIZE_T chunk = min(4096 - ((DWORD)at & 4095), (SIZE_T)(2048 - words) * 4), got = 0;
-
-                if (!ReadProcessMemory(GetCurrentProcess(), at, sp + words, chunk, &got) || got != chunk)
-                    break;
-
-                words += (int)(chunk / 4);
-                at += chunk;
-            }
-
-            for (int i = 0; i < words && found < 24 && len < (int)sizeof(line) - 80; i++)
-            {
-                if (hang_is_code(sp[i]))
-                {
-                    hang_describe(sp[i], where, sizeof(where));
-                    len += _snprintf(line + len, sizeof(line) - len, " %s", where);
-                    found++;
-                }
-            }
-
-            poqhd_log("%s\n", line);
+            words += (int)(chunk / 4);
+            at += chunk;
         }
 
-        ResumeThread(t);
+        for (int i = 0; i < words && found < 24 && len < (int)sizeof(line) - 80; i++)
+        {
+            if (hang_is_code(sp[i]))
+            {
+                hang_describe(sp[i], where, sizeof(where));
+                len += _snprintf(line + len, sizeof(line) - len, " %s", where);
+                found++;
+            }
+        }
+
+        poqhd_log("%s\n", line);
     }
 
     CloseHandle(t);
 }
 
 
-#ifdef POQHD_DEV
 /* -------------------------------------------------------------------------
  * sampling profiler (development build only): about 1000 times a second the game thread and the render
  * thread are stopped for a moment and where they are is counted; every minute
@@ -153,9 +157,7 @@ static void prof_sample(PROF_THREAD* p, HANDLE thread)
     memset(&ctx, 0, sizeof(ctx));
     ctx.ContextFlags = CONTEXT_CONTROL;
 
-    if (SuspendThread(thread) == (DWORD)-1)
-        return;
-
+    /* the thread runs on: its stack above esp stays committed, read while it changes (a sample) */
     if (GetThreadContext(thread, &ctx))
     {
         p->samples++;
@@ -181,9 +183,14 @@ static void prof_sample(PROF_THREAD* p, HANDLE thread)
 
                 for (int i = 0; i < 1024 && sp + i < end; i++)
                 {
-                    if (sp[i] >= g_exe_lo && sp[i] < g_exe_hi)
+                    DWORD v;
+
+                    if (!ReadProcessMemory(GetCurrentProcess(), sp + i, &v, 4, NULL))
+                        break;
+
+                    if (v >= g_exe_lo && v < g_exe_hi)
                     {
-                        prof_add(p->caller, sp[i]);
+                        prof_add(p->caller, v);
                         found = 0;
                         break;
                     }
@@ -194,8 +201,6 @@ static void prof_sample(PROF_THREAD* p, HANDLE thread)
                 prof_add(p->caller, 0xFFFFFFFF);
         }
     }
-
-    ResumeThread(thread);
 }
 
 static int prof_cmp(const void* a, const void* b)
@@ -330,7 +335,7 @@ static DWORD WINAPI prof_main(LPVOID unused)
             if (game)
                 CloseHandle(game);
 
-            game = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+            game = OpenThread(THREAD_GET_CONTEXT, FALSE, tid);
             game_tid = tid;
         }
 
@@ -358,7 +363,6 @@ static DWORD WINAPI prof_main(LPVOID unused)
         }
     }
 }
-#endif
 
 static DWORD WINAPI hang_main(LPVOID unused)
 {
@@ -397,6 +401,32 @@ static DWORD WINAPI hang_main(LPVOID unused)
     }
 }
 
+/* ---- exit: the process still there 5 s after its window was destroyed ---- */
+
+static DWORD WINAPI exit_watch(LPVOID unused)
+{
+    Sleep(5000);
+    poqhd_log("exit: still running 5 s after the window was destroyed, the threads:\n");
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te = { sizeof(te) };
+
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+        if (te.th32OwnerProcessID == GetCurrentProcessId() && te.th32ThreadID != GetCurrentThreadId())
+            hang_log_thread("exit", te.th32ThreadID);
+
+    CloseHandle(snap);
+    return 0;
+}
+
+void poqhd_exit_watch()
+{
+    HANDLE t = CreateThread(NULL, 0, exit_watch, NULL, 0, NULL);
+
+    if (t)
+        CloseHandle(t);
+}
+
 void poqhd_hang_init()
 {
     HANDLE t = CreateThread(NULL, 0, hang_main, NULL, 0, NULL);
@@ -407,7 +437,6 @@ void poqhd_hang_init()
         CloseHandle(t);
     }
 
-#ifdef POQHD_DEV
     t = CreateThread(NULL, 0, prof_main, NULL, 0, NULL);
 
     if (t)
@@ -415,5 +444,6 @@ void poqhd_hang_init()
         SetThreadPriority(t, THREAD_PRIORITY_TIME_CRITICAL);
         CloseHandle(t);
     }
-#endif
 }
+
+#endif

@@ -1136,6 +1136,9 @@ static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
     free(cov);
 }
 
+/* the light of the lit records being added (game thread): set while the light functions record */
+static int g_rec_light, g_rec_lv;
+
 static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
     hdart_rect_and(&r, 0, 0, w, h);
@@ -1154,6 +1157,15 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     POQHD_ART_LIST* l = *lp;
     POQHD_ART_REC n = { (short)art, (BYTE)mode, (BYTE)param, (short)dx, (short)dy,
         (short)r.left, (short)r.top, (short)r.right, (short)r.bottom, color };
+
+    if (mode & POQHD_REC_LIT)
+    {
+        n.light = (BYTE)g_rec_light;
+        n.lv = (short)g_rec_lv;
+
+        if (g_rec_light && g_rec_light != POQHD_LIGHT_FIXED)
+            l->grid = poqhd_light_grid_now();
+    }
 
     if (g_gpu)
     {
@@ -1410,6 +1422,7 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
     }
 
     POQHD_ART_LIST* copy = malloc(sizeof(POQHD_ART_LIST));
+    int light = g_rec_light, lv = g_rec_lv;
 
     if (!copy)
         return;
@@ -1443,8 +1456,17 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         if (mode == POQHD_REC_LIT)
             m = !(m & POQHD_REC_LIT) && base != POQHD_REC_OTHER ? m | POQHD_REC_LIT : POQHD_REC_OTHER;
 
+        /* lit before: its own light; lit now: the light it is copied through */
+        g_rec_light = (o->mode & POQHD_REC_LIT) ? o->light : light;
+        g_rec_lv = (o->mode & POQHD_REC_LIT) ? o->lv : lv;
         hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
     }
+
+    g_rec_light = light;
+    g_rec_lv = lv;
+
+    if (copy->grid && !(*dst ? (*dst)->grid : 0) && *dst)
+        (*dst)->grid = copy->grid;
 
     free(copy);
 }
@@ -1683,13 +1705,24 @@ static int __attribute__((thiscall)) hdart_imp_noclip(BYTE* self, BYTE* dst, int
 /*
  * Drawn through the scene's light (poqhd_light.c): a picture (sprite) with its
  * top left at x, y and size w x h, or a buffer (the scene) copied to the same
- * place, the part x, y, w, h. 50% blends are not drawn on the GPU (yet).
+ * place, the part x, y, w, h. light, lv: how (POQHD_LIGHT_*), kept with the
+ * records so the GPU lights them itself.
  */
-void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend)
+static void hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend);
+
+void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv)
 {
     if (!g_on || !poqhd_gpu_draw() || !src || !dst || src == dst || TlsGetValue(g_tls))
         return;
 
+    g_rec_light = light;
+    g_rec_lv = lv;
+    hdart_lit(src, dst, x, y, w, h, clip, blend);
+    g_rec_light = g_rec_lv = 0;
+}
+
+static void hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend)
+{
     int dw, dh;
     RECT dclip, r = { x, y, x + w, y + h };
     POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &dclip);
@@ -1702,20 +1735,21 @@ void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int
     if (clip)
         hdart_rect_and(&r, clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
 
-    if (blend)
-    {
-        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
-        return;
-    }
-
     int art = hdart_paper_art(src);
 
     if (art < 0 && *(void**)src == g_rtbmp_vtbl)
         art = hdart_paper_art_make(src);
 
-    if (art >= 0)
+    /* a sprite: lit, or lit and 50% over what is below (with its light known: drawn on the GPU) */
+    if (art >= 0 && (!blend || g_rec_light))
     {
-        hdart_list_add(to, dw, dh, art, x, y, r, POQHD_REC_KEYED | POQHD_REC_LIT, 0, 0);
+        hdart_list_add(to, dw, dh, art, x, y, r, (blend ? POQHD_REC_HALF : POQHD_REC_KEYED) | POQHD_REC_LIT, 0, 0);
+        return;
+    }
+
+    if (blend)
+    {
+        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
         return;
     }
 

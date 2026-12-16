@@ -1033,10 +1033,27 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         core_layout();
         break;
 
+#ifdef POQHD_DEV
+    case WM_CLOSE:
+        poqhd_log("exit: the window is asked to close\n");
+        break;
+#endif
+
     case WM_DESTROY:
+        /* dev: each step of the way out in the log, a process that does not end shows where it stopped */
+#ifdef POQHD_DEV
+        poqhd_log("exit: window destroyed\n");
+        poqhd_exit_watch();
+#endif
         core_save_window();
         core_stop_renderer();
+#ifdef POQHD_DEV
+        poqhd_log("exit: render thread stopped\n");
+#endif
         d3d11_release();
+#ifdef POQHD_DEV
+        poqhd_log("exit: renderer released\n");
+#endif
         break;
     }
 
@@ -1172,6 +1189,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
+#ifdef POQHD_DEV
+        poqhd_log("exit: ddraw detached (%s)\n", reserved ? "process exit" : "unloaded");
+#endif
         timeEndPeriod(1);
         SetThreadExecutionState(ES_CONTINUOUS);
     }

@@ -373,6 +373,76 @@ static inline int level_index(int level)
 }
 
 /* -------------------------------------------------------------------------
+ * the light grid of each frame, for GPU drawing: copied when the scene is
+ * lit, kept for GRID_KEEP frames (the renderer works a frame or two behind)
+ */
+#define GRID_KEEP 8
+
+static POQHD_LIGHTMAP g_grids[GRID_KEEP];
+static size_t g_grid_size[GRID_KEEP];
+static volatile LONG g_grid_id;
+
+static void grid_snapshot(const GRID* g)
+{
+    if (!poqhd_gpu_draw() || g->rows <= 0 || g->cols <= 0)
+        return;
+
+    DWORD id = (DWORD)g_grid_id + 1;
+    int k = id % GRID_KEEP;
+    size_t n = (size_t)g->rows * g->cols;
+    POQHD_LIGHTMAP* s = &g_grids[k];
+
+    if (g_grid_size[k] < n)
+    {
+        BYTE* p = realloc(s->levels, n);
+
+        if (!p)
+            return;
+
+        s->levels = p;
+        g_grid_size[k] = n;
+    }
+
+    s->id = 0;
+    for (int r = 0; r < g->rows; r++)
+        memcpy(s->levels + (size_t)r * g->cols, g->levels + (size_t)r * g->stride, g->cols);
+
+    s->rows = g->rows;
+    s->cols = g->cols;
+    s->id = id;
+    InterlockedExchange(&g_grid_id, (LONG)id);
+}
+
+DWORD poqhd_light_grid_now()
+{
+    return (DWORD)g_grid_id;
+}
+
+const POQHD_LIGHTMAP* poqhd_light_grid(DWORD id)
+{
+    const POQHD_LIGHTMAP* s = &g_grids[id % GRID_KEEP];
+
+    return id && s->id == id && (DWORD)g_grid_id - id < GRID_KEEP - 2 ? s : NULL;
+}
+
+int poqhd_light_grid_level(const POQHD_LIGHTMAP* g, int x, int y)
+{
+    GRID q = { g->levels, g->cols, g->rows, g->cols };
+
+    return grid_level(&q, x, y);
+}
+
+WORD poqhd_light_pixel(WORD c, int level, int x, int y)
+{
+    return light_pixel(c, level_index(level), BAYER[y & 3][x & 3]);
+}
+
+WORD poqhd_light_blend(WORD c, WORD under, int level, int x, int y)
+{
+    return blend_pixel(c, under, level_index(level), BAYER[y & 3][x & 3]);
+}
+
+/* -------------------------------------------------------------------------
  * scene
  */
 
@@ -859,7 +929,8 @@ static void __fastcall light_scene(BYTE* mgr, void* edx, BYTE* dst, BYTE* src, B
         if (j.w > 0 && h > 0 && (j.x0 + j.w - 1) / 4 - j.x0 / 4 + 1 <= MAX_COLUMNS)
         {
             core_parallel_for(h, scene_rows, &j);
-            poqhd_hdart_lit(src, dst, j.x0, j.y0, j.w, h, NULL, FALSE);
+            grid_snapshot(&j.grid);
+            poqhd_hdart_lit(src, dst, j.x0, j.y0, j.w, h, NULL, FALSE, POQHD_LIGHT_SCENE, 0);
         }
 
         dbuf_unprepare(src);
@@ -1076,7 +1147,9 @@ static int sprite_draw(BYTE* dst, BYTE* spr, int x, int y, GRECT* clip, const SP
     }
 
     dbuf_unprepare(dst);
-    poqhd_hdart_lit(spr, dst, x, y, sr->w, sr->h, (const int*)clip, l->blend);
+    poqhd_hdart_lit(spr, dst, x, y, sr->w, sr->h, (const int*)clip, l->blend,
+        l->mode == LIGHT_FIXED ? POQHD_LIGHT_FIXED : l->mode == LIGHT_ROW ? POQHD_LIGHT_ROW : POQHD_LIGHT_GRID,
+        l->mode == LIGHT_FIXED ? l->level : l->mode == LIGHT_ROW ? l->base_y : 0);
     return 1;
 }
 

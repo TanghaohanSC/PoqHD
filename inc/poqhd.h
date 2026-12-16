@@ -123,9 +123,11 @@ void poqhd_weather_init();
 void poqhd_glow_init();
 void poqhd_memlog_init();
 void poqhd_hang_init();
+void poqhd_exit_watch();            /* the window is gone: where every thread is if the process is still there 5 s later */
 /* development build only */
 void poqhd_dev_init();
 void poqhd_dev_frame();
+
 
 /* development build: one frame's drawing operations, see poqhd_dev.c */
 #ifdef POQHD_DEV
@@ -173,6 +175,12 @@ typedef struct
 #define POQHD_REC_OTHER 6           /* a paint mode not drawn on the GPU (yet) */
 #define POQHD_REC_LIT 0x80          /* flag: lit by the scene's light (keyed, opaque, fill) */
 
+/* how a lit record is lit (POQHD_ART_REC.light) */
+#define POQHD_LIGHT_SCENE 1         /* drawn into the scene, which is lit as a whole by the grid */
+#define POQHD_LIGHT_GRID 2          /* a sprite lit per pixel by the grid */
+#define POQHD_LIGHT_ROW 3           /* lit by the grid on row lv (the object's base) */
+#define POQHD_LIGHT_FIXED 4         /* one level: lv = level * 256 */
+
 #define POQHD_MAX_ART_REC 4096
 
 typedef struct
@@ -183,12 +191,16 @@ typedef struct
     short dx, dy;               /* where the picture's top left is */
     short x0, y0, x1, y1;       /* the part painted */
     WORD color;
+    BYTE light;                 /* POQHD_LIGHT_*, 0: lit as the frame's light records say (or not lit) */
+    BYTE pad;
+    short lv;
 } POQHD_ART_REC;
 
 typedef struct POQHD_ART_LIST
 {
     int n;
     BOOL overflow;              /* records were lost: the list is not the whole picture */
+    DWORD grid;                 /* the light grid its lit records use (poqhd_light_grid) */
     POQHD_ART_REC r[POQHD_MAX_ART_REC];
 } POQHD_ART_LIST;
 void poqhd_hdart_init();
@@ -200,7 +212,20 @@ BOOL poqhd_gpu_draw();              /* every picture recorded, the frame drawn b
 void* poqhd_hdart_xbmp_hook();
 void poqhd_art_hd_want(int art);    /* a pack picture's redrawn version read in the background */
 void poqhd_art_hd_drop(int art);    /* its pixels let go (uploaded) */
-void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend);
+void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv);
+
+/* the scene's light grid of a frame (poqhd_light.c): level per 4x4 cell, kept for a few frames */
+typedef struct
+{
+    DWORD id;
+    int rows, cols;             /* packed: cols bytes a row */
+    BYTE* levels;
+} POQHD_LIGHTMAP;
+DWORD poqhd_light_grid_now();
+const POQHD_LIGHTMAP* poqhd_light_grid(DWORD id);
+int poqhd_light_grid_level(const POQHD_LIGHTMAP* g, int x, int y);     /* level * 256 */
+WORD poqhd_light_pixel(WORD c, int level, int x, int y);                 /* as the game lights it */
+WORD poqhd_light_blend(WORD c, WORD under, int level, int x, int y);     /* lit, 50% over under */
 void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s, BOOL keyed);
 void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d, DWORD color);
 void poqhd_laa_init();

@@ -50,6 +50,7 @@ typedef struct
     float p0[4];
     float p1[4];
     float p2[4];
+    float p3[4];        /* ps_rec: x = its own light (kind * 16384 + value, as ps_batch's d.w) */
 } D3D11CONSTANTS;
 
 typedef struct
@@ -145,6 +146,7 @@ typedef struct
     BYTE* gpu_tile;
     int gpu_w, gpu_h;
     float qp2[4];                   /* the next quad's p2 */
+    float qp3[4];                   /* and p3 */
 
     /* GPU drawing in one draw: the pictures in an atlas, the records as a buffer */
     ID3D11VertexShader* vs_rec;
@@ -191,6 +193,10 @@ typedef struct
 
     float frame_no;
     LONG screenshot;
+    BOOL gpu_all;                       /* every square drawn from the records */
+    D3D11TEX grid_tex;                  /* the frame's light grid (R8_UINT, a level per 4x4 pixels) */
+    DWORD grid_id;
+    BOOL grid_on;
 } D3D11RENDERER;
 
 static D3D11RENDERER g_d3d11;
@@ -385,7 +391,7 @@ typedef HRESULT(WINAPI* D3D11CREATEDEVICEPROC)(
 static const char SHADERS_HLSL[] =
     "Texture2D t0 : register(t0);\n"
     "SamplerState s0 : register(s0);\n"
-    "cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; float4 p2; };\n"
+    "cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; float4 p2; float4 p3; };\n"
     "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "\n"
     "VO vs_main(uint id : SV_VertexID)\n"
@@ -422,7 +428,7 @@ static const char SHADERS_HLSL[] =
     "        float lf = lv / 256.0;\n"
     "        int l = min((int)lf, 16);\n"
     "        float3 k = lerp(K[l].rgb, K[l + 1].rgb, saturate(lf - l));\n"
-    "        float3 o = v * k - (k < 0.9999 ? 0.5 : 0.0);\n"
+    "        float3 o = v * k;\n"
     "        c = saturate(o / float3(31, 63, 31));\n"
     "    }\n"
     "    return float4(c, 1);\n"
@@ -633,6 +639,29 @@ static const char SHADERS_HLSL[] =
      * the four nearest frame pixels (t1, unlit colour | level << 16),
      * interpolated, as per channel factors (K, see ps_light).
      */
+    /*
+     * The scene's light grid (t11, level per 4x4 cell) at a frame position, as
+     * grid_level (poqhd_light.c) places it, continuous: a redrawn picture gets
+     * the light between the frame's pixels too
+     */
+    "Texture2D<uint> tg : register(t11);\n"
+    "float grid_lf(float2 q)\n"
+    "{\n"
+    "    uint cols, rows; tg.GetDimensions(cols, rows);\n"
+    "    float rf = clamp((64 * q.y + 96) / 256, 0, rows - 1), cf = clamp((64 * q.x - 96) / 256, 0, cols - 1);\n"
+    "    int r0 = (int)rf, c0 = (int)cf, r1 = min(r0 + 1, (int)rows - 1), c1 = min(c0 + 1, (int)cols - 1);\n"
+    "    float wy = rf - r0, wx = cf - c0;\n"
+    "    float a = lerp((float)tg.Load(int3(c0, r0, 0)), (float)tg.Load(int3(c1, r0, 0)), wx);\n"
+    "    float b = lerp((float)tg.Load(int3(c0, r1, 0)), (float)tg.Load(int3(c1, r1, 0)), wx);\n"
+    "    return lerp(a, b, wy);\n"
+    "}\n"
+    "float3 light_k(float lf) { int l = min((int)lf, 16); return lerp(K[l].rgb, K[l + 1].rgb, saturate(lf - l)); }\n"
+    /* a record's own light: w = kind * 16384 + value (a row, a level * 256), kind > 0 */
+    "float3 own_light(float2 fp, float w)\n"
+    "{\n"
+    "    float lk = floor(w / 16384), lv = w - lk * 16384;\n"
+    "    return light_k(lk > 3.5 ? lv / 256 : grid_lf(lk > 2.5 ? float2(fp.x - 0.5, lv) : fp - 0.5));\n"
+    "}\n"
     "float3 light_at(float2 fp)\n"
     "{\n"
     "    float2 b = floor(fp - 0.5), f = fp - 0.5 - b;\n"
@@ -679,12 +708,8 @@ static const char SHADERS_HLSL[] =
     "        if ((k & 3) == 1) c = float4(c.a > 0.001 ? c.rgb / c.a : 0, 1);\n"
     "        c *= p1.z;\n"
     "    }\n"
-    /* lit like the frame's light pass: factor, half a 565 step off below 1 */
-    "    if (k & 32)\n"
-    "    {\n"
-    "        float3 lf = light_at(fp);\n"
-    "        c.rgb = max(c.rgb * lf - (lf < 0.9999 ? 0.5 / float3(31, 63, 31) : 0) * c.a, 0);\n"
-    "    }\n"
+    /* lit: its own light, or the frame's light records; the light as meant (v * K, no integer truncation) */
+    "    if (k & 32) c.rgb *= p3.x > 0.5 ? own_light(fp, p3.x) : light_at(fp);\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
     "    return c;\n"
     "}\n"
@@ -768,9 +793,11 @@ static const char SHADERS_HLSL[] =
     "    }\n"
     "    if (k & 32)\n"
     "    {\n"
-    "        float4 s = tl.SampleLevel(s0, fp / p2.zw, 0);\n"
-    "        float3 lf = s.a > 1e-4 ? s.rgb / s.a : 1;\n"
-    "        c.rgb = max(c.rgb * lf - (lf < 0.9999 ? 0.5 / float3(31, 63, 31) : 0) * c.a, 0);\n"
+    /* d.w: its light, kind * 16384 + value (a row, a level * 256); kind 0: the frame's light records */
+    "        float3 lf;\n"
+    "        if (i.d.w > 0.5) lf = own_light(fp, i.d.w);\n"
+    "        else { float4 s = tl.SampleLevel(s0, fp / p2.zw, 0); lf = s.a > 1e-4 ? s.rgb / s.a : 1; }\n"
+    "        c.rgb *= lf;\n"
     "    }\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
     "    return c;\n"
@@ -1442,7 +1469,9 @@ static void d3d11_quad(
     memcpy(c->p0, p0 ? p0 : (float[4]) { 0 }, sizeof(c->p0));
     memcpy(c->p1, p1 ? p1 : (float[4]) { 0 }, sizeof(c->p1));
     memcpy(c->p2, g_d3d11.qp2, sizeof(c->p2));
+    memcpy(c->p3, g_d3d11.qp3, sizeof(c->p3));
     memset(g_d3d11.qp2, 0, sizeof(g_d3d11.qp2));
+    memset(g_d3d11.qp3, 0, sizeof(g_d3d11.qp3));
 
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
 
@@ -1568,10 +1597,18 @@ typedef struct
     const POQHD_ART_LIST* l;
     BOOL lit_ok;
     int W, H, tw;
+    const POQHD_LIGHTMAP* grid;   /* the light grid of the records that carry their light, or NULL */
     LONG count[4];          /* squares the same, not drawn, not redone, different */
     LONG differ_mode[8];
     LONG sample;            /* the first different pixel */
 } GPUJOB;
+
+/* a scene pixel (unlit, 4) lit as the scene pass lights it */
+static inline void gpu_scene_lit(WORD* px, BYTE* st, int p, int x, int y, const POQHD_LIGHTMAP* grid)
+{
+    px[p] = poqhd_light_pixel(px[p], poqhd_light_grid_level(grid, x, y), x, y);
+    st[p] = 1 | (st[p] & 16);
+}
 
 static void gpu_redo_rows(void* ctx, int b, int e)
 {
@@ -1579,6 +1616,7 @@ static void gpu_redo_rows(void* ctx, int b, int e)
     const POQHD_ART_LIST* l = j->l;
     int W = j->W;
     BOOL lit_ok = j->lit_ok;
+    const POQHD_LIGHTMAP* grid = j->grid;
     WORD* px = g_d3d11.gpu_px;
     BYTE* st = g_d3d11.gpu_st;
     short* owner = g_d3d11.gpu_owner;
@@ -1601,11 +1639,19 @@ static void gpu_redo_rows(void* ctx, int b, int e)
         BOOL pic = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE || base == POQHD_REC_HALF || base == POQHD_REC_LEVEL ||
             base == POQHD_REC_ALPHA;
         BOOL blended = base == POQHD_REC_HALF || base == POQHD_REC_LEVEL || base == POQHD_REC_ALPHA;
-        BYTE mark = lit ? 3 : 1;    /* lit: compared unlit, with the frame's light records */
+
+        /*
+         * Its own light: in the scene (4: unlit until the scene is lit, then as
+         * the scene pass lights it) or a sprite (lit as drawn, 1). Otherwise lit
+         * (3): compared unlit, with the frame's light records.
+         */
+        int lk = lit && r->light && (r->light == POQHD_LIGHT_FIXED || grid) ? r->light : 0;
+        BYTE mark = !lit ? 1 : lk == POQHD_LIGHT_SCENE ? 4 : lk ? 1 : 3;
 
         /* drawn in a way not redone, or a picture not known: those pixels can not be compared */
         if ((pic && (!a || r->x0 - r->dx < 0 || r->y0 - r->dy < 0 || r->x1 - r->dx > a->w || r->y1 - r->dy > a->h)) ||
-            (!pic && base != POQHD_REC_FILL) || (lit && !lit_ok) ||
+            (!pic && base != POQHD_REC_FILL) || (lit && !lk && !lit_ok) ||
+            (lk && lk != POQHD_LIGHT_SCENE && (base == POQHD_REC_LEVEL || base == POQHD_REC_ALPHA)) ||
             (base == POQHD_REC_ALPHA && (!a->alpha || a->alpha == (BYTE*)1)))
         {
             for (int y = y0; y < y1; y++)
@@ -1628,6 +1674,8 @@ static void gpu_redo_rows(void* ctx, int b, int e)
             for (int x = x0; x < x1; x++)
             {
                 WORD v;
+                int level = lk == POQHD_LIGHT_FIXED ? r->lv : lk == POQHD_LIGHT_ROW ? poqhd_light_grid_level(grid, x, r->lv) :
+                    lk == POQHD_LIGHT_GRID ? poqhd_light_grid_level(grid, x, y) : 0;
 
                 if (base == POQHD_REC_FILL)
                 {
@@ -1643,9 +1691,31 @@ static void gpu_redo_rows(void* ctx, int b, int e)
                     if (al && al[x] == 0)
                         continue;
 
+                    /* a lit sprite 50% over what is below: as the game blends it, over the lit scene */
+                    if (blended && lk && lk != POQHD_LIGHT_SCENE)
+                    {
+                        if ((st[row + x] & 15) == 4)
+                            gpu_scene_lit(px, st, row + x, x, y, grid);
+
+                        if ((st[row + x] & 15) != 1)
+                        {
+                            st[row + x] = 2;
+                            owner[row + x] = (short)i;
+                            continue;
+                        }
+
+                        px[row + x] = poqhd_light_blend(v, px[row + x], level, x, y);
+                        st[row + x] = 1 | (st[row + x] & 16);
+                        owner[row + x] = (short)i;
+                        continue;
+                    }
+
                     if (blended)
                     {
-                        /* over what is below, which has to be known (and lit alike) */
+                        /* over what is below, which has to be known (and lit alike); the scene below lit first */
+                        if (mark == 1 && (st[row + x] & 15) == 4 && grid)
+                            gpu_scene_lit(px, st, row + x, x, y, grid);
+
                         if ((st[row + x] & 15) != mark)
                         {
                             st[row + x] = 2;
@@ -1664,12 +1734,25 @@ static void gpu_redo_rows(void* ctx, int b, int e)
                     }
                 }
 
+                if (lk && lk != POQHD_LIGHT_SCENE)
+                    v = poqhd_light_pixel(v, level, x, y);
+
                 px[row + x] = v;
                 st[row + x] = mark;
                 owner[row + x] = (short)i;
                 base_of[row + x] = (short)i;
             }
         }
+
+    }
+
+    /* the scene's pixels nothing was drawn over: lit as the scene pass lights them */
+    if (grid)
+    {
+        for (int y = b; y < e; y++)
+            for (int x = 0; x < W; x++)
+                if ((st[y * W + x] & 15) == 4)
+                    gpu_scene_lit(px, st, y * W + x, x, y, grid);
     }
 }
 
@@ -1805,7 +1888,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
 
     const POQHD_ART_LIST* l = &g_d3d11.hd_list;
     BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
-    GPUJOB j = { f, l, lit_ok, W, H, tw, { 0 }, { 0 }, -1 };
+    GPUJOB j = { f, l, lit_ok, W, H, tw, poqhd_light_grid(l->grid), { 0 }, { 0 }, -1 };
 
     /* the frame redone from the records, then compared square by square */
     core_parallel_for(H, gpu_redo_rows, &j);
@@ -1823,6 +1906,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
 
         ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0);
         g_d3d11.gpu_on = ok > 0;
+        g_d3d11.gpu_all = ok == tw * th;
     }
 
     /* which record covers each pixel, for the depth test */
@@ -1842,6 +1926,19 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     {
         last_log = GetTickCount();
         last_ok = ok;
+
+#ifdef POQHD_DEV
+        /* lit records: with their own light (kind: scene, sprite, row, fixed), and without */
+        int own[5] = { 0 };
+
+        for (int i = 0; i < l->n; i++)
+            if (l->r[i].mode & POQHD_REC_LIT)
+                own[l->r[i].light <= 4 ? l->r[i].light : 0]++;
+
+        poqhd_log("gpu: lit records %d scene, %d sprite, %d row, %d fixed, %d without their light; grid %s\n",
+            own[1], own[2], own[3], own[4], own[0], j.grid ? "kept" : "none");
+#endif
+
         poqhd_log("gpu: %d records%s, %d of %d squares drawn (%d%%); not drawn %d, not redone %d, different %d "
             "(keyed %d opaque %d half %d level %d fill %d lit %d)%s\n",
             l->n, l->overflow ? " (some lost)" : "", ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ,
@@ -2446,6 +2543,41 @@ static void d3d11_batch_flush(int* n)
  * reproduce the frame: in one draw from the atlas; a redrawn (HD) picture
  * and what does not fit the atlas on its own, in order.
  */
+/* the frame's light grid as a texture (R8_UINT, its size), put in when it changed; FALSE if there is none */
+static BOOL d3d11_grid_upload(DWORD id)
+{
+    const POQHD_LIGHTMAP* g = poqhd_light_grid(id);
+
+    if (!g)
+        return FALSE;
+
+    if (g_d3d11.grid_id == id && g_d3d11.grid_tex.tex)
+        return TRUE;
+
+    if (!g_d3d11.grid_tex.tex || g_d3d11.grid_tex.w != g->cols || g_d3d11.grid_tex.h != g->rows)
+    {
+        d3d11_tex_free(&g_d3d11.grid_tex);
+
+        if (!d3d11_tex_alloc(&g_d3d11.grid_tex, g->cols, g->rows, DXGI_FORMAT_R8_UINT, FALSE))
+            return FALSE;
+    }
+
+    ID3D11DeviceContext_UpdateSubresource(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.grid_tex.tex, 0, NULL, g->levels, g->cols, 0);
+
+    if (g->id != id)
+        return FALSE;   /* written over meanwhile */
+
+    g_d3d11.grid_id = id;
+    return TRUE;
+}
+
+/* a lit record's own light for the shaders (kind * 16384 + value), 0: none known (the frame's light records) */
+static float d3d11_rec_light(const POQHD_ART_REC* r)
+{
+    return (r->mode & POQHD_REC_LIT) && r->light && (r->light == POQHD_LIGHT_FIXED || g_d3d11.grid_on) ?
+        r->light * 16384.0f + min(max(r->lv, 0), 16383) : 0;
+}
+
 static void d3d11_draw_gpu()
 {
     if (!g_d3d11.gpu_on || !g_d3d11.gpu_mask.srv)
@@ -2463,13 +2595,24 @@ static void d3d11_draw_gpu()
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_d3d11.gpu_mask.srv);
 
-    /* the light records and factors of the frame (only verified when there are) */
+    /* the light grid of the frame for the records that carry their light */
+    ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 1, 1, &g_d3d11.cb_k);
+    g_d3d11.grid_on = d3d11_grid_upload(l->grid);
+
+    if (g_d3d11.grid_on)
+        ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 11, 1, &g_d3d11.grid_tex.srv);
+
+    /* the light records and factors of the frame (only verified when there are), for lit records without their own light */
+    BOOL old_light = FALSE;
+
+    for (int i = 0; i < l->n && !old_light; i++)
+        old_light = (l->r[i].mode & POQHD_REC_LIT) && (!l->r[i].light || (l->r[i].light != POQHD_LIGHT_FIXED && !g_d3d11.grid_on));
+
     if (g_d3d11.gl.srv)
     {
         ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &g_d3d11.gl.srv);
-        ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 1, 1, &g_d3d11.cb_k);
 
-        if (batch)
+        if (batch && old_light)
         {
             ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
             prof_mark(5, "(records)");
@@ -2552,7 +2695,7 @@ static void d3d11_draw_gpu()
 
             rec[12] = alpha;
             rec[14] = (float)i;    /* its depth */
-            rec[15] = 0;
+            rec[15] = d3d11_rec_light(r);
 
             /* the blocks of the picture with anything in them (an opaque paint shows all) */
             const BYTE* occ = a && base != POQHD_REC_OPAQUE ? d3d11_art_occ(r->art, a, base == POQHD_REC_ALPHA) : NULL;
@@ -2650,6 +2793,7 @@ static void d3d11_draw_gpu()
         float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
         float p1[4] = { u0, us, alpha, kind + tint };
 
+        g_d3d11.qp3[0] = d3d11_rec_light(r);
         g_d3d11.qp2[0] = (float)t->w;
         g_d3d11.qp2[1] = (float)t->h;
         d3d11_quad(t->srv, g_d3d11.ps_rec, g_d3d11.linear,
@@ -2663,6 +2807,7 @@ static void d3d11_draw_gpu()
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 7, 1, &none);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &none);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 10, 1, &none);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 11, 1, &none);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
 
     if (g_d3d11.depth_on)
@@ -2766,20 +2911,28 @@ static BOOL d3d11_upload_frame(const FRAMESRC* f)
     return text_changed;
 }
 
-/* lights the frame on the GPU when there is light input; returns the texture the world passes read */
-static ID3D11ShaderResourceView* d3d11_light_pass()
+/* the light factors of the levels (cb_k) for the frame's light pass and the lit records; FALSE if there are none */
+static BOOL d3d11_light_k()
 {
     float k[18][4];
     D3D11_MAPPED_SUBRESOURCE m;
 
-    if (!g_d3d11.gl_on || !g_d3d11.lit_rtv || g_poqhd.light_smooth != 2 || !poqhd_light_factors(k) ||
+    if (g_poqhd.light_smooth != 2 || !g_d3d11.cb_k || !poqhd_light_factors(k) ||
         FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb_k, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
     {
-        return g_d3d11.frame.srv;
+        return FALSE;
     }
 
     memcpy(m.pData, k, sizeof(k));
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb_k, 0);
+    return TRUE;
+}
+
+/* lights the frame on the GPU when there is light input; returns the texture the world passes read */
+static ID3D11ShaderResourceView* d3d11_light_pass(BOOL k_ok)
+{
+    if (!g_d3d11.gl_on || !g_d3d11.lit_rtv || !k_ok)
+        return g_d3d11.frame.srv;
 
     D3D11_VIEWPORT lit_vp = { 0, 0, (float)g_ddraw.width, (float)g_ddraw.height, 0, 1 };
     D3D11_VIEWPORT bb_vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
@@ -3535,14 +3688,24 @@ DWORD WINAPI d3d11_render_main(void)
         }
         else if (g_d3d11.frame.srv)
         {
-            ID3D11ShaderResourceView* world = d3d11_light_pass();
+            /*
+             * Every square drawn from the records and no sides around the
+             * frame: the game's own frame is not shown, nor lit.
+             */
+            BOOL k_ok = d3d11_light_k();
+            BOOL sides = g_ddraw.render.viewport.x != 0 || g_ddraw.render.viewport.y != 0;
+            BOOL records_only = g_d3d11.gpu_on && g_d3d11.gpu_all && !sides;
+            ID3D11ShaderResourceView* world = records_only ? NULL : d3d11_light_pass(k_ok);
             prof_mark(2, "light");
 
-            if (g_ddraw.render.viewport.x != 0 || g_ddraw.render.viewport.y != 0)
+            if (sides)
                 d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
 
             prof_mark(3, "sides");
-            d3d11_draw_frame(world);
+
+            if (!records_only)
+                d3d11_draw_frame(world);
+
             prof_mark(4, "frame");
             {
 #ifdef POQHD_DEV
