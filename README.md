@@ -62,6 +62,7 @@
 | 高 DPI 屏幕 | 弹出对话框极小 | 对话框按 DPI 放大 |
 | 崩溃上报 | 崩溃时由 BugTrap 自动上传转储 | 拦截上传，转储留在本地 |
 | 多人游戏按钮 | 向已关闭的发行商服务器查询（发送本机 MAC），窗口卡住十几秒后提示未开放 | 不再查询，立即提示未开放 |
+| 数据表错误 | 火系攻击 +40% 的装备属性 ID 写错，这条属性不起作用；糖葫芦的回血效果没有定义；十全大补丸掉在地上显示成铜戈；超级朱厌和赵高召唤的朱厌的技能名缺五行后缀，无法攻击 | 游戏读取数据表时在内存里改正（游戏文件不动），每处修改前先核对原值 |
 | 日志 | 无 | poqhd.log 记录补丁状态，每分钟记录一次内存占用，便于反馈问题 |
 
 ### 设置
@@ -123,6 +124,7 @@
 | `src/poqhd_video.c`, `src/poqhd_mfplay.c` | 视频（Media Foundation 播放 MP4） |
 | `src/poqhd_audio.c` | 音乐流式播放与循环 |
 | `src/poqhd_fix.c`, `src/poqhd_pacing.c` | 原版问题修复、帧同步 |
+| `src/poqhd_data.c` | 原版数据表错误的修正（读取时改正副本） |
 | `src/poqhd_laa.c`, `src/poqhd_memlog.c` | 4 GB 内存、内存日志 |
 | `src/poqhd_locale.c`, `src/poqhd_settings.c`, `src/poqhd_fps.c` | 非中文系统的 GBK 文字、游戏设置面板里的补丁设置、帧率显示 |
 | `src/poqhd_hdart.c` | 高清重绘图：按图片内容识别、读取重绘图包、记录每块画布上画了什么，由 `render_d3d11.cpp` 用 GPU 重画；长时间不用的图片自动释放 |

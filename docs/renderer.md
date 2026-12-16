@@ -119,7 +119,9 @@ fallback and a reference.
   `hdart/relayout.py <hash>` makes it from the same BLOCK tables: picture blocks pasted where they
   moved to, bands lengthened at their best seam, the space between painted with FLUX.1 Fill (things
   that must not repeat, like holes and gems, hidden from it), or left black where the original is black.
-* Popups (settings, help, difficulty) stay at their size, centred on the page.
+* Popups (load, settings, help, difficulty) are UI layers as in a game, scaled by the UI size at the
+  page's height (`poqhd_ui_scale_now`), fitted to the page. Hover tooltips of a scaled window are
+  shown next to the real mouse at the window's scale.
 * PoqHD's settings are in the game's own settings panel (JM31, `poqhd_settings.c`): the panel is made
   taller (a PANEL layout: rows from `POQHD_SETTINGS_Y0` down move by `POQHD_SETTINGS_ADD`), our
   controls are added to its section (type 10 labels, type 2 choosers and check boxes), and its class

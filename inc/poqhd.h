@@ -61,6 +61,7 @@ float poqhd_ui_scale_for(int percent, int height);
 #define POQHD_MENU_HEIGHT 720
 
 void poqhd_menus_init();
+void poqhd_data_init();
 void poqhd_menus_size(int* w, int* h);
 BOOL poqhd_menus_laid_out();
 BOOL poqhd_menus_creating_dialog();
