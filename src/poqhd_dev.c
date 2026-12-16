@@ -26,7 +26,7 @@ static CREATESBMPPROC g_create_sbmp;
 static char g_dump_dir[MAX_PATH];
 static CRITICAL_SECTION g_dump_cs;
 
-#define DUMP_SEEN 262144
+#define DUMP_SEEN 2097152    /* the sprite frames: about 420 thousand */
 static DWORD g_seen[DUMP_SEEN];
 static int g_seen_n;
 
@@ -145,6 +145,53 @@ static BOOL png_write(const char* path, const BYTE* rgba, int w, int h)
 
 /* ---- dump ---- */
 
+/*
+ * The pictures a game window draws that have no redrawn version and come from
+ * no Lib (made at run time: the bottom bar's portrait, ...): saved once as
+ * hdart_lib\_seen\<hash>_<w>x<h>.png, the hash the patch uses, for the pack.
+ */
+void poqhd_dev_save_seen(DWORD hash, const WORD* px, int w, int h)
+{
+    static DWORD saved[4096];
+    static int saved_n;
+    char path[MAX_PATH];
+
+    if (!px || w < 8 || h < 8 || w > 2048 || h > 2048 || saved_n >= 4096)
+        return;
+
+    for (int i = 0; i < saved_n; i++)
+        if (saved[i] == hash)
+            return;
+
+    saved[saved_n++] = hash;
+    _snprintf(path, sizeof(path), "%shdart_lib\\_seen", g_config.game_path);
+    CreateDirectoryA(path, NULL);
+    _snprintf(path, sizeof(path), "%shdart_lib\\_seen\\%08X_%dx%d.png", g_config.game_path, (unsigned)hash, w, h);
+
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
+        return;
+
+    BYTE* rgba = malloc((size_t)w * h * 4);
+
+    if (!rgba)
+        return;
+
+    for (int i = 0; i < w * h; i++)
+    {
+        WORD c = px[i];
+        BYTE* o = rgba + i * 4;
+
+        o[0] = (BYTE)(((c >> 11) & 31) * 255 / 31);
+        o[1] = (BYTE)(((c >> 5) & 63) * 255 / 63);
+        o[2] = (BYTE)((c & 31) * 255 / 31);
+        o[3] = c == 0xF81F ? 0 : 255;
+    }
+
+    png_write(path, rgba, w, h);
+    free(rgba);
+    poqhd_log("dev: saved %s\n", path);
+}
+
 /* saves the picture as dir\<hash>_<w>x<h>.png once; tag goes into dir\list.txt */
 static void dev_dump_picture(BYTE* paper, const char* dir, const char* tag)
 {
@@ -242,7 +289,70 @@ static void dev_dump_picture(BYTE* paper, const char* dir, const char* tag)
  * picture entry starts with "xbm\0" (+0x14 width, +0x18 height); the other
  * entries are animation tables that point at picture entries. The pictures are
  * read by the game's own CreateXBmp, so the hashes are the ones the patch uses.
+ * An entry may itself be a Lib: its entries are read too. An "xbmgroup" entry
+ * (the sprites: people, animals, effects) holds frames, each a picture entry:
+ * +0x10 their count, +0x18 their offsets from the entry; they go to <dir>_g.
  */
+static void dev_lib_picture(BYTE* xbm, const char* dir, const char* name, DWORD i, int k, DWORD* pictures, DWORD* failed)
+{
+    BYTE* paper = NULL;
+    char tag[48];
+
+    if (!g_create_xbmp(xbm, &paper) || !paper)
+    {
+        (*failed)++;
+        return;
+    }
+
+    _snprintf(tag, sizeof(tag), "%s #%u.%d", name, (unsigned)i, k);
+    dev_dump_picture(paper, dir, tag);
+    (*pictures)++;
+    ((DTORPROC)(*(void***)paper)[0])(paper, 1);
+}
+
+static void dev_lib_walk(BYTE* d, DWORD size, const char* dir, const char* name, DWORD* pictures, DWORD* failed, int depth)
+{
+    char gdir[MAX_PATH];
+
+    _snprintf(gdir, sizeof(gdir), "%s_g", dir);
+
+    DWORD n = *(DWORD*)(d + 0x10);
+
+    for (DWORD i = 0; i < n && 0x100 + (i + 1) * 8 <= size; i++)
+    {
+        DWORD o = *(DWORD*)(d + 0x100 + i * 8), s = *(DWORD*)(d + 0x104 + i * 8);
+
+        if (o > size || s > size - o)
+            continue;
+
+        if (s >= 0x100 && !memcmp(d + o, "Lib ", 4) && depth < 4)
+        {
+            dev_lib_walk(d + o, s, dir, name, pictures, failed, depth + 1);
+            continue;
+        }
+
+        if (s >= 0x18 && !memcmp(d + o, "xbmgroup", 8))
+        {
+            DWORD frames = *(DWORD*)(d + o + 0x10);
+
+            CreateDirectoryA(gdir, NULL);
+
+            for (DWORD k = 0; k < frames && 0x18 + (k + 1) * 4 <= s; k++)
+            {
+                DWORD fo = *(DWORD*)(d + o + 0x18 + k * 4);
+
+                if (fo < s && s - fo >= 0x40 && !memcmp(d + o + fo, "xbm", 4))
+                    dev_lib_picture(d + o + fo, gdir, name, i, (int)k, pictures, failed);
+            }
+
+            continue;
+        }
+
+        if (s >= 0x40 && !memcmp(d + o, "xbm", 4))
+            dev_lib_picture(d + o, dir, name, i, -1, pictures, failed);
+    }
+}
+
 static void dev_lib_dump()
 {
     static BOOL done;
@@ -296,27 +406,7 @@ static void dev_lib_dump()
 
         DWORD n = *(DWORD*)(d + 0x10), pictures = 0, failed = 0;
 
-        for (DWORD i = 0; i < n && 0x100 + (i + 1) * 8 <= size; i++)
-        {
-            DWORD o = *(DWORD*)(d + 0x100 + i * 8), s = *(DWORD*)(d + 0x104 + i * 8);
-
-            if (s < 0x40 || o + s > size || memcmp(d + o, "xbm", 4))
-                continue;
-
-            BYTE* paper = NULL;
-            char tag[48];
-
-            if (!g_create_xbmp(d + o, &paper) || !paper)
-            {
-                failed++;
-                continue;
-            }
-
-            _snprintf(tag, sizeof(tag), "%s #%u", name, (unsigned)i);
-            dev_dump_picture(paper, dir, tag);
-            pictures++;
-            ((DTORPROC)(*(void***)paper)[0])(paper, 1);
-        }
+        dev_lib_walk(d, size, dir, name, &pictures, &failed, 0);
 
         poqhd_log("dev: %s: %u entries, %u pictures saved to %s (%u failed)\n", line, (unsigned)n, (unsigned)pictures, dir, (unsigned)failed);
     }

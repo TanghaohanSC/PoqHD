@@ -9,7 +9,11 @@ hash, original width and height (WORDs), offset in 16 byte units, size of its
 PNG (16 bytes); then the PNGs, each at a 16 byte boundary. The same picture in
 several Libs is packed once.
 
-usage: python world_pak.py [out]
+The UI's pack the same way (its pictures 2x, as the world's; poqhd_hdart.c also uses them
+where the game draws a picture whole):
+  python world_pak.py --src lib --up ui_out out/ui.pak
+
+usage: python world_pak.py [--src DIR] [--up DIR] [out]
 """
 import os, sys, struct
 
@@ -19,16 +23,24 @@ UP = os.path.join(HERE, "world_out")
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "out", "world.pak")
+    args = sys.argv[1:]
+    src, up = SRC, UP
+    while args[:1] and args[0].startswith("--"):
+        if args[0] == "--src":
+            src = os.path.join(HERE, args[1])
+        elif args[0] == "--up":
+            up = os.path.join(HERE, args[1])
+        args = args[2:]
+    out = args[0] if args else os.path.join(HERE, "out", "world.pak")
     pics = {}
-    for lib in sorted(os.listdir(SRC)):
+    for lib in sorted(d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d))):
         sizes = {}
-        for name in os.listdir(os.path.join(SRC, lib)):
+        for name in os.listdir(os.path.join(src, lib)):
             if name.lower().endswith(".png") and "_" in name:
                 h, wh = name[:-4].split("_", 1)
                 w, hh = wh.split("x")
                 sizes[h.upper()] = (int(w), int(hh))
-        up_dir = os.path.join(UP, lib)
+        up_dir = os.path.join(up, lib)
         if not os.path.isdir(up_dir):
             continue
         for name in os.listdir(up_dir):

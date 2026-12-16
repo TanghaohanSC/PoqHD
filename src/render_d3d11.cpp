@@ -282,8 +282,13 @@ static void prof_collect(int s)
             }
         }
 
-        poqhd_log("gpu time (ms, %dx%d):%s; total %.2f; redrawn %d of %d pack records\n", g_d3d11.bb_w, g_d3d11.bb_h, line, total,
-            (int)(g_prof_hd / max(g_prof_frames, 1)), (int)(g_prof_pak / max(g_prof_frames, 1)));
+        size_t art_bytes;
+        int papers, tombs;
+        int arts = poqhd_art_used(&art_bytes, &papers, &tombs);
+
+        poqhd_log("gpu time (ms, %dx%d):%s; total %.2f; redrawn %d of %d pack records; pictures %d of %d, %d MB; papers %d, %d gone\n", g_d3d11.bb_w,
+            g_d3d11.bb_h, line, total, (int)(g_prof_hd / max(g_prof_frames, 1)), (int)(g_prof_pak / max(g_prof_frames, 1)), arts,
+            POQHD_MAX_ART, (int)(art_bytes >> 20), papers, tombs);
         g_prof_hd = g_prof_pak = 0;
         memset(g_prof_sum, 0, sizeof(g_prof_sum));
         g_prof_frames = 0;
@@ -1775,6 +1780,33 @@ static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a, BOOL with_alpha)
     return t;
 }
 
+/*
+ * The picture entries the table let go (poqhd_art_dying): what was made of
+ * them goes (their textures, their places in the atlas, where they show),
+ * then they are handed back for other pictures.
+ */
+static void d3d11_art_forget()
+{
+    int arts[1024];
+    int n = poqhd_art_dying(arts, 1024);
+
+    for (int i = 0; i < n; i++)
+    {
+        int art = arts[i];
+
+        g_d3d11.art_orig[art].reset();
+        g_d3d11.art_hd[art].reset();
+        g_d3d11.art_rgba[art].reset();
+        g_d3d11.art_rgba_a[art].reset();
+        g_d3d11.occ[art].reset();
+        g_atlas.loc[art].gen = g_atlas.gen - 1;
+        g_atlas.loc_hd[art].gen = g_atlas.gen - 1;
+    }
+
+    if (n)
+        poqhd_art_release(arts, n);
+}
+
 /* room for a w x h picture (with its padding) in the atlas; FALSE when it is full */
 static BOOL d3d11_atlas_room(int w, int h, int* page, int* x, int* y)
 {
@@ -2663,7 +2695,11 @@ static void d3d11_draw_records()
     QueryPerformanceFrequency(&cf);
     g_cover_ms += (double)(c1.QuadPart - c0.QuadPart) * 1000.0 / cf.QuadPart;
 #endif
-    prof_mark(7, "cover depth");
+    /* the scene's only: a window's records are drawn after the scene's "records" mark */
+    if (!g_view.layer)
+    {
+        prof_mark(7, "cover depth");
+    }
 
     for (int i = 0; i < l->n; i++)
     {
@@ -2723,7 +2759,9 @@ static void d3d11_draw_records()
             float rec[16];
             ATLAS_LOC hl;
             float hs = 1;
-            BOOL redrawn = a && a->pak && base != POQHD_REC_ALPHA && base != POQHD_REC_OPAQUE && d3d11_atlas_get_hd(r->art, a, &hl, &hs);
+            /* the world's pack not where drawn whole (ground tiles are redrawn as assembled ground), the UI's also there */
+            BOOL redrawn = a && a->pak && base != POQHD_REC_ALPHA && (base != POQHD_REC_OPAQUE || a->pak_opaque) &&
+                d3d11_atlas_get_hd(r->art, a, &hl, &hs);
 
 #ifdef POQHD_DEV
             g_prof_hd += redrawn;
@@ -2886,6 +2924,16 @@ static int d3d11_draw_view_records(int slot, void* key, const POQHD_ART_LIST* re
         return 0;
 
     int tw = (w + GPU_SQUARE - 1) / GPU_SQUARE, th = (h + GPU_SQUARE - 1) / GPU_SQUARE;
+#ifdef POQHD_DEV
+    /* the window's pictures with no redrawn version, for the UI pack */
+    for (int i = 0; i < recs->n; i++)
+    {
+        POQHD_ART* qa = poqhd_rec_art(&recs->r[i]);
+
+        if (qa && qa->state == POQHD_ART_ORIG && !qa->pak && qa->orig)
+            poqhd_dev_save_seen(qa->hash, qa->orig, qa->w, qa->h);
+    }
+#endif
 
     if (g_d3d11.ui_squares < tw * th)
     {
@@ -3627,6 +3675,7 @@ DWORD WINAPI d3d11_render_main(void)
 
 
 
+        d3d11_art_forget();
         prof_begin();
         prof_mark(0, "start");
 

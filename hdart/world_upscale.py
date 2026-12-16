@@ -11,7 +11,11 @@ the original's. Pictures are done in
 batches; a batch already written is skipped, so it can be stopped and run
 again.
 
-usage: python world_upscale.py [--limit N] [Lib ...]
+The UI's pictures the same way, into their own folder:
+  python world_upscale.py --src lib --dst ui_out --scale 2 --skip out
+
+usage: python world_upscale.py [--src DIR] [--dst DIR] [--scale N] [--skip DIR] [--limit N] [Lib ...]
+  --skip DIR: pictures that have a file of their own there (the menus') are left out
 """
 import os, sys, subprocess, shutil, tempfile, time
 from concurrent.futures import ProcessPoolExecutor
@@ -47,7 +51,7 @@ def prepare(job):
 
 
 def finish(job):
-    tmp_out, tmp_ref, out_dir, h, ph, pw, keyed, w, hh = job
+    tmp_out, tmp_ref, out_dir, h, ph, pw, keyed, w, hh, SCALE = job
     up = Image.open(os.path.join(tmp_out, h + ".png")).convert("RGB")
     up = up.crop((pw * 4, ph * 4, up.width - pw * 4, up.height - ph * 4))
     size = (w * SCALE, hh * SCALE)
@@ -76,19 +80,30 @@ def finish(job):
 
 def main():
     args = sys.argv[1:]
-    limit = None
-    if args[:1] == ["--limit"]:
-        limit, args = int(args[1]), args[2:]
-    libs = args or sorted(os.listdir(SRC))
+    limit, src, dst, scale, skip = None, SRC, DST, SCALE, set()
+    while args[:1] and args[0].startswith("--"):
+        opt, val, args = args[0], args[1], args[2:]
+        if opt == "--limit":
+            limit = int(val)
+        elif opt == "--src":
+            src = os.path.join(HERE, val)
+        elif opt == "--dst":
+            dst = os.path.join(HERE, val)
+        elif opt == "--scale":
+            scale = int(val)
+        elif opt == "--skip":
+            skip = set(n[:8].upper() for n in os.listdir(os.path.join(HERE, val)))
+    libs = args or sorted(d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d)))
     gpu = esrgan_gpu()
     todo = []
     for lib in libs:
-        out_dir = os.path.join(DST, lib)
+        out_dir = os.path.join(dst, lib)
         os.makedirs(out_dir, exist_ok=True)
-        done = set(n[:8].upper() for n in os.listdir(out_dir))
-        for name in sorted(os.listdir(os.path.join(SRC, lib))):
-            if name.lower().endswith(".png") and name[:8].upper() not in done:
-                todo.append((lib, os.path.join(SRC, lib, name), name[:8].upper()))
+        done = set(n[:8].upper() for n in os.listdir(out_dir)) | skip
+        for name in sorted(os.listdir(os.path.join(src, lib))):
+            if name.lower().endswith(".png") and "_" in name and name[:8].upper() not in done:
+                todo.append((lib, os.path.join(src, lib, name), name[:8].upper()))
+                done.add(name[:8].upper())
     if limit:
         todo = todo[:limit]
     print(len(todo), "pictures to do", flush=True)
@@ -104,7 +119,7 @@ def main():
             prepared = list(pool.map(prepare, [(src, tin, tref, h) for _, src, h in batch], chunksize=16))
             subprocess.run([ESRGAN, "-i", tin, "-o", tout, "-n", MODEL, "-f", "png", "-t", "0", "-g", gpu, "-j", "2:4:4"],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            jobs = [(tout, tref, os.path.join(DST, lib), h, ph, pw, keyed, w, hh)
+            jobs = [(tout, tref, os.path.join(dst, lib), h, ph, pw, keyed, w, hh, scale)
                     for (lib, _, _), (h, ph, pw, keyed, w, hh) in zip(batch, prepared)]
             list(pool.map(finish, jobs, chunksize=16))
             shutil.rmtree(tmp)

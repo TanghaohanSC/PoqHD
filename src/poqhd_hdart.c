@@ -69,6 +69,10 @@ static char g_dir[MAX_PATH];
 static POQHD_ART g_art[POQHD_MAX_ART];
 static volatile LONG g_art_n;
 static size_t g_art_bytes;
+static LONG g_tick;                 /* the renderer's frames */
+static int g_free_n;                /* entries given back, ready for others (hdart_gc) */
+static int hdart_art_slot(size_t bytes);
+static void hdart_art_taken(int art);
 
 #define MAX_ART_BYTES ((size_t)384 << 20)
 
@@ -179,10 +183,12 @@ static DWORD WINAPI hdart_load(LPVOID param)
 }
 
 /*
- * The world's redrawn pictures: one pack, PoqHD\hdart\world.pak ("PQHD",
- * version, count, then per picture hash, original width and height, offset
- * in 16 byte units and size of its PNG, sorted by hash). A picture is read when the renderer
- * wants it, by a few threads, and let go once it is on the GPU.
+ * Redrawn pictures in packs, PoqHD\hdart\world.pak (the world's) and ui.pak
+ * (the UI's): "PQHD", version, count, then per picture hash, original width
+ * and height, offset in 16 byte units and size of its PNG, sorted by hash. A
+ * picture is read when the renderer wants it, by a few threads, and let go
+ * once it is on the GPU. The world's are not used where the game draws a
+ * picture whole (opaque): its ground tiles are redrawn as assembled ground.
  */
 typedef struct
 {
@@ -191,9 +197,20 @@ typedef struct
     DWORD offset, size;         /* offset in 16 byte units: packs over 4 GB */
 } PAK_ENTRY;
 
-static PAK_ENTRY* g_pak;
+typedef struct
+{
+    const char* name;
+    BOOL opaque;                /* its pictures also where drawn whole */
+    HANDLE file;
+    int first, n;               /* its entries in g_pak */
+} PAK;
+
+static PAK g_paks[] = { { "world.pak", FALSE }, { "ui.pak", TRUE } };
+#define PAKS 2
+
+static PAK_ENTRY* g_pak;        /* every pack's entries, each pack's sorted by hash */
+static BYTE* g_pak_of;          /* the pack of each */
 static int g_pak_n;
-static HANDLE g_pak_file = INVALID_HANDLE_VALUE;
 
 #define LOAD_QUEUE 16384
 #define LOADERS 3
@@ -205,32 +222,40 @@ static HANDLE g_load_sem;
 
 static int hdart_pak_find(DWORD hash, int w, int h)
 {
-    int lo = 0, hi = g_pak_n - 1;
-
-    while (lo <= hi)
+    for (int p = 0; p < PAKS; p++)
     {
-        int m = (lo + hi) / 2;
+        int lo = g_paks[p].first, hi = g_paks[p].first + g_paks[p].n - 1;
 
-        if (g_pak[m].hash == hash)
-            return g_pak[m].w == w && g_pak[m].h == h ? m : -1;
+        while (lo <= hi)
+        {
+            int m = (lo + hi) / 2;
 
-        if (g_pak[m].hash < hash)
-            lo = m + 1;
-        else
-            hi = m - 1;
+            if (g_pak[m].hash == hash)
+            {
+                if (g_pak[m].w == w && g_pak[m].h == h)
+                    return m;
+
+                break;
+            }
+
+            if (g_pak[m].hash < hash)
+                lo = m + 1;
+            else
+                hi = m - 1;
+        }
     }
 
     return -1;
 }
 
-static BOOL hdart_pak_read(void* buf, DWORD size, ULONGLONG offset)
+static BOOL hdart_pak_read(HANDLE file, void* buf, DWORD size, ULONGLONG offset)
 {
     OVERLAPPED o = { 0 };
     DWORD got = 0;
 
     o.Offset = (DWORD)offset;
     o.OffsetHigh = (DWORD)(offset >> 32);
-    return ReadFile(g_pak_file, buf, size, &got, &o) && got == size;
+    return ReadFile(file, buf, size, &got, &o) && got == size;
 }
 
 /*
@@ -313,7 +338,7 @@ static void hdart_pak_load(POQHD_ART* a)
     BYTE* px = NULL;
     unsigned w = 0, h = 0;
 
-    if (png && hdart_pak_read(png, e->size, (ULONGLONG)e->offset << 4) && lodepng_decode32(&px, &w, &h, png, e->size) == 0 && px &&
+    if (png && hdart_pak_read(g_paks[g_pak_of[a->pak - 1]].file, png, e->size, (ULONGLONG)e->offset << 4) && lodepng_decode32(&px, &w, &h, png, e->size) == 0 && px &&
         w % a->w == 0 && h % a->h == 0 && w / a->w == h / a->h)
     {
         int s = hdart_pak_scale();
@@ -366,25 +391,63 @@ static void hdart_pak_open()
 {
     char path[MAX_PATH];
     DWORD head[3];
+    PAK_ENTRY* entries[PAKS] = { NULL };
 
-    _snprintf(path, sizeof(path), "%s\\world.pak", g_dir);
-    g_pak_file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-
-    if (g_pak_file == INVALID_HANDLE_VALUE)
-        return;
-
-    if (!hdart_pak_read(head, sizeof(head), 0) || memcmp(head, "PQHD", 4) || head[1] != 1 || !head[2] ||
-        !(g_pak = malloc(head[2] * sizeof(PAK_ENTRY))) || !hdart_pak_read(g_pak, head[2] * sizeof(PAK_ENTRY), sizeof(head)))
+    /* the packs' tables */
+    for (int p = 0; p < PAKS; p++)
     {
-        poqhd_log("hdart: %s is not a picture pack\n", path);
-        free(g_pak);
-        g_pak = NULL;
-        CloseHandle(g_pak_file);
-        g_pak_file = INVALID_HANDLE_VALUE;
-        return;
+        PAK* k = &g_paks[p];
+
+        _snprintf(path, sizeof(path), "%s\\%s", g_dir, k->name);
+        k->file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+
+        if (k->file == INVALID_HANDLE_VALUE)
+            continue;
+
+        if (!hdart_pak_read(k->file, head, sizeof(head), 0) || memcmp(head, "PQHD", 4) || head[1] != 1 || !head[2] ||
+            !(entries[p] = malloc(head[2] * sizeof(PAK_ENTRY))) || !hdart_pak_read(k->file, entries[p], head[2] * sizeof(PAK_ENTRY), sizeof(head)))
+        {
+            poqhd_log("hdart: %s is not a picture pack\n", path);
+            free(entries[p]);
+            entries[p] = NULL;
+            CloseHandle(k->file);
+            k->file = INVALID_HANDLE_VALUE;
+            continue;
+        }
+
+        k->n = (int)head[2];
     }
 
-    g_pak_n = (int)head[2];
+    int n = 0;
+
+    for (int p = 0; p < PAKS; p++)
+        n += g_paks[p].n;
+
+    if (n && (g_pak = malloc(n * sizeof(PAK_ENTRY))) && (g_pak_of = malloc(n)))
+    {
+        for (int p = 0; p < PAKS; p++)
+        {
+            g_paks[p].first = g_pak_n;
+
+            if (g_paks[p].n)
+                memcpy(g_pak + g_pak_n, entries[p], g_paks[p].n * sizeof(PAK_ENTRY));
+
+            memset(g_pak_of + g_pak_n, p, g_paks[p].n);
+            g_pak_n += g_paks[p].n;
+        }
+    }
+    else
+    {
+        for (int p = 0; p < PAKS; p++)
+            g_paks[p].n = 0;
+    }
+
+    for (int p = 0; p < PAKS; p++)
+        free(entries[p]);
+
+    if (!g_pak_n)
+        return;
+
     InitializeCriticalSection(&g_load_cs);
     g_load_sem = CreateSemaphoreA(NULL, 0, LOAD_QUEUE, NULL);
 
@@ -399,7 +462,6 @@ static void hdart_pak_open()
         }
     }
 }
-
 void poqhd_art_hd_want(int art)
 {
     POQHD_ART* a = poqhd_art(art);
@@ -484,13 +546,14 @@ static int hdart_art_for(WORD* px, int w, int h, BOOL all)
     int pak = avail < 0 && g_gpu ? hdart_pak_find(hash, w, h) : -1;
     size_t bytes = (size_t)w * h * 2;
 
-    if ((avail < 0 && pak < 0 && !all) || !free_slot || g_art_n >= POQHD_MAX_ART || g_art_bytes + bytes > MAX_ART_BYTES)
+    int art = (avail < 0 && pak < 0 && !all) || !free_slot ? -1 : hdart_art_slot(bytes);
+
+    if (art < 0)
     {
         free(px);
         return -1;
     }
 
-    int art = g_art_n;
     POQHD_ART* a = &g_art[art];
     BOOL opaque = TRUE;
 
@@ -504,10 +567,10 @@ static int hdart_art_for(WORD* px, int w, int h, BOOL all)
     a->alpha = NULL;
     a->opaque = (BYTE)opaque;
     a->pak = pak + 1;
+    a->pak_opaque = pak >= 0 && g_paks[g_pak_of[pak]].opaque;
     a->state = avail >= 0 ? POQHD_ART_LOADING : pak >= 0 ? POQHD_ART_STREAM : POQHD_ART_ORIG;
-    g_art_bytes += bytes;
     *free_slot = art + 1;
-    InterlockedIncrement(&g_art_n);
+    hdart_art_taken(art);
 
     if (avail >= 0)
     {
@@ -535,6 +598,22 @@ typedef struct
 } PAPER;
 
 static PAPER g_paper[PAPER_SLOTS];
+static int g_paper_tombs;
+
+/* the picture table's use: entries and their original pixels' bytes; the game's pictures known, and slots let go */
+int poqhd_art_used(size_t* bytes, int* papers, int* tombs)
+{
+    *papers = *tombs = 0;
+
+    for (int i = 0; i < PAPER_SLOTS; i++)
+    {
+        *papers += g_paper[i].paper > (BYTE*)1;
+        *tombs += g_paper[i].paper == (BYTE*)1;
+    }
+
+    *bytes = g_art_bytes;
+    return g_art_n - g_free_n;
+}
 
 static DWORD hdart_slot(BYTE* p)
 {
@@ -579,6 +658,7 @@ static void hdart_paper_set(BYTE* p, int art)
 
         if (s->paper == p || !s->paper || s->paper == (BYTE*)1)
         {
+            g_paper_tombs -= s->paper == (BYTE*)1;
             s->paper = p;
             s->art = art;
             s->raw = 0;
@@ -599,11 +679,39 @@ static void hdart_paper_remove(BYTE* p)
         if (s->paper == p)
         {
             s->paper = (BYTE*)1;    /* tombstone */
-            return;
+            g_paper_tombs++;
+            break;
         }
 
         if (!s->paper)
             return;
+    }
+
+    /*
+     * Many let go: the table put up again, or a look for a picture it does not
+     * have would go over every slot (a search stops at an empty one only)
+     */
+    if (g_paper_tombs > PAPER_SLOTS / 4)
+    {
+        static PAPER live[PAPER_SLOTS];
+        int n = 0;
+
+        for (int i = 0; i < PAPER_SLOTS; i++)
+            if (g_paper[i].paper > (BYTE*)1)
+                live[n++] = g_paper[i];
+
+        memset(g_paper, 0, sizeof(g_paper));
+        g_paper_tombs = 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            DWORD k = hdart_slot(live[i].paper);
+
+            while (g_paper[k & (PAPER_SLOTS - 1)].paper)
+                k++;
+
+            g_paper[k & (PAPER_SLOTS - 1)] = live[i];
+        }
     }
 }
 
@@ -647,30 +755,27 @@ static WORD* hdart_pixels(BYTE* paper, int w, int h)
  */
 static int hdart_art_own(WORD* px, int w, int h)
 {
-    size_t bytes = (size_t)w * h * 2;
+    int art = hdart_art_slot((size_t)w * h * 2);
 
-    if (g_art_n >= POQHD_MAX_ART || g_art_bytes + bytes > MAX_ART_BYTES)
+    if (art < 0)
     {
         free(px);
         return -1;
     }
 
-    int art = g_art_n;
     POQHD_ART* a = &g_art[art];
     BOOL opaque = TRUE;
 
     for (int i = 0; i < w * h && opaque; i++)
         opaque = px[i] != KEY565;
 
-    memset(a, 0, sizeof(*a));
     a->hash = poqhd_art_hash(px, w, h);
     a->w = w;
     a->h = h;
     a->orig = px;
     a->opaque = (BYTE)opaque;
     a->state = POQHD_ART_ORIG;
-    g_art_bytes += bytes;
-    InterlockedIncrement(&g_art_n);
+    hdart_art_taken(art);
     return art;
 }
 
@@ -877,9 +982,11 @@ static int hdart_alpha_art(int art, BYTE* paper, int cx, int cy, int vw, int vh)
     size_t bytes = (size_t)w * h * 3;
     WORD* px = found < 0 ? malloc((size_t)w * h * 2) : NULL;
 
-    if (found < 0 && px && free_slot && g_art_n < POQHD_MAX_ART && g_art_bytes + bytes <= MAX_ART_BYTES)
+    int slot = found < 0 && px && free_slot ? hdart_art_slot(bytes) : -1;
+
+    if (slot >= 0)
     {
-        POQHD_ART* b = &g_art[g_art_n];
+        POQHD_ART* b = &g_art[slot];
 
         memcpy(px, a->orig, (size_t)w * h * 2);
         b->hash = hash;
@@ -889,10 +996,9 @@ static int hdart_alpha_art(int art, BYTE* paper, int cx, int cy, int vw, int vh)
         b->alpha = levels;
         b->opaque = 0;
         b->state = POQHD_ART_ORIG;
-        g_art_bytes += bytes;
-        found = g_art_n;
+        found = slot;
         *free_slot = found + 1;
-        InterlockedIncrement(&g_art_n);
+        hdart_art_taken(found);
         levels = NULL;
         px = NULL;
     }
@@ -955,6 +1061,30 @@ static BOOL hdart_png_size(const char* path, unsigned* w, unsigned* h)
  * The game sizes the dialog from its background, gets this scaled down, the
  * GPU draws it. NULL: not one, or the layout is not in use.
  */
+/* the page entry made before for this hash and size, -1: none (*free_slot: where it would go). Under g_cs. */
+static int hdart_page_find(DWORD hash, int pw, int ph, int** free_slot)
+{
+    DWORD s = hash * 2654435761u >> 17;
+
+    *free_slot = NULL;
+
+    for (int i = 0; i < HASH_SLOTS; i++)
+    {
+        int* e = &g_by_hash[(s + i) & (HASH_SLOTS - 1)];
+
+        if (!*e)
+        {
+            *free_slot = e;
+            return -1;
+        }
+
+        if (g_art[*e - 1].hash == hash && g_art[*e - 1].w == pw && g_art[*e - 1].h == ph)
+            return *e - 1;
+    }
+
+    return -1;
+}
+
 static BYTE* hdart_page_background(WORD* px, int w, int h)
 {
     DWORD hash = poqhd_art_hash(px, w, h);
@@ -976,29 +1106,10 @@ static BYTE* hdart_page_background(WORD* px, int w, int h)
     int pw = (int)hw / 3, ph = (int)hh / 3;
 
     /* made before: the same entry */
-    DWORD s = hash * 2654435761u >> 17;
     int* free_slot = NULL;
-    int art = -1;
 
     EnterCriticalSection(&g_cs);
-
-    for (int i = 0; i < HASH_SLOTS; i++)
-    {
-        int* e = &g_by_hash[(s + i) & (HASH_SLOTS - 1)];
-
-        if (!*e)
-        {
-            free_slot = e;
-            break;
-        }
-
-        if (g_art[*e - 1].hash == hash && g_art[*e - 1].w == pw && g_art[*e - 1].h == ph)
-        {
-            art = *e - 1;
-            break;
-        }
-    }
-
+    int art = hdart_page_find(hash, pw, ph, &free_slot);
     LeaveCriticalSection(&g_cs);
 
     WORD* page = NULL;
@@ -1063,11 +1174,13 @@ static BYTE* hdart_page_background(WORD* px, int w, int h)
         return NULL;
     }
 
+    /* again: the table may have been gone over meanwhile (hdart_gc) */
     EnterCriticalSection(&g_cs);
+    art = hdart_page_find(hash, pw, ph, &free_slot);
 
-    if (art < 0 && free_slot && !*free_slot && g_art_n < POQHD_MAX_ART)
+    if (art < 0 && free_slot && (art = hdart_art_slot((size_t)pw * ph * 2)) >= 0)
     {
-        POQHD_ART* a = &g_art[g_art_n];
+        POQHD_ART* a = &g_art[art];
 
         a->hash = hash;
         a->w = pw;
@@ -1076,6 +1189,7 @@ static BYTE* hdart_page_background(WORD* px, int w, int h)
         a->alpha = NULL;
         a->opaque = (BYTE)opaque;
         a->pak = 0;
+        a->pak_opaque = 0;
         a->hd = hd;
         a->hd_w = (int)hw;
         a->hd_h = (int)hh;
@@ -1083,10 +1197,8 @@ static BYTE* hdart_page_background(WORD* px, int w, int h)
         a->us = 1.0f;
         a->version = 0;
         a->state = POQHD_ART_DECODED;
-        g_art_bytes += (size_t)pw * ph * 2;
-        art = g_art_n;
         *free_slot = art + 1;
-        InterlockedIncrement(&g_art_n);
+        hdart_art_taken(art);
         page = NULL;
         hd = NULL;
     }
@@ -1386,8 +1498,14 @@ static int hdart_text_put(POQHD_ART_LIST* l, const POQHD_TEXT_CELL* line)
 POQHD_ART* poqhd_rec_art(const POQHD_ART_REC* r)
 {
     int base = r->mode & ~POQHD_REC_LIT;
+    POQHD_ART* a = base == POQHD_REC_FILL || base == POQHD_REC_OTHER || base == POQHD_REC_TEXT ? NULL : poqhd_art(r->art);
 
-    return base == POQHD_REC_FILL || base == POQHD_REC_OTHER || base == POQHD_REC_TEXT ? NULL : poqhd_art(r->art);
+    /* its entry since given to another picture: none */
+    if (!a || a->serial != r->serial)
+        return NULL;
+
+    a->used = g_tick;
+    return a;
 }
 
 BOOL poqhd_text_paint(const POQHD_ART_LIST* l, const POQHD_ART_REC* r, int k, int* art, int* x, int* y)
@@ -1463,6 +1581,12 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
         (short)r.left, (short)r.top, (short)r.right, (short)r.bottom, color };
 
     n.flip = (BYTE)g_rec_flip;
+
+    if (art >= 0 && art < g_art_n && mode != POQHD_REC_TEXT)
+    {
+        n.serial = g_art[art].serial;
+        g_art[art].used = g_tick;
+    }
 
     if (mode & POQHD_REC_LIT)
     {
@@ -1602,6 +1726,184 @@ typedef struct
 
 static BUFPATCH g_patch[PATCH_SLOTS];
 
+/*
+ * ---- the picture table's entries given back ----
+ *
+ * An entry is kept while a picture of the game's has it (a paper, a buffer's
+ * patch), while it is being read, and while it was drawn or painted within
+ * the last ART_AGE frames; the others are let go when the table fills up (the
+ * game let the pictures go: another map). An entry let go gets another
+ * serial, so the records that still name it (a buffer not shown for long)
+ * are of no picture: the renderer shows the game's pixels there. The renderer
+ * forgets what it made of it, then it is handed back (poqhd_art_dying,
+ * poqhd_art_release) two frames later, when nothing still reads it. All of it
+ * on the render thread, under g_cs: never while the game thread is between a
+ * look into the table and its use.
+ */
+static int g_art_age = 1800;        /* about 30 s */
+static int g_gc_from = POQHD_MAX_ART * 3 / 4;
+#define ART_GC_EVERY 120            /* frames between two goes */
+
+#define ART_LIVE 0
+#define ART_DYING 1
+#define ART_FREE 2
+
+static BYTE g_life[POQHD_MAX_ART];
+static int g_free[POQHD_MAX_ART];
+static int g_dying[POQHD_MAX_ART], g_dying_n;
+static LONG g_dying_tick, g_gc_tick;
+
+/* an entry to fill (under g_cs): one given back or a new one; -1: the table is full */
+static int hdart_art_slot(size_t bytes)
+{
+    if (g_art_bytes + bytes > MAX_ART_BYTES)
+        return -1;
+
+    int art = g_free_n ? g_free[--g_free_n] : g_art_n < POQHD_MAX_ART ? g_art_n : -1;
+
+    if (art < 0)
+        return -1;
+
+    /* cleared but its serial: a record that names it is read meanwhile (the render thread) */
+    POQHD_ART fresh;
+
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.serial = g_art[art].serial;
+    fresh.used = g_tick;
+    fresh.bytes = (DWORD)bytes;
+    g_art[art] = fresh;
+    g_life[art] = ART_LIVE;
+    g_art_bytes += bytes;
+    return art;
+}
+
+/* filled: a new entry counts from now on */
+static void hdart_art_taken(int art)
+{
+    if (art == g_art_n)
+        InterlockedIncrement(&g_art_n);
+}
+
+static void hdart_gc()
+{
+    static BYTE keep[POQHD_MAX_ART];
+    static int old[HASH_SLOTS];
+
+    memset(keep, 0, sizeof(keep));
+
+    for (int i = 0; i < PAPER_SLOTS; i++)
+    {
+        const PAPER* p = &g_paper[i];
+
+        if (p->paper > (BYTE*)1)
+        {
+            if (p->art >= 0 && p->art < g_art_n)
+                keep[p->art] = 1;
+
+            if (p->own > 0 && p->own <= g_art_n)
+                keep[p->own - 1] = 1;
+        }
+    }
+
+    for (int i = 0; i < PATCH_SLOTS; i++)
+    {
+        if (g_patch[i].art > 0 && g_patch[i].art <= g_art_n)
+            keep[g_patch[i].art - 1] = 1;
+    }
+
+    int n = 0;
+
+    for (int i = 0; i < g_art_n; i++)
+    {
+        POQHD_ART* a = &g_art[i];
+
+        if (g_life[i] != ART_LIVE || keep[i] || a->state == POQHD_ART_LOADING || g_tick - a->used < g_art_age)
+            continue;
+
+        g_life[i] = ART_DYING;
+        a->serial++;
+        g_dying[g_dying_n++] = i;
+        n++;
+    }
+
+    /* the pictures by their pixels: those let go out */
+    memcpy(old, g_by_hash, sizeof(old));
+    memset(g_by_hash, 0, sizeof(g_by_hash));
+
+    for (int i = 0; i < HASH_SLOTS; i++)
+    {
+        if (!old[i] || g_life[old[i] - 1] != ART_LIVE)
+            continue;
+
+        DWORD s = g_art[old[i] - 1].hash * 2654435761u >> 17;
+        int k = 0;
+
+        while (g_by_hash[(s + k) & (HASH_SLOTS - 1)])
+            k++;
+
+        g_by_hash[(s + k) & (HASH_SLOTS - 1)] = old[i];
+    }
+
+    g_gc_tick = g_dying_tick = g_tick;
+    poqhd_log("hdart: %d of %d pictures let go (%d MB kept)\n", n, g_art_n - g_free_n, (int)(g_art_bytes >> 20));
+}
+
+int poqhd_art_dying(int* arts, int max)
+{
+    LONG tick = InterlockedIncrement(&g_tick);
+    int n = 0;
+
+    EnterCriticalSection(&g_cs);
+
+    if (g_dying_n && tick - g_dying_tick >= 2)
+    {
+        /* those being read wait until they are */
+        for (int i = 0; i < g_dying_n && n < max; i++)
+        {
+            int art = g_dying[i];
+
+            if (g_art[art].state == POQHD_ART_LOADING)
+                continue;
+
+            arts[n++] = art;
+            g_dying[i--] = g_dying[--g_dying_n];
+        }
+    }
+    else if (!g_dying_n && tick - g_gc_tick >= ART_GC_EVERY &&
+        ((g_art_n - g_free_n >= g_gc_from && g_free_n < POQHD_MAX_ART / 8) || g_art_bytes > MAX_ART_BYTES / 4 * 3))
+    {
+        hdart_gc();
+    }
+
+    LeaveCriticalSection(&g_cs);
+    return n;
+}
+
+void poqhd_art_release(const int* arts, int n)
+{
+    EnterCriticalSection(&g_cs);
+
+    for (int i = 0; i < n; i++)
+    {
+        POQHD_ART* a = &g_art[arts[i]];
+
+        free(a->orig);
+
+        if (a->alpha > (BYTE*)1)
+            free(a->alpha);
+
+        free(a->hd);
+        a->orig = NULL;
+        a->alpha = NULL;
+        a->hd = NULL;
+        a->state = POQHD_ART_FAILED;
+        g_art_bytes -= a->bytes;
+        g_life[arts[i]] = ART_FREE;
+        g_free[g_free_n++] = arts[i];
+    }
+
+    LeaveCriticalSection(&g_cs);
+}
 static int hdart_buffer_patch(BYTE* self, const POQHD_ART_LIST* l, BOOL* whole)
 {
     int w = *(int*)(self + 0xC), h = *(int*)(self + 0x10);
@@ -1928,6 +2230,13 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
             continue;
 
         int base = m & ~POQHD_REC_LIT;
+
+        /* a picture whose entry went to another one (hdart_gc): what it showed is not known */
+        if (base <= POQHD_REC_LEVEL && !poqhd_rec_art(o))
+        {
+            hdart_list_add(dst, w, h, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+            continue;
+        }
 
         /* copied keyed: what was drawn in the key colour stays out */
         if (mode == POQHD_REC_KEYED)
@@ -2791,9 +3100,11 @@ static int hdart_art_shade(BYTE* alpha, int w, int h)
     size_t bytes = (size_t)w * h * 3;
     WORD* px = found < 0 ? calloc((size_t)w * h, 2) : NULL;    /* black */
 
-    if (found < 0 && px && free_slot && g_art_n < POQHD_MAX_ART && g_art_bytes + bytes <= MAX_ART_BYTES)
+    int slot = found < 0 && px && free_slot ? hdart_art_slot(bytes) : -1;
+
+    if (slot >= 0)
     {
-        POQHD_ART* b = &g_art[g_art_n];
+        POQHD_ART* b = &g_art[slot];
 
         b->hash = hash;
         b->w = w;
@@ -2802,10 +3113,9 @@ static int hdart_art_shade(BYTE* alpha, int w, int h)
         b->alpha = alpha;
         b->opaque = 0;
         b->state = POQHD_ART_ORIG;
-        g_art_bytes += bytes;
-        found = g_art_n;
+        found = slot;
         *free_slot = found + 1;
-        InterlockedIncrement(&g_art_n);
+        hdart_art_taken(found);
         alpha = NULL;
         px = NULL;
     }
@@ -3321,6 +3631,18 @@ void* poqhd_hdart_xbmp_hook()
 
 void poqhd_hdart_init()
 {
+#ifdef POQHD_DEV
+    /* a file named gc_test in the game folder: the table's entries are let go early and often */
+    char gc_test[MAX_PATH];
+    _snprintf(gc_test, sizeof(gc_test), "%sgc_test", g_config.game_path);
+
+    if (GetFileAttributesA(gc_test) != INVALID_FILE_ATTRIBUTES)
+    {
+        g_gc_from = 1000;
+        g_art_age = 120;
+        poqhd_log("hdart: gc_test: entries let go from 1000 on, unused for 120 frames\n");
+    }
+#endif
     HMODULE gfx = GetModuleHandleA("Gfx3D.dll");
     BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
 
@@ -3434,7 +3756,7 @@ void poqhd_hdart_init()
     g_create_xbmp = hdart_import_patch(exe, create, (void*)hdart_create_xbmp);
     g_on = g_create_xbmp != NULL;
     g_gpu = g_on && g_poqhd.gpu_draw;
-    poqhd_log("hdart: %d redrawn pictures, %d in the pack, %s%s\n", g_avail_n, g_pak_n, g_on ? "on" : "CreateXBmp import not found, off",
+    poqhd_log("hdart: %d redrawn pictures, %d in packs (world %d, UI %d), %s%s\n", g_avail_n, g_pak_n, g_paks[0].n, g_paks[1].n, g_on ? "on" : "CreateXBmp import not found, off",
         g_gpu ? ", GPU drawing (test)" : "");
 }
 

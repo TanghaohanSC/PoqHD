@@ -64,6 +64,9 @@ void poqhd_menus_init();
 void poqhd_menus_size(int* w, int* h);
 BOOL poqhd_menus_laid_out();
 BOOL poqhd_menus_creating_dialog();
+#ifdef POQHD_DEV
+void poqhd_dev_save_seen(DWORD hash, const WORD* px, int w, int h);
+#endif
 
 /* PoqHD's settings in the game's settings panel (poqhd_settings.c): a section added from row Y0 of the panel (568x373), ADD rows; hdart/settings_panel.py reads these */
 #define POQHD_SETTINGS_Y0 338
@@ -175,8 +178,12 @@ typedef struct
     BYTE* hd;                   /* RGBA, hd_w x hd_h */
     int hd_w, hd_h;
     float u0, us;               /* the original's part of the redrawn one: u0 .. u0 + us */
-    int pak;                    /* its redrawn version's entry in the pack + 1, 0 = none */
+    int pak;                    /* its redrawn version's entry in the packs + 1, 0 = none */
+    BYTE pak_opaque;            /* that entry also where the picture is drawn whole (the UI's pack) */
     volatile LONG version;      /* a picture the game changes: its pixels (orig) replaced, counted */
+    WORD serial;                /* the entry given to another picture: counted (a record says whose it is) */
+    volatile LONG used;         /* the frame it was last drawn or painted (poqhd_art_dying counts them) */
+    DWORD bytes;                /* its pixels' share of the table's */
 } POQHD_ART;
 
 /* how a record is drawn */
@@ -212,6 +219,7 @@ typedef struct
     BYTE light;                 /* POQHD_LIGHT_*, 0: lit as the frame's light records say (or not lit) */
     BYTE flip;                  /* POQHD_FLIP_*: the picture mirrored (within its own size) */
     short lv;
+    WORD serial;                /* its picture's entry's serial when recorded: another picture's now if it differs */
 } POQHD_ART_REC;
 
 /*
@@ -263,6 +271,10 @@ void poqhd_hdart_init();
 BOOL poqhd_hdart_on();
 POQHD_ART* poqhd_art(int i);
 DWORD poqhd_art_hash(const WORD* px, int w, int h);
+int poqhd_art_used(size_t* bytes, int* papers, int* tombs);
+/* the renderer, before each frame: the entries let go (to forget), then handed back */
+int poqhd_art_dying(int* arts, int max);
+void poqhd_art_release(const int* arts, int n);
 void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color);
 void poqhd_hdart_list_other(POQHD_ART_LIST* l, int w, int h, RECT r);
 BOOL poqhd_gpu_draw();              /* every picture recorded, the frame drawn by the GPU */
