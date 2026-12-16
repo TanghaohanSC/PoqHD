@@ -282,16 +282,26 @@ static void data_mend(const char* name, char* path, size_t size)
     if (!wanted)
         return;
 
-    /* one copy per table and process */
+    /* the copy is made again at the table's first read in a process (the game may have been updated), then reused */
+    static char made[FIXES][MAX_PATH];
     char dir[MAX_PATH];
 
     if (!GetTempPathA(sizeof(dir), dir))
         return;
 
-    _snprintf(path, size, "%sPoqHD_%lu_%s", dir, GetCurrentProcessId(), base);
+    _snprintf(path, size, "%sPoqHD_%s", dir, base);
 
-    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
-        return;
+    for (int i = 0; i < FIXES; i++)
+    {
+        if (_stricmp(made[i], path) == 0)
+            return;
+
+        if (!made[i][0])
+        {
+            strncpy(made[i], path, MAX_PATH - 1);
+            break;
+        }
+    }
 
     FILE* in = g_fopen(name, "rb");
     TABLE t = { 0 };
