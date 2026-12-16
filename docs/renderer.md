@@ -89,7 +89,24 @@ fallback and a reference.
 * All pictures: `Res\*.Lib` ("Lib 1.01": +0x10 count, +0x100 (offset, size) per entry; picture entries
   start with `xbm\0`, +0x14 width, +0x18 height; other entries are animation tables pointing at
   picture entries). The development build exports them with the game's own decoder.
-* Redrawn with Real-ESRGAN (4x); scripts in `hdart/`.
+* Redrawn with Real-ESRGAN; scripts in `hdart/`. Menu pages and their pieces are 4x
+  (`<hash>.png` files); the rest is 2x, in packs read by `poqhd_hdart.c` (`g_paks`):
+  * `world.pak`: ground and objects; ground tiles upscaled as assembled ground.
+  * `ui.pak`: in-game UI. Its pictures may stand for a picture drawn whole (OPAQUE), the
+    world's may not (a world picture drawn opaque is a buffer of the game's).
+  * `world_upscale.py --src DIR --dst DIR --scale N` upscales (resumable),
+    `world_pak.py --src DIR --up DIR out.pak` packs.
+  * Animation frames (`xbmgroup` entries, characters and monsters) are exported to
+    `hdart/sprites/<Lib>` by the development build's Lib walk.
+* Not exported: `EditRes.dll`'s pictures (the map editor's; the game does not load it) and
+  `Res\cursor.ani` (a Windows cursor the game sets, hidden by PoqHD: the game draws its own).
+* Pictures are given back: an entry not drawn for `g_art_age` frames and held by no buffer's
+  records goes DYING (its `serial` changes, so a record holding it no longer finds it); the
+  renderer frees its textures and the entry goes on the free list. Starts when the table is three
+  quarters full.
+* Mirrored paints (`InversePaint`, left to right) take column `x + i` from the source's column
+  `w - i`: one column further right than a mirror, the first column empty. Records say so, and
+  everything redoing records (a buffer's patch, the prune) reads mirrored pictures mirrored.
 
 ## Menus at 16:9
 
