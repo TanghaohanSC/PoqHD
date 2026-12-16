@@ -854,6 +854,7 @@ static int hdart_paper_now(BYTE* self, int art)
 
         if (own >= 0)
             p->own = own + 1;
+
     }
 
     LeaveCriticalSection(&g_cs);
@@ -1408,11 +1409,14 @@ static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
         for (int y = y0; y < y1; y++)
         {
             BYTE* c = cov + y * w;
-            const WORD* o = pic ? a->orig + (y - r->dy) * a->w - r->dx : NULL;
+            int oy = (r->flip & POQHD_FLIP_Y) ? a->h - 1 - (y - r->dy) : y - r->dy;
+            const WORD* o = pic ? a->orig + oy * a->w : NULL;
 
             for (int x = x0; x < x1; x++)
             {
-                if (o && o[x] == KEY565 && base != POQHD_REC_OPAQUE)
+                int ox = (r->flip & POQHD_FLIP_X) ? a->w - 1 - (x - r->dx) : x - r->dx;
+
+                if (o && o[ox] == KEY565 && base != POQHD_REC_OPAQUE)
                     continue;
 
                 seen |= !c[x];
@@ -2015,6 +2019,13 @@ static int hdart_buffer_patch(BYTE* self, const POQHD_ART_LIST* l, BOOL* whole)
 
                     if (ox < 0 || oy < 0 || ox >= a->w || oy >= a->h)
                         continue;
+
+                    /* mirrored within its own size (the bottom bar's right statue) */
+                    if (r->flip & POQHD_FLIP_X)
+                        ox = a->w - 1 - ox;
+
+                    if (r->flip & POQHD_FLIP_Y)
+                        oy = a->h - 1 - oy;
 
                     WORD v = a->orig[oy * a->w + ox];
 
@@ -2683,8 +2694,12 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
     /*
      * Mirrored (InversePaint): the source's columns (rows) from its right
      * (bottom) edge, sx (sy) not used; as the whole picture mirrored, at
-     * x + w - its width (y + h - its height). A buffer's records mirrored are
-     * not followed.
+     * x + w - its width (y + h - its height). Left to right Gfx3D takes column
+     * x + i from the source's column w - i, one past a mirror's (its first
+     * column stays empty, the source's first is not drawn): the picture
+     * mirrored one further right, as the game shows it (the bottom bar's
+     * right statue, the only such paint seen). A buffer's records mirrored
+     * are not followed.
      */
     if (g_paint_flip)
     {
@@ -2692,9 +2707,14 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
 
         if (a)
         {
+            int fdx = (g_paint_flip & POQHD_FLIP_X) ? x + w - a->w + 1 : x - sx;
+
+            /* the column left empty is not the picture's */
+            if (r.left < fdx)
+                r.left = fdx;
+
             g_rec_flip = g_paint_flip;
-            hdart_list_add(to, dw, dh, art, (g_paint_flip & POQHD_FLIP_X) ? x + w - a->w : x - sx,
-                (g_paint_flip & POQHD_FLIP_Y) ? y + h - a->h : y - sy, r, mode, param, 0);
+            hdart_list_add(to, dw, dh, art, fdx, (g_paint_flip & POQHD_FLIP_Y) ? y + h - a->h : y - sy, r, mode, param, 0);
             g_rec_flip = 0;
         }
         else
