@@ -328,7 +328,7 @@ static void poqhd_load_config()
     g_poqhd.ambient = GetPrivateProfileIntA("PoqHD", "ambient", 1, ini);
     g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
     g_poqhd.hdart = GetPrivateProfileIntA("PoqHD", "hdart", 1, ini);
-    g_poqhd.gpu_draw = GetPrivateProfileIntA("PoqHD", "gpu_draw", 0, ini);
+    g_poqhd.gpu_draw = GetPrivateProfileIntA("PoqHD", "gpu_draw", 1, ini);
     g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
     g_poqhd.music_stream = GetPrivateProfileIntA("PoqHD", "music_stream", 1, ini);
     g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 0, ini);
