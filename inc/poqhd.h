@@ -79,6 +79,16 @@ int poqhd_text_take(
 void poqhd_text_retain(BYTE** owners, int n);
 void poqhd_text_render(DWORD* buf, int bw, int bh, float ox, float oy, float scale, const POQHD_GLYPH* glyphs, int n);
 
+/* a character of the vector font for a font cell cell_px pixels high: coverage w x h at ox, oy from the cell (render thread) */
+typedef struct
+{
+    int size;               /* the font's pixel size */
+    int w, h, ox, oy;
+    const BYTE* cov;
+} POQHD_VGLYPH;
+
+BOOL poqhd_text_vglyph(WCHAR ch, int cell_px, POQHD_VGLYPH* out);
+
 #define POQHD_MAX_UI_LAYERS 32
 
 /* a UI window composited by the renderer, coordinates in logical (game) pixels */
@@ -193,10 +203,14 @@ typedef struct
     BYTE param;
     short dx, dy;               /* where the picture's top left is */
     short x0, y0, x1, y1;       /* the part painted */
-    WORD color;
+    WORD color;                 /* a fill's colour, a glyph's (565) */
     BYTE light;                 /* POQHD_LIGHT_*, 0: lit as the frame's light records say (or not lit) */
     BYTE flip;                  /* POQHD_FLIP_*: the picture mirrored (within its own size) */
     short lv;
+    WORD ch;                    /* a glyph of the game's font: its character (the picture is its bitmap), 0: not one */
+    BYTE ink0, ink1;            /* the bitmap's ink, first and last column (from dx) */
+    BYTE cell;                  /* the font's cell height */
+    BYTE pad[3];
 } POQHD_ART_REC;
 
 typedef struct POQHD_ART_LIST
@@ -215,6 +229,7 @@ BOOL poqhd_gpu_draw();              /* every picture recorded, the frame drawn b
 void* poqhd_hdart_xbmp_hook();
 void poqhd_art_hd_want(int art);    /* a pack picture's redrawn version read in the background */
 void poqhd_art_hd_drop(int art);    /* its pixels let go (uploaded) */
+void poqhd_hdart_glyph(int ch, int cell);    /* the paints until the next call draw this character of the font (0: none) */
 void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv);
 
 /* the scene's light grid of a frame (poqhd_light.c): level per 4x4 cell, kept for a few frames */

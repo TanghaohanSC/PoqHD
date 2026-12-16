@@ -14,6 +14,7 @@
  *   - the UI windows, their vector text and the cursor (poqhd_ui.c).
  */
 #define COBJMACROS
+#include <math.h>
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11.h>
@@ -178,6 +179,7 @@ typedef struct
     ID3D11DepthStencilState* ds_off;
     ID3D11BlendState* blend_none;   /* no colour written */
     ID3D11PixelShader* ps_cover;    /* the cover depth's records */
+    D3D11TEX glyph_tex;             /* vector glyphs of the game's font (coverage), at the screen's resolution */
     BOOL depth_on;                  /* this frame's records are depth tested */
 
     /* weather particles */
@@ -741,10 +743,22 @@ static const char SHADERS_HLSL[] =
     "        ta.SampleLevel(s0, float3(b.x, c.y, page), 0) * (w12.x * w3.y)) / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);\n"
     "}\n"
     /* only the squares GPU drawing draws come here */
+    "Texture2D<float> tgl : register(t12);\n"
     "float4 ps_batch(RO i) : SV_Target\n"
     "{\n"
     "    float2 fp = i.fp;\n"
     "    uint k = (uint)i.d.y;\n"
+    /* a glyph (256): its vector coverage (c: texels, c.zw its size; b its box in frame pixels), its colour d.w (565) */
+    "    if (k & 256)\n"
+    "    {\n"
+    "        float2 gs; tgl.GetDimensions(gs.x, gs.y);\n"
+    "        float a = tgl.SampleLevel(s0, (i.c.xy + (fp - i.b.xy) / i.b.zw * i.c.zw) / gs, 0);\n"
+    "        uint cc = (uint)i.d.w;\n"
+    "        float3 rgb = float3((cc >> 11) & 31, (cc >> 5) & 63, cc & 31) / float3(31, 63, 31);\n"
+    "        float4 g = float4(rgb * a, a) * i.d.x;\n"
+    "        if (k & 16) g.rgb = lerp(g.rgb, float3(0, g.a, 0), 0.2);\n"
+    "        return g;\n"
+    "    }\n"
     "    float4 c;\n"
     "    if ((k & 3) == 2) c = float4(i.c.rgb, 1);\n"
     "    else\n"
@@ -1346,6 +1360,7 @@ BOOL d3d11_release()
     }
 
     d3d11_tex_free(&g_d3d11.gpu_mask);
+    d3d11_tex_free(&g_d3d11.glyph_tex);
     g_d3d11.gpu_on = FALSE;
 
     g_d3d11.hd_list.n = 0;
@@ -2432,7 +2447,8 @@ static BOOL d3d11_depth_cover()
             POQHD_ART* a = base == POQHD_REC_FILL ? NULL : poqhd_art(r->art);
             ATLAS_LOC loc = { 0 };
 
-            if (x1 <= x0 || y1 <= y0 || (base != POQHD_REC_FILL && base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE) ||
+            /* a glyph is its vector text, not its bitmap */
+            if (x1 <= x0 || y1 <= y0 || r->ch || (base != POQHD_REC_FILL && base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE) ||
                 (base != POQHD_REC_FILL && (!a || !d3d11_atlas_get(r->art, a, FALSE, &loc))))
                 continue;
 
@@ -2640,6 +2656,140 @@ static BOOL d3d11_batch_init()
     return TRUE;
 }
 
+/*
+ * Vector glyphs of the game's font, at the screen's resolution, in one
+ * coverage texture: by character and cell height (screen pixels). When it is
+ * full the rest of the frame's text is its bitmaps, and it starts over the
+ * next frame.
+ */
+#define GLYPH_TEX 2048
+#define GLYPH_SLOTS 8192
+
+typedef struct
+{
+    DWORD key;              /* ch | cell_px << 16, 0: free */
+    short x, y, w, h;       /* in the texture; w 0: no vector glyph */
+    short ox, oy;           /* from the cell's origin */
+} GLYPHLOC;
+
+static struct
+{
+    GLYPHLOC e[GLYPH_SLOTS];
+    int n, x, y, row_h;
+    BOOL full;
+    int ky;                 /* the screen's scale it is for */
+} g_glyphs;
+
+static void d3d11_glyphs_reset()
+{
+    memset(&g_glyphs, 0, sizeof(g_glyphs));
+}
+
+static const GLYPHLOC* d3d11_glyph_get(WCHAR ch, int cell_px)
+{
+    DWORD key = (DWORD)ch | ((DWORD)cell_px << 16);
+    DWORD h = (key * 2654435761u) >> 19;
+
+    for (int i = 0; i < GLYPH_SLOTS; i++)
+    {
+        GLYPHLOC* e = &g_glyphs.e[(h + i) & (GLYPH_SLOTS - 1)];
+
+        if (e->key == key)
+            return e;
+
+        if (e->key)
+            continue;
+
+        if (g_glyphs.full || g_glyphs.n >= GLYPH_SLOTS / 2)
+        {
+            g_glyphs.full = TRUE;
+            return NULL;
+        }
+
+        POQHD_VGLYPH v;
+
+        e->key = key;
+        g_glyphs.n++;
+
+        if (!poqhd_text_vglyph(ch, cell_px, &v) || v.w + 2 > GLYPH_TEX || v.h + 2 > GLYPH_TEX)
+            return e;    /* none: its bitmap */
+
+        /* shelves, a texel of space around each */
+        if (g_glyphs.x + v.w + 2 > GLYPH_TEX)
+        {
+            g_glyphs.x = 0;
+            g_glyphs.y += g_glyphs.row_h;
+            g_glyphs.row_h = 0;
+        }
+
+        if (g_glyphs.y + v.h + 2 > GLYPH_TEX)
+        {
+            e->key = 0;
+            g_glyphs.n--;
+            g_glyphs.full = TRUE;
+            return NULL;
+        }
+
+        D3D11_BOX box = { g_glyphs.x + 1, g_glyphs.y + 1, 0, g_glyphs.x + 1 + v.w, g_glyphs.y + 1 + v.h, 1 };
+        ID3D11DeviceContext_UpdateSubresource(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.glyph_tex.tex, 0, &box, v.cov, v.w, 0);
+
+        e->x = (short)(g_glyphs.x + 1);
+        e->y = (short)(g_glyphs.y + 1);
+        e->w = (short)v.w;
+        e->h = (short)v.h;
+        e->ox = (short)v.ox;
+        e->oy = (short)v.oy;
+        g_glyphs.x += v.w + 2;
+        g_glyphs.row_h = max(g_glyphs.row_h, v.h + 2);
+        return e;
+    }
+
+    return NULL;
+}
+
+/*
+ * A glyph record as vector text: the batch record (rec) and the part drawn
+ * (f: x0, y0, x1, y1, frame pixels). Placed as the vector text was: its ink
+ * centred on the bitmap's, latin glyphs no wider than the bitmap's ink, on
+ * whole screen pixels. FALSE: drawn as its bitmap.
+ */
+static BOOL d3d11_glyph_rec(const POQHD_ART_REC* r, float* rec, float* f)
+{
+    float kx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    float ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    int cell_px = (int)(r->cell * ky + 0.5f);
+    const GLYPHLOC* g = g_d3d11.glyph_tex.srv && cell_px > 0 ? d3d11_glyph_get(r->ch, cell_px) : NULL;
+
+    if (!g || !g->w)
+        return FALSE;
+
+    float centre = r->dx + (r->ink0 + r->ink1) / 2.0f + 0.5f;
+    int w = g->w, max_w = (int)((r->ink1 - r->ink0 + 1) * kx * 0.88f + 0.5f);
+
+    if (r->ch < 0x2E80 && w > max_w && max_w > 0)
+        w = max_w;
+
+    float left = floorf(centre * kx - w / 2.0f + 0.5f), top = floorf(r->dy * ky + 0.5f) + g->oy;
+
+    rec[4] = left / kx;
+    rec[5] = top / ky;
+    rec[6] = w / kx;
+    rec[7] = g->h / ky;
+    rec[8] = g->x;
+    rec[9] = g->y;
+    rec[10] = g->w;
+    rec[11] = g->h;
+    rec[13] = 256 + ((int)rec[13] & 16);
+    rec[15] = r->color;
+
+    /* within the cell as clipped, a pixel around it */
+    f[0] = max(rec[4], max(r->x0 - 1.0f, 0.0f));
+    f[1] = max(rec[5], max(r->y0 - 1.0f, 0.0f));
+    f[2] = min(rec[4] + rec[6], min(r->x1 + 1.0f, (float)g_ddraw.width));
+    f[3] = min(rec[5] + rec[7], min(r->y1 + 1.0f, (float)g_ddraw.height));
+    return TRUE;
+}
+
 /* the records' constants: frame pixels to the back buffer's */
 static void d3d11_batch_constants(D3D11CONSTANTS* c)
 {
@@ -2761,6 +2911,20 @@ static void d3d11_draw_gpu()
     if (g_d3d11.grid_on)
         ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 11, 1, &g_d3d11.grid_tex.srv);
 
+    /* the font's glyphs: at the screen's resolution (it starts over when that changes, or it filled up) */
+    int cell_ky = g_ddraw.render.viewport.height * 1024 / max(g_ddraw.height, 1);
+
+    if (!g_d3d11.glyph_tex.tex && d3d11_tex_alloc(&g_d3d11.glyph_tex, GLYPH_TEX, GLYPH_TEX, DXGI_FORMAT_R8_UNORM, FALSE))
+        d3d11_glyphs_reset();
+
+    if (g_glyphs.full || g_glyphs.ky != cell_ky)
+    {
+        d3d11_glyphs_reset();
+        g_glyphs.ky = cell_ky;
+    }
+
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 12, 1, &g_d3d11.glyph_tex.srv);
+
 #ifdef POQHD_DEV
     LARGE_INTEGER c0, c1, cf;
     QueryPerformanceCounter(&c0);
@@ -2850,6 +3014,20 @@ static void d3d11_draw_gpu()
 
             /* the blocks of the picture with anything in them (an opaque paint shows all) */
             const BYTE* occ = a && base != POQHD_REC_OPAQUE && !r->flip ? d3d11_art_occ(r->art, a, base == POQHD_REC_ALPHA) : NULL;
+            float gf[4];
+
+            /* a glyph of the game's font: vector text */
+            if (r->ch && d3d11_glyph_rec(r, rec, gf))
+            {
+                fx0 = gf[0];
+                fy0 = gf[1];
+                fx1 = gf[2];
+                fy1 = gf[3];
+                occ = NULL;
+
+                if (fx1 <= fx0 || fy1 <= fy0)
+                    continue;
+            }
 
             int tw = (g_ddraw.width + GPU_SQUARE - 1) / GPU_SQUARE;
             int sx0 = (int)fx0 / GPU_SQUARE, sx1 = ((int)fx1 - 1) / GPU_SQUARE;
@@ -2959,6 +3137,7 @@ static void d3d11_draw_gpu()
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &none);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 10, 1, &none);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 11, 1, &none);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 12, 1, &none);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
 
     if (g_d3d11.depth_on)

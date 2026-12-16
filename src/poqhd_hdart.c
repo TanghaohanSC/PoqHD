@@ -1140,6 +1140,8 @@ static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
 /* the light of the lit records being added (game thread): set while the light functions record */
 static int g_rec_light, g_rec_lv;
 static int g_rec_flip;      /* the next records' flip */
+static int g_rec_ch, g_rec_ink0, g_rec_ink1, g_rec_cell;    /* the next records' glyph */
+static int g_glyph_ch, g_glyph_cell;    /* CFontBuffer::Paint under way (game thread) */
 static int g_paint_flip;    /* the paint being followed is mirrored (InversePaint) */
 
 static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
@@ -1186,6 +1188,15 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
         (short)r.left, (short)r.top, (short)r.right, (short)r.bottom, color };
 
     n.flip = (BYTE)g_rec_flip;
+    n.ch = (WORD)g_rec_ch;
+    n.ink0 = (BYTE)g_rec_ink0;
+    n.ink1 = (BYTE)g_rec_ink1;
+    n.cell = (BYTE)g_rec_cell;
+
+    /* the font paints every pass twice: a glyph drawn again as it is (antialiased, twice would be darker) */
+    for (int i = l->n - 1; n.ch && i >= 0 && i >= l->n - 3; i--)
+        if (!memcmp(&l->r[i], &n, sizeof(n)))
+            return;
 
     if (mode & POQHD_REC_LIT)
     {
@@ -1511,8 +1522,14 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         g_rec_light = (o->mode & POQHD_REC_LIT) ? o->light : light;
         g_rec_lv = (o->mode & POQHD_REC_LIT) ? o->lv : lv;
         g_rec_flip = o->flip;
+        g_rec_ch = o->ch;
+        g_rec_ink0 = o->ink0;
+        g_rec_ink1 = o->ink1;
+        g_rec_cell = o->cell;
         hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
     }
+
+    g_rec_ch = 0;
 
     g_rec_light = light;
     g_rec_lv = lv;
@@ -1687,6 +1704,34 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
             hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
 
         return;
+    }
+
+    /* a glyph of the game's font (its bitmap painted from the font's buffer): which character, where its ink is */
+    if (art >= 0 && g_glyph_ch && mode != POQHD_REC_ALPHA)
+    {
+        POQHD_ART* a = &g_art[art];
+        int i0 = a->w, i1 = -1;
+        WORD ink = 0;
+
+        for (int j = 0; a->orig && j < a->h; j++)
+            for (int i = 0; i < a->w; i++)
+                if (a->orig[j * a->w + i] != KEY565)
+                {
+                    i0 = min(i0, i);
+                    i1 = max(i1, i);
+                    ink = a->orig[j * a->w + i];    /* one colour */
+                }
+
+        if (i1 >= 0 && a->w <= 255)
+        {
+            g_rec_ch = g_glyph_ch;
+            g_rec_ink0 = i0;
+            g_rec_ink1 = i1;
+            g_rec_cell = g_glyph_cell;
+            hdart_list_add(to, dw, dh, art, x - sx, y - sy, r, mode, param, ink);
+            g_rec_ch = 0;
+            return;
+        }
     }
 
     if (art >= 0)
@@ -2274,6 +2319,12 @@ static void hdart_vtbl_wrap(HMODULE gfx, const char* name, BOOL dbuf, int extra,
         o->orig[slot / 4] = v[slot / 4];
         hdart_vtbl_patch(v, slot / 4, last ? extra_wrap : g_vwrap[i].wrap);
     }
+}
+
+void poqhd_hdart_glyph(int ch, int cell)
+{
+    g_glyph_ch = ch;
+    g_glyph_cell = min(max(cell, 0), 255);
 }
 
 /* ---- records carried by blits ---- */
