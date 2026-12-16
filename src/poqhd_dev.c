@@ -26,7 +26,7 @@ static CREATESBMPPROC g_create_sbmp;
 static char g_dump_dir[MAX_PATH];
 static CRITICAL_SECTION g_dump_cs;
 
-#define DUMP_SEEN 16384
+#define DUMP_SEEN 65536
 static DWORD g_seen[DUMP_SEEN];
 static int g_seen_n;
 
@@ -145,7 +145,8 @@ static BOOL png_write(const char* path, const BYTE* rgba, int w, int h)
 
 /* ---- dump ---- */
 
-static void dev_dump_picture(BYTE* paper)
+/* saves the picture as dir\<hash>_<w>x<h>.png once; tag goes into dir\list.txt */
+static void dev_dump_picture(BYTE* paper, const char* dir, const char* tag)
 {
     int w = *(int*)(paper + 0xC), h = *(int*)(paper + 0x10);
 
@@ -177,14 +178,20 @@ static void dev_dump_picture(BYTE* paper)
 
     EnterCriticalSection(&g_dump_cs);
 
+    /* open addressing set of the hashes saved (0 stands for itself: never stored) */
     BOOL seen = FALSE;
+    DWORD slot = (hash * 2654435761u) >> 16;
 
-    for (int i = 0; i < g_seen_n && !seen; i++)
-        seen = g_seen[i] == hash;
-
-    if (!seen && g_seen_n < DUMP_SEEN)
+    while (g_seen[slot & (DUMP_SEEN - 1)] && !seen)
     {
-        g_seen[g_seen_n++] = hash;
+        seen = g_seen[slot & (DUMP_SEEN - 1)] == hash;
+        slot++;
+    }
+
+    if (!seen && hash && g_seen_n < DUMP_SEEN / 2)
+    {
+        g_seen[slot & (DUMP_SEEN - 1)] = hash;
+        g_seen_n++;
 
         BYTE* rgba = malloc((size_t)w * h * 4);
 
@@ -205,17 +212,17 @@ static void dev_dump_picture(BYTE* paper)
             }
 
             char path[MAX_PATH];
-            _snprintf(path, sizeof(path), "%s\\%08X_%dx%d.png", g_dump_dir, (unsigned)hash, w, h);
+            _snprintf(path, sizeof(path), "%s\\%08X_%dx%d.png", dir, (unsigned)hash, w, h);
             png_write(path, rgba, w, h);
             free(rgba);
 
-            _snprintf(path, sizeof(path), "%s\\list.txt", g_dump_dir);
+            _snprintf(path, sizeof(path), "%s\\list.txt", dir);
             FILE* f = fopen(path, "a");
 
             if (f)
             {
-                fprintf(f, "%08X %dx%d type %d opaque %d%% mode %ux%u\n", (unsigned)hash, w, h, (int)paper[0x40],
-                    opaque * 100 / (w * h), (unsigned)g_ddraw.width, (unsigned)g_ddraw.height);
+                fprintf(f, "%08X %dx%d type %d opaque %d%% %s\n", (unsigned)hash, w, h, (int)paper[0x40],
+                    opaque * 100 / (w * h), tag);
                 fclose(f);
             }
         }
@@ -226,13 +233,108 @@ static void dev_dump_picture(BYTE* paper)
     ((DTORPROC)(*(void***)canvas)[0])(canvas, 1);
 }
 
+/*
+ * Lib export: with <game>\hdart_lib\libs.txt present (one resource file per
+ * line, e.g. Res\ResUI.Lib), every picture in those files is saved to
+ * hdart_lib\<file name>\ once, at the first picture the menus create.
+ *
+ * "Lib 1.01" files: +0x10 entry count, +0x100 (offset, size) per entry. A
+ * picture entry starts with "xbm\0" (+0x14 width, +0x18 height); the other
+ * entries are animation tables that point at picture entries. The pictures are
+ * read by the game's own CreateXBmp, so the hashes are the ones the patch uses.
+ */
+static void dev_lib_dump()
+{
+    static BOOL done;
+    char list[MAX_PATH], line[MAX_PATH];
+
+    if (done)
+        return;
+
+    done = TRUE;
+
+    /* every picture of the files, also those the menus have saved already */
+    memset(g_seen, 0, sizeof(g_seen));
+    g_seen_n = 0;
+    _snprintf(list, sizeof(list), "%shdart_lib\\libs.txt", g_config.game_path);
+
+    FILE* lf = fopen(list, "r");
+
+    if (!lf)
+        return;
+
+    while (fgets(line, sizeof(line), lf))
+    {
+        line[strcspn(line, "\r\n")] = 0;
+
+        if (!line[0])
+            continue;
+
+        char path[MAX_PATH], dir[MAX_PATH];
+        _snprintf(path, sizeof(path), "%s%s", g_config.game_path, line);
+
+        const char* name = strrchr(line, '\\') ? strrchr(line, '\\') + 1 : line;
+        _snprintf(dir, sizeof(dir), "%shdart_lib\\%s", g_config.game_path, name);
+        CreateDirectoryA(dir, NULL);
+
+        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        DWORD size = h != INVALID_HANDLE_VALUE ? GetFileSize(h, NULL) : 0, got = 0;
+        /* kept: the pictures may keep pointing into it */
+        BYTE* d = size ? VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : NULL;
+
+        if (d)
+            ReadFile(h, d, size, &got, NULL);
+
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+
+        if (!d || got != size || size < 0x100 || memcmp(d, "Lib ", 4))
+        {
+            poqhd_log("dev: %s: not a Lib file\n", path);
+            continue;
+        }
+
+        DWORD n = *(DWORD*)(d + 0x10), pictures = 0, failed = 0;
+
+        for (DWORD i = 0; i < n && 0x100 + (i + 1) * 8 <= size; i++)
+        {
+            DWORD o = *(DWORD*)(d + 0x100 + i * 8), s = *(DWORD*)(d + 0x104 + i * 8);
+
+            if (s < 0x40 || o + s > size || memcmp(d + o, "xbm", 4))
+                continue;
+
+            BYTE* paper = NULL;
+            char tag[48];
+
+            if (!g_create_xbmp(d + o, &paper) || !paper)
+            {
+                failed++;
+                continue;
+            }
+
+            _snprintf(tag, sizeof(tag), "%s #%u", name, (unsigned)i);
+            dev_dump_picture(paper, dir, tag);
+            pictures++;
+            ((DTORPROC)(*(void***)paper)[0])(paper, 1);
+        }
+
+        poqhd_log("dev: %s: %u entries, %u pictures saved to %s (%u failed)\n", line, (unsigned)n, (unsigned)pictures, dir, (unsigned)failed);
+    }
+
+    fclose(lf);
+}
 static int __cdecl dev_create_xbmp(void* data, BYTE** paper)
 {
     int r = g_create_xbmp(data, paper);
 
     /* the menus run at 800x600; in a game the world's sprites are not wanted */
     if (r && paper && *paper && g_ddraw.width <= 800)
-        dev_dump_picture(*paper);
+    {
+        char tag[32];
+        _snprintf(tag, sizeof(tag), "mode %ux%u", (unsigned)g_ddraw.width, (unsigned)g_ddraw.height);
+        dev_dump_picture(*paper, g_dump_dir, tag);
+        dev_lib_dump();
+    }
 
     return r;
 }
