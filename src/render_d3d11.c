@@ -122,6 +122,7 @@ typedef struct
     D3D11TEX art_orig[POQHD_MAX_ART];
     D3D11TEX art_hd[POQHD_MAX_ART];
     D3D11TEX art_rgba[POQHD_MAX_ART]; /* the original as a picture (premultiplied), GPU drawing */
+    D3D11TEX art_rgba_a[POQHD_MAX_ART]; /* the same with its own alpha channel */
     POQHD_ART_LIST hd_list;         /* on the frame shown */
     BYTE hd_draw[POQHD_MAX_ART_REC];  /* 0 not shown, 1 shown, 2 shown with its sides */
 
@@ -412,6 +413,27 @@ static const char SHADERS_HLSL[] =
     "        (t0.SampleLevel(s0, float2(a.x, b.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, b.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, b.y), 0) * w3.x) * w12.y +\n"
     "        (t0.SampleLevel(s0, float2(a.x, c.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, c.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, c.y), 0) * w3.x) * w3.y;\n"
     "}\n"
+    /*
+     * Light at a frame position (p2.zw = frame size): the light records of
+     * the four nearest frame pixels (t1, unlit colour | level << 16),
+     * interpolated, as per channel factors (K, see ps_light).
+     */
+    "float3 light_at(float2 fp)\n"
+    "{\n"
+    "    float2 b = floor(fp - 0.5), f = fp - 0.5 - b;\n"
+    "    float lv = 0, ws = 0;\n"
+    "    [unroll] for (int n = 0; n < 4; n++)\n"
+    "    {\n"
+    "        int2 q = clamp(int2(b) + int2(n & 1, n >> 1), 0, int2(p2.zw) - 1);\n"
+    "        uint e = t1.Load(int3(q, 0));\n"
+    "        float w = ((n & 1) ? f.x : 1 - f.x) * ((n >> 1) ? f.y : 1 - f.y) + 1e-4;\n"
+    "        if ((e >> 16) != 0xFFFF) { lv += (e >> 16) * w; ws += w; }\n"
+    "    }\n"
+    "    if (ws <= 0) return 1;\n"
+    "    lv = lv / ws / 256.0;\n"
+    "    int l = min((int)lv, 16);\n"
+    "    return lerp(K[l].rgb, K[l + 1].rgb, saturate(lv - l));\n"
+    "}\n"
     "float4 ps_rec(VO i) : SV_Target\n"
     "{\n"
     "    float2 fp = i.uv;\n"
@@ -423,12 +445,30 @@ static const char SHADERS_HLSL[] =
     "    {\n"
     "        float2 ip = fp - p0.xy;\n"
     "        float2 uv = float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w);\n"
-    "        c = (k & 8) ? cubic4(uv, p2.xy) : t0.SampleLevel(s0, uv, 0);\n"
+    /*
+     * Originals (8): colour filtered, see-through exactly on the original's
+     * pixels, so pictures that meet (ground tiles) meet without a seam; their
+     * texture is straight, the see-through pixels coloured like their
+     * neighbours. Redrawn pictures (4): their own alpha, straight.
+     */
+    "        if (k & 8)\n"
+    "        {\n"
+    "            c.rgb = cubic4(uv, p2.xy).rgb;\n"
+    "            c.a = t0.Load(int3(clamp(int2(floor(uv * p2.xy)), 0, int2(p2.xy) - 1), 0)).a;\n"
+    "            c.rgb *= c.a;\n"
+    "        }\n"
+    "        else c = t0.SampleLevel(s0, uv, 0);\n"
     "        if (k & 4) c.rgb *= c.a;\n"
     "        c = saturate(c);\n"
     "        c.rgb = min(c.rgb, c.a);\n"
     "        if ((k & 3) == 1) c = float4(c.a > 0.001 ? c.rgb / c.a : 0, 1);\n"
     "        c *= p1.z;\n"
+    "    }\n"
+    /* lit like the frame's light pass: factor, half a 565 step off below 1 */
+    "    if (k & 32)\n"
+    "    {\n"
+    "        float3 lf = light_at(fp);\n"
+    "        c.rgb = max(c.rgb * lf - (lf < 0.9999 ? 0.5 / float3(31, 63, 31) : 0) * c.a, 0);\n"
     "    }\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
     "    return c;\n"
@@ -931,6 +971,7 @@ BOOL d3d11_release()
         d3d11_tex_free(&g_d3d11.art_orig[i]);
         d3d11_tex_free(&g_d3d11.art_hd[i]);
         d3d11_tex_free(&g_d3d11.art_rgba[i]);
+        d3d11_tex_free(&g_d3d11.art_rgba_a[i]);
     }
 
     d3d11_tex_free(&g_d3d11.gpu_mask);
@@ -1106,6 +1147,21 @@ static WORD gpu_half(WORD a, WORD b)
         (((a & 31) + (b & 31)) >> 1));
 }
 
+/* a over b with alpha k / 256, per channel */
+static WORD gpu_alpha(WORD a, WORD b, int k)
+{
+    int m = 256 - k;
+    return (WORD)((((((a >> 11) * k + (b >> 11) * m) >> 8)) << 11) |
+        (((((a >> 5) & 63) * k + ((b >> 5) & 63) * m) >> 8) << 5) |
+        (((a & 31) * k + (b & 31) * m) >> 8));
+}
+
+/* the same within about a 565 step (pixels blended with a picture's own alpha) */
+static BOOL gpu_near(WORD a, WORD b)
+{
+    return abs((a >> 11) - (b >> 11)) <= 2 && abs(((a >> 5) & 63) - ((b >> 5) & 63)) <= 4 && abs((a & 31) - (b & 31)) <= 2;
+}
+
 static WORD gpu_level(WORD a, WORD b, int l)
 {
     int m = 16 - l;
@@ -1162,6 +1218,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     }
 
     const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+    BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
     memset(st, 0, (size_t)W * H);
 
     for (int i = 0; i < l->n; i++)
@@ -1169,11 +1226,17 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
         const POQHD_ART_REC* r = &l->r[i];
         POQHD_ART* a = poqhd_art(r->art);
         int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, W), y1 = min(r->y1, H);
-        BOOL pic = r->mode == POQHD_REC_KEYED || r->mode == POQHD_REC_OPAQUE || r->mode == POQHD_REC_HALF || r->mode == POQHD_REC_LEVEL;
+        int base = r->mode & ~POQHD_REC_LIT;
+        BOOL lit = (r->mode & POQHD_REC_LIT) != 0;
+        BOOL pic = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE || base == POQHD_REC_HALF || base == POQHD_REC_LEVEL ||
+            base == POQHD_REC_ALPHA;
+        BOOL blended = base == POQHD_REC_HALF || base == POQHD_REC_LEVEL || base == POQHD_REC_ALPHA;
+        BYTE mark = lit ? 3 : 1;    /* lit: compared unlit, with the frame's light records */
 
         /* drawn in a way not redone, or a picture not known: those pixels can not be compared */
         if ((pic && (!a || r->x0 - r->dx < 0 || r->y0 - r->dy < 0 || r->x1 - r->dx > a->w || r->y1 - r->dy > a->h)) ||
-            (!pic && r->mode != POQHD_REC_FILL))
+            (!pic && base != POQHD_REC_FILL) || (lit && !lit_ok) ||
+            (base == POQHD_REC_ALPHA && (!a->alpha || a->alpha == (BYTE*)1)))
         {
             for (int y = y0; y < y1; y++)
             {
@@ -1189,13 +1252,14 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
         for (int y = y0; y < y1; y++)
         {
             const WORD* o = pic ? a->orig + (y - r->dy) * a->w - r->dx : NULL;
+            const BYTE* al = base == POQHD_REC_ALPHA ? a->alpha + (y - r->dy) * a->w - r->dx : NULL;
             int row = y * W;
 
             for (int x = x0; x < x1; x++)
             {
                 WORD v;
 
-                if (r->mode == POQHD_REC_FILL)
+                if (base == POQHD_REC_FILL)
                 {
                     v = r->color;
                 }
@@ -1203,24 +1267,35 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
                 {
                     v = o[x];
 
-                    if (v == 0xF81F && r->mode != POQHD_REC_OPAQUE)
+                    if (v == 0xF81F && base != POQHD_REC_OPAQUE)
                         continue;
 
-                    if (r->mode == POQHD_REC_HALF || r->mode == POQHD_REC_LEVEL)
+                    if (al && al[x] == 0)
+                        continue;
+
+                    if (blended)
                     {
-                        if (st[row + x] != 1)
+                        /* over what is below, which has to be known (and lit alike) */
+                        if ((st[row + x] & 15) != mark)
                         {
                             st[row + x] = 2;
                             owner[row + x] = (short)i;
                             continue;
                         }
 
-                        v = r->mode == POQHD_REC_HALF ? gpu_half(v, px[row + x]) : gpu_level(v, px[row + x], r->param);
+                        BYTE approx = (st[row + x] & 16) | (al ? 16 : 0);
+
+                        v = base == POQHD_REC_HALF ? gpu_half(v, px[row + x]) :
+                            base == POQHD_REC_LEVEL ? gpu_level(v, px[row + x], r->param) : gpu_alpha(v, px[row + x], al[x]);
+                        px[row + x] = v;
+                        st[row + x] = mark | approx;
+                        owner[row + x] = (short)i;
+                        continue;
                     }
                 }
 
                 px[row + x] = v;
-                st[row + x] = 1;
+                st[row + x] = mark;
                 owner[row + x] = (short)i;
             }
         }
@@ -1245,19 +1320,30 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
                 {
                     int p = y * W + x;
 
-                    if (st[p] != 1)
+                    if ((st[p] & 15) == 0 || (st[p] & 15) == 2)
                     {
-                        why = max(why, st[p] == 0 ? 1 : 2);
+                        why = max(why, (st[p] & 15) == 0 ? 1 : 2);
                         continue;
                     }
 
-                    DWORD d = frame[x];
-                    WORD c = (WORD)((((d >> 19) & 31) << 11) | (((d >> 10) & 63) << 5) | ((d >> 3) & 31));
+                    WORD c;
 
-                    if (c != px[p])
+                    if ((st[p] & 15) == 3)
+                    {
+                        /* lit: the unlit colour the light pass left there (none: overdrawn since) */
+                        DWORD e = f->gl[y * f->width + x];
+                        c = (e >> 16) == 0xFFFF ? (WORD)~px[p] : (WORD)e;
+                    }
+                    else
+                    {
+                        DWORD d = frame[x];
+                        c = (WORD)((((d >> 19) & 31) << 11) | (((d >> 10) & 63) << 5) | ((d >> 3) & 31));
+                    }
+
+                    if (c != px[p] && !((st[p] & 16) && gpu_near(c, px[p])))
                     {
                         why = 3;
-                        differ_mode[l->r[owner[p]].mode & 7]++;
+                        differ_mode[(st[p] & 15) == 3 ? 7 : l->r[owner[p]].mode & 7]++;
 
                         if (sample_x < 0)
                         {
@@ -1297,9 +1383,32 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
         last_log = GetTickCount();
         last_ok = ok;
         poqhd_log("gpu: %d records%s, %d of %d squares drawn (%d%%); not drawn %d, not redone %d, different %d "
-            "(keyed %d opaque %d half %d alpha %d level %d fill %d)\n",
+            "(keyed %d opaque %d half %d level %d fill %d lit %d)%s\n",
             l->n, l->overflow ? " (some lost)" : "", ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ,
-            differ_mode[0], differ_mode[1], differ_mode[2], differ_mode[3], differ_mode[4], differ_mode[5]);
+            differ_mode[0], differ_mode[1], differ_mode[2], differ_mode[4], differ_mode[5], differ_mode[7],
+            lit_ok ? "" : ", no light records");
+
+        /* the records not redone, the largest first few */
+        char other_list[512];
+        int len = 0, shown = 0;
+
+        other_list[0] = 0;
+
+        for (int i = 0; i < l->n && shown < 8; i++)
+        {
+            const POQHD_ART_REC* r = &l->r[i];
+            int base = r->mode & ~POQHD_REC_LIT;
+
+            if ((base == POQHD_REC_OTHER || ((r->mode & POQHD_REC_LIT) && !lit_ok)) && (r->x1 - r->x0) * (r->y1 - r->y0) >= 1024)
+            {
+                len += _snprintf(other_list + len, sizeof(other_list) - len, " #%d mode %02X %d,%d-%d,%d;",
+                    i, r->mode, r->x0, r->y0, r->x1, r->y1);
+                shown++;
+            }
+        }
+
+        if (shown)
+            poqhd_log("gpu: not redone:%s\n", other_list);
 
         if (sample_x >= 0)
         {
@@ -1310,14 +1419,56 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             poqhd_log("gpu: first difference at %d,%d: frame %06X, redone %04X by record %d (picture %08X mode %d at %d,%d)\n",
                 sample_x, sample_y, (unsigned)(d & 0xFFFFFF), px[sample_y * W + sample_x], (int)owner[sample_y * W + sample_x],
                 a ? (unsigned)a->hash : 0, r->mode, r->dx, r->dy);
+
+#ifdef POQHD_DEV
+            /* everything drawn there, in order */
+            char what[1024];
+            int wl = 0;
+            what[0] = 0;
+
+            for (int i = 0; i < l->n && wl < (int)sizeof(what) - 64; i++)
+            {
+                const POQHD_ART_REC* q = &l->r[i];
+
+                if (sample_x < q->x0 || sample_x >= q->x1 || sample_y < q->y0 || sample_y >= q->y1)
+                    continue;
+
+                POQHD_ART* qa = poqhd_art(q->art);
+                int ox = sample_x - q->dx, oy = sample_y - q->dy;
+                int v = (q->mode & ~POQHD_REC_LIT) == POQHD_REC_FILL ? q->color :
+                    qa && ox >= 0 && oy >= 0 && ox < qa->w && oy < qa->h ? qa->orig[oy * qa->w + ox] : -1;
+                int n = qa && qa->alpha && qa->alpha != (BYTE*)1 && v >= 0 && (q->mode & ~POQHD_REC_LIT) == POQHD_REC_ALPHA ?
+                    qa->alpha[oy * qa->w + ox] : -1;
+
+                wl += _snprintf(what + wl, sizeof(what) - wl, " #%d %02X %04X/%d", i, q->mode, v & 0xFFFF, n);
+
+                if (n >= 0)
+                {
+                    for (int dx = -64; dx <= 64; dx += 16)
+                    {
+                        int xx = ox + dx;
+                        wl += _snprintf(what + wl, sizeof(what) - wl, "%s%d:%04X/%d", dx == -64 ? " [" : " ", dx,
+                            xx >= 0 && xx < qa->w ? qa->orig[oy * qa->w + xx] : 0, xx >= 0 && xx < qa->w ? qa->alpha[oy * qa->w + xx] : -1);
+                    }
+
+                    wl += _snprintf(what + wl, sizeof(what) - wl, "]");
+                }
+            }
+
+            poqhd_log("gpu: there:%s; light record %08X\n", what,
+                f->gl ? (unsigned)f->gl[sample_y * f->width + sample_x] : 0);
+#endif
         }
     }
 }
 
-/* the original picture as a premultiplied texture */
-static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a)
+/* the original picture as a premultiplied texture, with its own alpha channel or without */
+static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a, BOOL with_alpha)
 {
-    D3D11TEX* t = &g_d3d11.art_rgba[art];
+    D3D11TEX* t = with_alpha ? &g_d3d11.art_rgba_a[art] : &g_d3d11.art_rgba[art];
+
+    if (with_alpha && (!a->alpha || a->alpha == (BYTE*)1))
+        return NULL;
 
     if (t->tex)
         return t;
@@ -1338,7 +1489,54 @@ static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a)
         else
         {
             DWORD r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-            rgba[i] = 0xFF000000 | (((b << 3) | (b >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((r << 3) | (r >> 2));
+            DWORD k = with_alpha ? a->alpha[i] : 255;
+
+            r = (r << 3) | (r >> 2);
+            g = (g << 2) | (g >> 4);
+            b = (b << 3) | (b >> 2);
+            rgba[i] = (min(k, 255) << 24) | (b << 16) | (g << 8) | r;
+        }
+    }
+
+    /* see-through pixels take their neighbours' colour (twice: the cubic filter reaches two pixels) */
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (int y = 0; y < a->h; y++)
+        {
+            for (int x = 0; x < a->w; x++)
+            {
+                DWORD* p = &rgba[y * a->w + x];
+
+                if (*p >> 24)
+                    continue;
+
+                int sr = 0, sg = 0, sb = 0, n = 0;
+
+                for (int j = -1; j <= 1; j++)
+                {
+                    for (int i = -1; i <= 1; i++)
+                    {
+                        int xx = x + i, yy = y + j;
+
+                        if ((i || j) && xx >= 0 && yy >= 0 && xx < a->w && yy < a->h)
+                        {
+                            DWORD q = rgba[yy * a->w + xx];
+
+                            /* coloured: seen, or coloured in an earlier pass */
+                            if ((q >> 24) || (pass && (q & 0x00FFFFFF)))
+                            {
+                                sr += q & 255;
+                                sg += (q >> 8) & 255;
+                                sb += (q >> 16) & 255;
+                                n++;
+                            }
+                        }
+                    }
+                }
+
+                if (n)
+                    *p = ((sb / n) << 16) | ((sg / n) << 8) | (sr / n);
+            }
         }
     }
 
@@ -1361,6 +1559,13 @@ static void d3d11_draw_gpu()
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_d3d11.gpu_mask.srv);
 
+    /* the light records and factors of the frame (only verified when there are) */
+    if (g_d3d11.gl.srv)
+    {
+        ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &g_d3d11.gl.srv);
+        ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 1, 1, &g_d3d11.cb_k);
+    }
+
     for (int i = 0; i < l->n; i++)
     {
         const POQHD_ART_REC* r = &l->r[i];
@@ -1369,10 +1574,16 @@ static void d3d11_draw_gpu()
         if (fx1 <= fx0 || fy1 <= fy0)
             continue;
 
-        if (r->mode == POQHD_REC_FILL)
+        int base = r->mode & ~POQHD_REC_LIT;
+        float lit = (r->mode & POQHD_REC_LIT) ? 32.0f : 0.0f;
+
+        g_d3d11.qp2[2] = (float)g_ddraw.width;
+        g_d3d11.qp2[3] = (float)g_ddraw.height;
+
+        if (base == POQHD_REC_FILL)
         {
             float p0[4] = { ((r->color >> 11) & 31) / 31.0f, ((r->color >> 5) & 63) / 63.0f, (r->color & 31) / 31.0f, 0 };
-            float p1[4] = { 0, 0, 1, 2 + tint };
+            float p1[4] = { 0, 0, 1, 2 + tint + lit };
 
             d3d11_quad(g_d3d11.gpu_mask.srv, g_d3d11.ps_rec, g_d3d11.linear,
                 vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
@@ -1381,14 +1592,15 @@ static void d3d11_draw_gpu()
 
         POQHD_ART* a = poqhd_art(r->art);
 
-        if (!a || (r->mode != POQHD_REC_KEYED && r->mode != POQHD_REC_OPAQUE && r->mode != POQHD_REC_HALF && r->mode != POQHD_REC_LEVEL))
+        if (!a || (base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE && base != POQHD_REC_HALF && base != POQHD_REC_LEVEL &&
+            base != POQHD_REC_ALPHA))
             continue;
 
         D3D11TEX* t = NULL;
-        float kind = r->mode == POQHD_REC_OPAQUE ? 1 : 0;
+        float kind = (base == POQHD_REC_OPAQUE ? 1 : 0) + lit;
         float u0 = 0, us = 1;
 
-        if (a->state == POQHD_ART_DECODED)
+        if (a->state == POQHD_ART_DECODED && base != POQHD_REC_ALPHA)
         {
             t = &g_d3d11.art_hd[r->art];
 
@@ -1406,7 +1618,7 @@ static void d3d11_draw_gpu()
         }
         else
         {
-            t = d3d11_art_rgba(r->art, a);
+            t = d3d11_art_rgba(r->art, a, base == POQHD_REC_ALPHA);
 
             if (!t)
                 continue;
@@ -1414,7 +1626,7 @@ static void d3d11_draw_gpu()
             kind += 8;
         }
 
-        float alpha = r->mode == POQHD_REC_HALF ? 0.5f : r->mode == POQHD_REC_LEVEL ? r->param / 16.0f : 1.0f;
+        float alpha = base == POQHD_REC_HALF ? 0.5f : base == POQHD_REC_LEVEL ? r->param / 16.0f : 1.0f;
         float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
         float p1[4] = { u0, us, alpha, kind + tint };
 
@@ -1424,6 +1636,8 @@ static void d3d11_draw_gpu()
             vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
     }
 
+    ID3D11ShaderResourceView* none = NULL;
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &none);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
 }
 
@@ -2144,10 +2358,12 @@ DWORD WINAPI d3d11_render_main(void)
 
                     text_changed = d3d11_upload_frame(&f);
 
+                    /*
+                     * Also when the primary was released meanwhile: its Release
+                     * waits for this before it frees the slots.
+                     */
                     EnterCriticalSection(&g_ddraw.cs);
-
-                    if (g_ddraw.primary == p)
-                        p->slot_reading = -1;
+                    p->slot_reading = -1;
                 }
                 else
                 {

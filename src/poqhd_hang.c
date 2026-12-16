@@ -65,17 +65,28 @@ static void hang_log_thread(const char* what, DWORD tid)
             hang_describe(ctx.Eip, where, sizeof(where));
             len = _snprintf(line, sizeof(line), "hang: %s thread %u at %s, stack:", what, (unsigned)tid, where);
 
-            /* return addresses on the stack (frame pointers are not reliable in every module) */
-            DWORD* sp = (DWORD*)ctx.Esp;
-            int found = 0;
+            /*
+             * Return addresses on the stack (frame pointers are not reliable in
+             * every module). The stack is copied page by page: reading it
+             * directly would fault on its guard page.
+             */
+            static DWORD sp[2048];
+            BYTE* at = (BYTE*)ctx.Esp;
+            int words = 0, found = 0;
 
-            for (int i = 0; i < 2048 && found < 24 && len < (int)sizeof(line) - 80; i++)
+            while (words < 2048)
             {
-                MEMORY_BASIC_INFORMATION mbi;
+                SIZE_T chunk = min(4096 - ((DWORD)at & 4095), (SIZE_T)(2048 - words) * 4), got = 0;
 
-                if ((i & 1023) == 0 && (!VirtualQuery(sp + i, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT))
+                if (!ReadProcessMemory(GetCurrentProcess(), at, sp + words, chunk, &got) || got != chunk)
                     break;
 
+                words += (int)(chunk / 4);
+                at += chunk;
+            }
+
+            for (int i = 0; i < words && found < 24 && len < (int)sizeof(line) - 80; i++)
+            {
                 if (hang_is_code(sp[i]))
                 {
                     hang_describe(sp[i], where, sizeof(where));

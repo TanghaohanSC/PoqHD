@@ -183,7 +183,7 @@ POQHD_ART* poqhd_art(int i)
 
 BOOL poqhd_gpu_draw()
 {
-    return g_gpu && g_ddraw.width <= 800;
+    return g_gpu;
 }
 
 /* ---- the pictures, by their pixels ---- */
@@ -381,6 +381,82 @@ DWORD poqhd_art_hash(const WORD* px, int w, int h)
     return (hash ^ (DWORD)h) * 16777619u;
 }
 
+/*
+ * The alpha channel of a picture painted with its alpha (RTBMP flag 0x100),
+ * 0..255 per pixel. Gfx3D blends 4 pixels at a time with the 8 bit alpha
+ * (MMX) and the rest of a run with its upper 4 bits, so the result is only
+ * known to about a 565 step; the alpha is found by painting the picture on
+ * black and on white: the difference in green is 63 * (256 - alpha) / 256.
+ */
+static BOOL hdart_art_alpha(int art, BYTE* paper)
+{
+    POQHD_ART* a = poqhd_art(art);
+
+    if (!a)
+        return FALSE;
+
+    if (a->alpha)
+        return a->alpha != (BYTE*)1;
+
+    int w = a->w, h = a->h;
+    BYTE* black = g_create_sbmp(w, h);
+    BYTE* white = g_create_sbmp(w, h);
+    BYTE* levels = malloc((size_t)w * h);
+    BOOL ok = black && white && levels && *(WORD**)(black + 0x68) && *(WORD**)(white + 0x68);
+
+    if (ok)
+    {
+        WORD* pb = *(WORD**)(black + 0x68);
+        WORD* pw = *(WORD**)(white + 0x68);
+
+        memset(pb, 0, (size_t)w * h * 2);
+        memset(pw, 0xFF, (size_t)w * h * 2);
+
+        TlsSetValue(g_tls, (void*)1);
+        ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, black, 0, 0, 0x100, NULL);
+        ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, white, 0, 0, 0x100, NULL);
+        TlsSetValue(g_tls, NULL);
+
+        for (int i = 0; i < w * h && ok; i++)
+        {
+            WORD s = a->orig[i];
+            int n = 0;
+
+            if (s == KEY565)
+                n = pb[i] == 0 && pw[i] == 0xFFFF ? 0 : -1;
+            else
+            {
+                int dg = (int)((pw[i] >> 5) & 63) - (int)((pb[i] >> 5) & 63);
+                n = dg < 0 ? -1 : 256 - (dg * 256 + 31) / 63;
+                n = n > 255 ? 255 : n < 0 ? 0 : n;
+            }
+
+            ok = n >= 0;
+            levels[i] = (BYTE)n;
+
+            if (!ok)
+                poqhd_log("gpu: alpha at %d,%d: picture %04X, on black %04X, on white %04X\n", i % w, i / w, s, pb[i], pw[i]);
+        }
+    }
+
+    if (black)
+        ((DTORPROC)(*(void***)black)[0])(black, 1);
+
+    if (white)
+        ((DTORPROC)(*(void***)white)[0])(white, 1);
+
+    if (!ok)
+    {
+        free(levels);
+        a->alpha = (BYTE*)1;    /* tried */
+        poqhd_log("gpu: alpha of picture %08X %dx%d not understood\n", (unsigned)a->hash, w, h);
+        return FALSE;
+    }
+
+    a->alpha = levels;
+    return TRUE;
+}
+
 /* a picture's entry, made from its pixels now if it has none (GPU drawing) */
 static int hdart_paper_art_make(BYTE* p)
 {
@@ -548,6 +624,70 @@ static BOOL hdart_art_opaque(int art, int x0, int y0, int x1, int y1)
     return TRUE;
 }
 
+/*
+ * Drops the records nothing of which is seen any more: newest first, every
+ * pixel drawn over without anything showing through is covered; a record
+ * whose own pixels are all covered goes. A buffer redrawn tile by tile (the
+ * world) is covered by many records together, never by one.
+ */
+static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
+{
+    BYTE* cov = calloc((size_t)w * h, 1);
+
+    if (!cov)
+        return;
+
+    int kept = l->n;
+
+    for (int i = l->n - 1; i >= 0; i--)
+    {
+        POQHD_ART_REC* r = &l->r[i];
+        int base = r->mode & ~POQHD_REC_LIT;
+        POQHD_ART* a = poqhd_art(r->art);
+        BOOL pic = a && base != POQHD_REC_FILL && base != POQHD_REC_OTHER;
+        BOOL covers = base == POQHD_REC_FILL || base == POQHD_REC_OPAQUE || base == POQHD_REC_KEYED;
+        int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, w), y1 = min(r->y1, h);
+        BOOL seen = FALSE;
+
+        if (pic && (r->x0 - r->dx < 0 || r->y0 - r->dy < 0 || r->x1 - r->dx > a->w || r->y1 - r->dy > a->h))
+            pic = FALSE, covers = FALSE;
+
+        for (int y = y0; y < y1; y++)
+        {
+            BYTE* c = cov + y * w;
+            const WORD* o = pic ? a->orig + (y - r->dy) * a->w - r->dx : NULL;
+
+            for (int x = x0; x < x1; x++)
+            {
+                if (o && o[x] == KEY565 && base != POQHD_REC_OPAQUE)
+                    continue;
+
+                seen |= !c[x];
+
+                if (covers)
+                    c[x] = 1;
+            }
+        }
+
+        if (!seen)
+        {
+            r->art = -2;    /* gone */
+            kept--;
+        }
+    }
+
+    int j = 0;
+
+    for (int i = 0; i < l->n; i++)
+    {
+        if (l->r[i].art != -2)
+            l->r[j++] = l->r[i];
+    }
+
+    l->n = j;
+    free(cov);
+}
+
 static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
     hdart_rect_and(&r, 0, 0, w, h);
@@ -570,9 +710,10 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     if (g_gpu)
     {
         /* drawn without anything showing through: what was there before is gone */
+        int base = mode & ~POQHD_REC_LIT;
         BOOL cover =
-            mode == POQHD_REC_FILL || (mode == POQHD_REC_OPAQUE && art >= 0) ||
-            (mode == POQHD_REC_KEYED && hdart_art_opaque(art, r.left - dx, r.top - dy, r.right - dx, r.bottom - dy));
+            base == POQHD_REC_FILL || (base == POQHD_REC_OPAQUE && art >= 0) ||
+            (base == POQHD_REC_KEYED && hdart_art_opaque(art, r.left - dx, r.top - dy, r.right - dx, r.bottom - dy));
 
         if (cover)
         {
@@ -612,6 +753,9 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
         }
     }
 
+    if (l->n == POQHD_MAX_ART_REC && g_gpu)
+        hdart_list_prune(l, w, h);
+
     if (l->n == POQHD_MAX_ART_REC)
     {
         memmove(&l->r[0], &l->r[1], (l->n - 1) * sizeof(l->r[0]));
@@ -629,12 +773,13 @@ void poqhd_hdart_add(SURFACE* s, int art, int dx, int dy, RECT r, int mode, int 
 
 /*
  * Records of src (a list) copied into dst, moved by ox, oy, only within the
- * part r (dst coordinates). mode: how src is drawn there, keyed or opaque; any
- * other way is one record of a kind the GPU does not draw.
+ * part r (dst coordinates). mode: how src is drawn there, keyed, opaque or
+ * lit (POQHD_REC_LIT: every pixel, through the scene's light); any other way
+ * is one record of a kind the GPU does not draw.
  */
 static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int ox, int oy, RECT part, int mode)
 {
-    if (mode != POQHD_REC_KEYED && mode != POQHD_REC_OPAQUE)
+    if (mode != POQHD_REC_KEYED && mode != POQHD_REC_OPAQUE && mode != POQHD_REC_LIT)
     {
         hdart_list_add(dst, w, h, -1, 0, 0, part, POQHD_REC_OTHER, 0, 0);
         return;
@@ -658,15 +803,21 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         if (r.right <= r.left || r.bottom <= r.top)
             continue;
 
+        int base = m & ~POQHD_REC_LIT;
+
         /* copied keyed: what was drawn in the key colour stays out */
         if (mode == POQHD_REC_KEYED)
         {
-            if (m == POQHD_REC_FILL && o->color == KEY565)
+            if (base == POQHD_REC_FILL && o->color == KEY565)
                 continue;
 
-            if (m == POQHD_REC_OPAQUE)
-                m = POQHD_REC_KEYED;
+            if (base == POQHD_REC_OPAQUE)
+                m = POQHD_REC_KEYED | (m & POQHD_REC_LIT);
         }
+
+        /* lit: what is drawn plainly or blended gets the light */
+        if (mode == POQHD_REC_LIT)
+            m = !(m & POQHD_REC_LIT) && base != POQHD_REC_OTHER ? m | POQHD_REC_LIT : POQHD_REC_OTHER;
 
         hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
     }
@@ -686,6 +837,9 @@ static int hdart_mode(BYTE* self, DWORD flags, int* param)
 
     if (flags == 0x80)
         return POQHD_REC_HALF;
+
+    if (flags == 0x100 && rt)
+        return POQHD_REC_ALPHA;
 
     if (flags == 0x280)
     {
@@ -758,16 +912,83 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
     int param;
     int mode = hdart_mode(self, flags, &param);
 
+    if (mode == POQHD_REC_OTHER && all)
+    {
+        /* which ways of painting are not drawn on the GPU yet: each once */
+        static DWORD seen[32];
+        static int seen_n;
+        BOOL rt = *(void**)self == g_rtbmp_vtbl;
+        DWORD key = flags | (rt ? 0x80000000 : 0);
+        int i = 0;
+
+        while (i < seen_n && seen[i] != key)
+            i++;
+
+        if (i == seen_n && seen_n < 32)
+        {
+            seen[seen_n++] = key;
+            poqhd_log("gpu: paint flags %X (%s, %dx%d) not drawn on the GPU\n", (unsigned)flags, rt ? "RTBMP" : "SBMP",
+                *(int*)(self + 0xC), *(int*)(self + 0x10));
+        }
+    }
+
     /* a picture of the game's resources (made into one now when it is not a buffer) */
     if (art < 0 && !listed && *(void**)self == g_rtbmp_vtbl)
         art = hdart_paper_art_make(self);
+
+    if (art >= 0 && mode == POQHD_REC_ALPHA && all)
+    {
+        EnterCriticalSection(&g_cs);
+        BOOL known = hdart_art_alpha(art, self);
+        LeaveCriticalSection(&g_cs);
+
+        /*
+         * Clipped on the left, Gfx3D skips the alpha data by the colour data's
+         * byte count: the alpha is shifted (as it is in the game). Left to the
+         * game's frame.
+         */
+        int left = clip ? max(clip[0], x) : x;
+
+        /*
+         * Not drawn yet either way: the game rewrites the alpha data of some
+         * pictures (the fog of war is one black strip with changing alpha), so
+         * the alpha has to be taken at every paint, not once per picture.
+         */
+        if (!known || left > x - sx || x - sx < 0 || TRUE)
+            mode = POQHD_REC_OTHER;
+    }
+
+    /* a small buffer the game writes into directly: its pixels as they are now */
+    if (art < 0 && !listed && all && *(void**)self == g_sbmp_vtbl && self[0x40] == 16 &&
+        *(int*)(self + 0xC) > 0 && *(int*)(self + 0x10) > 0 && *(int*)(self + 0xC) * *(int*)(self + 0x10) <= 65536)
+    {
+        WORD* px = hdart_pixels(self, *(int*)(self + 0xC), *(int*)(self + 0x10));
+
+        if (px)
+        {
+            EnterCriticalSection(&g_cs);
+            art = hdart_art_for(px, *(int*)(self + 0xC), *(int*)(self + 0x10), TRUE);
+            LeaveCriticalSection(&g_cs);
+        }
+    }
 
     if (art >= 0)
         hdart_list_add(to, dw, dh, art, x - sx, y - sy, r, mode, param, 0);
     else if (listed)
         hdart_list_carry(to, dw, dh, *from, x - sx, y - sy, r, mode);
     else
+    {
+        static int told;
+
+        if (told < 12 && !IsBadReadPtr(self, 0x44))
+        {
+            told++;
+            poqhd_log("gpu: unknown source %s %dx%d %dbpp flags %X\n", *(void**)self == g_rtbmp_vtbl ? "RTBMP" :
+                *(void**)self == g_sbmp_vtbl ? "SBMP" : "other", *(int*)(self + 0xC), *(int*)(self + 0x10), self[0x40], (unsigned)flags);
+        }
+
         hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);    /* a buffer of unknown content, a glyph */
+    }
 }
 
 static int __attribute__((thiscall)) hdart_sbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip)
@@ -831,6 +1052,54 @@ static int __attribute__((thiscall)) hdart_imp_noclip(BYTE* self, BYTE* dst, int
     int r = g_imp_noclip(self, dst, x, y, flags);
     hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL, flags, "imp.NoClip");
     return r;
+}
+
+/*
+ * Drawn through the scene's light (poqhd_light.c): a picture (sprite) with its
+ * top left at x, y and size w x h, or a buffer (the scene) copied to the same
+ * place, the part x, y, w, h. 50% blends are not drawn on the GPU (yet).
+ */
+void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend)
+{
+    if (!g_on || !poqhd_gpu_draw() || !src || !dst || src == dst || TlsGetValue(g_tls))
+        return;
+
+    int dw, dh;
+    RECT dclip, r = { x, y, x + w, y + h };
+    POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &dclip);
+
+    if (!to)
+        return;
+
+    hdart_rect_and(&r, dclip.left, dclip.top, dclip.right, dclip.bottom);
+
+    if (clip)
+        hdart_rect_and(&r, clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
+
+    if (blend)
+    {
+        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+        return;
+    }
+
+    int art = hdart_paper_art(src);
+
+    if (art < 0 && *(void**)src == g_rtbmp_vtbl)
+        art = hdart_paper_art_make(src);
+
+    if (art >= 0)
+    {
+        hdart_list_add(to, dw, dh, art, x, y, r, POQHD_REC_KEYED | POQHD_REC_LIT, 0, 0);
+        return;
+    }
+
+    SURFACE* s = hdart_dst_surface(src);
+    POQHD_ART_LIST** from = s ? &s->hd : hdart_buffer_list(src, FALSE);
+
+    if (from && *from && (*from)->n)
+        hdart_list_carry(to, dw, dh, *from, 0, 0, r, POQHD_REC_LIT);    /* the scene: pixel to pixel */
+    else
+        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
 }
 
 /* ---- solid fills (GPU drawing) ---- */

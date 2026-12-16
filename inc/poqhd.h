@@ -168,13 +168,14 @@ typedef struct
 #define POQHD_REC_LEVEL 4           /* keyed, param / 16 over what is below */
 #define POQHD_REC_FILL 5            /* solid colour (color, 565), art = -1 */
 #define POQHD_REC_OTHER 6           /* a paint mode not drawn on the GPU (yet) */
+#define POQHD_REC_LIT 0x80          /* flag: lit by the scene's light (keyed, opaque, fill) */
 
-#define POQHD_MAX_ART_REC 384
+#define POQHD_MAX_ART_REC 4096
 
 typedef struct
 {
     short art;
-    BYTE mode;                  /* POQHD_REC_* */
+    BYTE mode;                  /* POQHD_REC_*, | POQHD_REC_LIT */
     BYTE param;
     short dx, dy;               /* where the picture's top left is */
     short x0, y0, x1, y1;       /* the part painted */
@@ -193,6 +194,7 @@ POQHD_ART* poqhd_art(int i);
 DWORD poqhd_art_hash(const WORD* px, int w, int h);
 void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color);
 BOOL poqhd_gpu_draw();      /* every picture recorded, the frame drawn by the GPU */
+void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend);
 void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s, BOOL keyed);
 void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d, DWORD color);
 void poqhd_laa_init();

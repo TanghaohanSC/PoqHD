@@ -859,6 +859,7 @@ static void __fastcall light_scene(BYTE* mgr, void* edx, BYTE* dst, BYTE* src, B
         if (j.w > 0 && h > 0 && (j.x0 + j.w - 1) / 4 - j.x0 / 4 + 1 <= MAX_COLUMNS)
         {
             core_parallel_for(h, scene_rows, &j);
+            poqhd_hdart_lit(src, dst, j.x0, j.y0, j.w, h, NULL, FALSE);
         }
 
         dbuf_unprepare(src);
@@ -1072,6 +1073,7 @@ static int sprite_draw(BYTE* dst, BYTE* spr, int x, int y, GRECT* clip, const SP
     }
 
     dbuf_unprepare(dst);
+    poqhd_hdart_lit(spr, dst, x, y, sr->w, sr->h, (const int*)clip, l->blend);
     return 1;
 }
 
