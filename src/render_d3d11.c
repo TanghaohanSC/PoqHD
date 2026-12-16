@@ -1170,62 +1170,39 @@ static WORD gpu_level(WORD a, WORD b, int l)
         (((a & 31) * l + (b & 31) * m) >> 4));
 }
 
-/*
- * Redoes the frame from the records at the game's resolution and compares it
- * with the game's frame (f): the squares where every pixel was drawn by records
- * the GPU can draw and comes out the same go into the square mask.
- */
-static void d3d11_gpu_frame(const FRAMESRC* f)
+/* the check's work, split into bands of rows */
+typedef struct
 {
-    int W = g_ddraw.width, H = g_ddraw.height;
-    int tw = (W + GPU_SQUARE - 1) / GPU_SQUARE, th = (H + GPU_SQUARE - 1) / GPU_SQUARE;
+    const FRAMESRC* f;
+    const POQHD_ART_LIST* l;
+    BOOL lit_ok;
+    int W, H, tw;
+    LONG count[4];          /* squares the same, not drawn, not redone, different */
+    LONG differ_mode[8];
+    LONG sample;            /* the first different pixel */
+} GPUJOB;
 
-    g_d3d11.gpu_on = FALSE;
-
-    if (!poqhd_gpu_draw() || !f->hd || f->bpp != 32 || !g_d3d11.ps_rec)
-        return;
-
-    if (g_d3d11.gpu_w != W || g_d3d11.gpu_h != H)
-    {
-        free(g_d3d11.gpu_px);
-        free(g_d3d11.gpu_st);
-        free(g_d3d11.gpu_owner);
-        free(g_d3d11.gpu_tile);
-        g_d3d11.gpu_px = malloc((size_t)W * H * 2);
-        g_d3d11.gpu_st = malloc((size_t)W * H);
-        g_d3d11.gpu_owner = malloc((size_t)W * H * 2);
-        g_d3d11.gpu_tile = malloc((size_t)tw * th);
-        g_d3d11.gpu_w = W;
-        g_d3d11.gpu_h = H;
-    }
-
+static void gpu_redo_rows(void* ctx, int b, int e)
+{
+    GPUJOB* j = ctx;
+    const POQHD_ART_LIST* l = j->l;
+    int W = j->W;
+    BOOL lit_ok = j->lit_ok;
     WORD* px = g_d3d11.gpu_px;
     BYTE* st = g_d3d11.gpu_st;
     short* owner = g_d3d11.gpu_owner;
 
-    if (!px || !st || !owner || !g_d3d11.gpu_tile ||
-        !d3d11_tex_alloc(&g_d3d11.gpu_mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
-    {
-        g_d3d11.gpu_w = 0;
-        return;
-    }
-
-    /* the menus' redrawn pictures took the list already when they could */
-    if (g_d3d11.hd_list.n == 0 && f->hd->n)
-    {
-        g_d3d11.hd_list = *f->hd;
-        memset(g_d3d11.hd_draw, 0, sizeof(g_d3d11.hd_draw));
-    }
-
-    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
-    BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
-    memset(st, 0, (size_t)W * H);
+    memset(st + b * W, 0, (size_t)(e - b) * W);
 
     for (int i = 0; i < l->n; i++)
     {
         const POQHD_ART_REC* r = &l->r[i];
         POQHD_ART* a = poqhd_art(r->art);
-        int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, W), y1 = min(r->y1, H);
+        int x0 = max(r->x0, 0), y0 = max(r->y0, b), x1 = min(r->x1, W), y1 = min(r->y1, e);
+
+        if (y1 <= y0 || x1 <= x0)
+            continue;
+
         int base = r->mode & ~POQHD_REC_LIT;
         BOOL lit = (r->mode & POQHD_REC_LIT) != 0;
         BOOL pic = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE || base == POQHD_REC_HALF || base == POQHD_REC_LEVEL ||
@@ -1300,13 +1277,19 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             }
         }
     }
+}
 
-    /* compare, square by square */
-    int ok = 0, undrawn = 0, other = 0, differ = 0;
-    int differ_mode[8] = { 0 };
-    int sample_x = -1, sample_y = -1;
+static void gpu_compare_rows(void* ctx, int b, int e)
+{
+    GPUJOB* j = ctx;
+    const FRAMESRC* f = j->f;
+    const POQHD_ART_LIST* l = j->l;
+    int W = j->W, H = j->H, tw = j->tw;
+    WORD* px = g_d3d11.gpu_px;
+    BYTE* st = g_d3d11.gpu_st;
+    short* owner = g_d3d11.gpu_owner;
 
-    for (int ty = 0; ty < th; ty++)
+    for (int ty = (b + GPU_SQUARE - 1) / GPU_SQUARE; ty < (e + GPU_SQUARE - 1) / GPU_SQUARE; ty++)
     {
         for (int tx = 0; tx < tw; tx++)
         {
@@ -1343,12 +1326,14 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
                     if (c != px[p] && !((st[p] & 16) && gpu_near(c, px[p])))
                     {
                         why = 3;
-                        differ_mode[(st[p] & 15) == 3 ? 7 : l->r[owner[p]].mode & 7]++;
+                        InterlockedIncrement(&j->differ_mode[(st[p] & 15) == 3 ? 7 : l->r[owner[p]].mode & 7]);
 
-                        if (sample_x < 0)
+                        LONG mine = y * W + x, was;
+
+                        while ((was = j->sample) < 0 || mine < was)
                         {
-                            sample_x = x;
-                            sample_y = y;
+                            if (InterlockedCompareExchange(&j->sample, mine, was) == was)
+                                break;
                         }
 
                         break;
@@ -1357,13 +1342,69 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             }
 
             g_d3d11.gpu_tile[ty * tw + tx] = why == 0 ? 255 : 0;
-            ok += why == 0;
-            undrawn += why == 1;
-            other += why == 2;
-            differ += why == 3;
+            InterlockedIncrement(&j->count[why]);
+
         }
     }
+}
+/*
+ * Redoes the frame from the records at the game's resolution and compares it
+ * with the game's frame (f): the squares where every pixel was drawn by records
+ * the GPU can draw and comes out the same go into the square mask.
+ */
+static void d3d11_gpu_frame(const FRAMESRC* f)
+{
+    int W = g_ddraw.width, H = g_ddraw.height;
+    int tw = (W + GPU_SQUARE - 1) / GPU_SQUARE, th = (H + GPU_SQUARE - 1) / GPU_SQUARE;
 
+    g_d3d11.gpu_on = FALSE;
+
+    if (!poqhd_gpu_draw() || !f->hd || f->bpp != 32 || !g_d3d11.ps_rec)
+        return;
+
+    if (g_d3d11.gpu_w != W || g_d3d11.gpu_h != H)
+    {
+        free(g_d3d11.gpu_px);
+        free(g_d3d11.gpu_st);
+        free(g_d3d11.gpu_owner);
+        free(g_d3d11.gpu_tile);
+        g_d3d11.gpu_px = malloc((size_t)W * H * 2);
+        g_d3d11.gpu_st = malloc((size_t)W * H);
+        g_d3d11.gpu_owner = malloc((size_t)W * H * 2);
+        g_d3d11.gpu_tile = malloc((size_t)tw * th);
+        g_d3d11.gpu_w = W;
+        g_d3d11.gpu_h = H;
+    }
+
+    WORD* px = g_d3d11.gpu_px;
+    BYTE* st = g_d3d11.gpu_st;
+    short* owner = g_d3d11.gpu_owner;
+
+    if (!px || !st || !owner || !g_d3d11.gpu_tile ||
+        !d3d11_tex_alloc(&g_d3d11.gpu_mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
+    {
+        g_d3d11.gpu_w = 0;
+        return;
+    }
+
+    /* the menus' redrawn pictures took the list already when they could */
+    if (g_d3d11.hd_list.n == 0 && f->hd->n)
+    {
+        g_d3d11.hd_list = *f->hd;
+        memset(g_d3d11.hd_draw, 0, sizeof(g_d3d11.hd_draw));
+    }
+
+    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+    BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
+    GPUJOB j = { f, l, lit_ok, W, H, tw, { 0 }, { 0 }, -1 };
+
+    /* the frame redone from the records, then compared square by square */
+    core_parallel_for(H, gpu_redo_rows, &j);
+    core_parallel_for(H, gpu_compare_rows, &j);
+
+    int ok = j.count[0], undrawn = j.count[1], other = j.count[2], differ = j.count[3];
+    LONG* differ_mode = j.differ_mode;
+    int sample_x = j.sample < 0 ? -1 : j.sample % W, sample_y = j.sample < 0 ? -1 : j.sample / W;
     D3D11_MAPPED_SUBRESOURCE m;
 
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -1683,7 +1724,27 @@ static BOOL d3d11_upload_frame(const FRAMESRC* f)
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0);
 
     d3d11_hdart_frame(f);
+#ifdef POQHD_DEV
+    LARGE_INTEGER q0, q1, qf;
+    QueryPerformanceCounter(&q0);
+#endif
     d3d11_gpu_frame(f);
+#ifdef POQHD_DEV
+    {
+        static double sum;
+        static int n;
+        QueryPerformanceCounter(&q1);
+        QueryPerformanceFrequency(&qf);
+        sum += (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
+
+        if (++n == 300)
+        {
+            poqhd_log("gpu: check %.2f ms a frame\n", sum / n);
+            sum = 0;
+            n = 0;
+        }
+    }
+#endif
 
     /* GPU light input, when the frame copy produced one */
     g_d3d11.gl_on = FALSE;
@@ -2428,7 +2489,27 @@ DWORD WINAPI d3d11_render_main(void)
                 d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
 
             d3d11_draw_frame(world);
-            d3d11_draw_gpu();
+            {
+#ifdef POQHD_DEV
+                LARGE_INTEGER q0, q1, qf;
+                static double sum;
+                static int n;
+                QueryPerformanceCounter(&q0);
+#endif
+                d3d11_draw_gpu();
+#ifdef POQHD_DEV
+                QueryPerformanceCounter(&q1);
+                QueryPerformanceFrequency(&qf);
+                sum += (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
+
+                if (++n == 300)
+                {
+                    poqhd_log("gpu: draw calls %.2f ms a frame (%d records)\n", sum / n, g_d3d11.hd_list.n);
+                    sum = 0;
+                    n = 0;
+                }
+#endif
+            }
             d3d11_draw_hdart();
             d3d11_draw_weather();
             d3d11_draw_text();

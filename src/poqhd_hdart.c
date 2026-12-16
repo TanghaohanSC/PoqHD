@@ -382,26 +382,28 @@ DWORD poqhd_art_hash(const WORD* px, int w, int h)
 }
 
 /*
- * The alpha channel of a picture painted with its alpha (RTBMP flag 0x100),
- * 0..255 per pixel. Gfx3D blends 4 pixels at a time with the 8 bit alpha
- * (MMX) and the rest of a run with its upper 4 bits, so the result is only
- * known to about a 565 step; the alpha is found by painting the picture on
- * black and on white: the difference in green is 63 * (256 - alpha) / 256.
+ * A picture painted with its alpha channel (RTBMP flag 0x100), as this paint
+ * shows it: its own entry, the picture's pixels with the alpha of this paint
+ * (0..255 per pixel). The game rewrites the alpha data of some pictures (the
+ * fog of war is one black strip whose alpha changes), and clipped on the
+ * left Gfx3D reads the alpha shifted, so it is taken at every paint, clipped
+ * as the game clips it: the visible part (cx, cy, vw, vh of the picture) is
+ * painted on black and on white. Gfx3D blends 4 pixels at a time with the 8
+ * bit alpha (MMX) and the rest of a run with its upper 4 bits, so it is known
+ * to about a 565 step: the difference in green is 63 * (256 - alpha) / 256.
+ * -1 if it can not be told.
  */
-static BOOL hdart_art_alpha(int art, BYTE* paper)
+static int hdart_alpha_art(int art, BYTE* paper, int cx, int cy, int vw, int vh)
 {
     POQHD_ART* a = poqhd_art(art);
 
-    if (!a)
-        return FALSE;
-
-    if (a->alpha)
-        return a->alpha != (BYTE*)1;
+    if (!a || vw <= 0 || vh <= 0 || cx < 0 || cy < 0 || cx + vw > a->w || cy + vh > a->h)
+        return -1;
 
     int w = a->w, h = a->h;
-    BYTE* black = g_create_sbmp(w, h);
-    BYTE* white = g_create_sbmp(w, h);
-    BYTE* levels = malloc((size_t)w * h);
+    BYTE* black = g_create_sbmp(vw, vh);
+    BYTE* white = g_create_sbmp(vw, vh);
+    BYTE* levels = calloc((size_t)w * h, 1);
     BOOL ok = black && white && levels && *(WORD**)(black + 0x68) && *(WORD**)(white + 0x68);
 
     if (ok)
@@ -409,33 +411,38 @@ static BOOL hdart_art_alpha(int art, BYTE* paper)
         WORD* pb = *(WORD**)(black + 0x68);
         WORD* pw = *(WORD**)(white + 0x68);
 
-        memset(pb, 0, (size_t)w * h * 2);
-        memset(pw, 0xFF, (size_t)w * h * 2);
+        memset(pb, 0, (size_t)vw * vh * 2);
+        memset(pw, 0xFF, (size_t)vw * vh * 2);
 
         TlsSetValue(g_tls, (void*)1);
-        ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, black, 0, 0, 0x100, NULL);
-        ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, white, 0, 0, 0x100, NULL);
+        ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, black, -cx, -cy, 0x100, NULL);
+        ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, white, -cx, -cy, 0x100, NULL);
         TlsSetValue(g_tls, NULL);
 
-        for (int i = 0; i < w * h && ok; i++)
+        for (int j = 0; j < vh && ok; j++)
         {
-            WORD s = a->orig[i];
-            int n = 0;
-
-            if (s == KEY565)
-                n = pb[i] == 0 && pw[i] == 0xFFFF ? 0 : -1;
-            else
+            for (int i = 0; i < vw && ok; i++)
             {
-                int dg = (int)((pw[i] >> 5) & 63) - (int)((pb[i] >> 5) & 63);
-                n = dg < 0 ? -1 : 256 - (dg * 256 + 31) / 63;
-                n = n > 255 ? 255 : n < 0 ? 0 : n;
+                WORD b = pb[j * vw + i], wh = pw[j * vw + i];
+                WORD s = a->orig[(j + cy) * w + i + cx];
+                int n;
+
+                if (s == KEY565)
+                    n = b == 0 && wh == 0xFFFF ? 0 : -1;
+                else
+                {
+                    int dg = (int)((wh >> 5) & 63) - (int)((b >> 5) & 63);
+                    n = dg < 0 ? -1 : 256 - (dg * 256 + 31) / 63;
+                    n = n > 255 ? 255 : n < 0 ? 0 : n;
+                }
+
+                ok = n >= 0;
+                levels[(j + cy) * w + i + cx] = (BYTE)n;
+
+                if (!ok)
+                    poqhd_log("gpu: alpha at %d,%d of %08X: picture %04X, on black %04X, on white %04X\n", i + cx, j + cy,
+                        (unsigned)a->hash, s, b, wh);
             }
-
-            ok = n >= 0;
-            levels[i] = (BYTE)n;
-
-            if (!ok)
-                poqhd_log("gpu: alpha at %d,%d: picture %04X, on black %04X, on white %04X\n", i % w, i / w, s, pb[i], pw[i]);
         }
     }
 
@@ -448,15 +455,67 @@ static BOOL hdart_art_alpha(int art, BYTE* paper)
     if (!ok)
     {
         free(levels);
-        a->alpha = (BYTE*)1;    /* tried */
-        poqhd_log("gpu: alpha of picture %08X %dx%d not understood\n", (unsigned)a->hash, w, h);
-        return FALSE;
+        return -1;
     }
 
-    a->alpha = levels;
-    return TRUE;
-}
+    /* the entry of these pixels with this alpha */
+    DWORD hash = a->hash;
 
+    for (int i = 0; i < w * h; i++)
+        hash = (hash ^ levels[i]) * 16777619u;
+
+    hash ^= 0xA1FA;
+    EnterCriticalSection(&g_cs);
+
+    DWORD s = hash * 2654435761u >> 17;
+    int* free_slot = NULL;
+    int found = -1;
+
+    for (int i = 0; i < HASH_SLOTS && found < 0; i++)
+    {
+        int* e = &g_by_hash[(s + i) & (HASH_SLOTS - 1)];
+
+        if (!*e)
+        {
+            free_slot = e;
+            break;
+        }
+
+        POQHD_ART* b = &g_art[*e - 1];
+
+        if (b->hash == hash && b->w == w && b->h == h && b->alpha && b->alpha != (BYTE*)1)
+            found = *e - 1;
+    }
+
+    size_t bytes = (size_t)w * h * 3;
+    WORD* px = found < 0 ? malloc((size_t)w * h * 2) : NULL;
+
+    if (found < 0 && px && free_slot && g_art_n < POQHD_MAX_ART && g_art_bytes + bytes <= MAX_ART_BYTES)
+    {
+        POQHD_ART* b = &g_art[g_art_n];
+
+        memcpy(px, a->orig, (size_t)w * h * 2);
+        b->hash = hash;
+        b->w = w;
+        b->h = h;
+        b->orig = px;
+        b->alpha = levels;
+        b->opaque = 0;
+        b->wide = 0;
+        b->state = POQHD_ART_ORIG;
+        g_art_bytes += bytes;
+        found = g_art_n;
+        *free_slot = found + 1;
+        InterlockedIncrement(&g_art_n);
+        levels = NULL;
+        px = NULL;
+    }
+
+    LeaveCriticalSection(&g_cs);
+    free(px);
+    free(levels);
+    return found;
+}
 /* a picture's entry, made from its pixels now if it has none (GPU drawing) */
 static int hdart_paper_art_make(BYTE* p)
 {
@@ -936,28 +995,16 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
     if (art < 0 && !listed && *(void**)self == g_rtbmp_vtbl)
         art = hdart_paper_art_make(self);
 
-    if (art >= 0 && mode == POQHD_REC_ALPHA && all)
+    if (art >= 0 && mode == POQHD_REC_ALPHA)
     {
-        EnterCriticalSection(&g_cs);
-        BOOL known = hdart_art_alpha(art, self);
-        LeaveCriticalSection(&g_cs);
+        int ox = x - sx, oy = y - sy;
 
-        /*
-         * Clipped on the left, Gfx3D skips the alpha data by the colour data's
-         * byte count: the alpha is shifted (as it is in the game). Left to the
-         * game's frame.
-         */
-        int left = clip ? max(clip[0], x) : x;
+        art = all && r.right > r.left && r.bottom > r.top ?
+            hdart_alpha_art(art, self, r.left - ox, r.top - oy, r.right - r.left, r.bottom - r.top) : -1;
 
-        /*
-         * Not drawn yet either way: the game rewrites the alpha data of some
-         * pictures (the fog of war is one black strip with changing alpha), so
-         * the alpha has to be taken at every paint, not once per picture.
-         */
-        if (!known || left > x - sx || x - sx < 0 || TRUE)
+        if (art < 0)
             mode = POQHD_REC_OTHER;
     }
-
     /* a small buffer the game writes into directly: its pixels as they are now */
     if (art < 0 && !listed && all && *(void**)self == g_sbmp_vtbl && self[0x40] == 16 &&
         *(int*)(self + 0xC) > 0 && *(int*)(self + 0x10) > 0 && *(int*)(self + 0xC) * *(int*)(self + 0x10) <= 65536)
