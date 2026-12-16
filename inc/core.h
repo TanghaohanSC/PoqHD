@@ -69,6 +69,10 @@ typedef struct SURFACE
     DWORD* slot_gl[3];
     int slot_latest;
     int slot_reading;           /* -1 = none */
+
+    /* redrawn pictures painted on it (poqhd_hdart.c); primary: per slot */
+    struct POQHD_ART_LIST* hd;
+    struct POQHD_ART_LIST* slot_hd[3];
 } SURFACE;
 
 #define LIGHT_NONE 0xFFFF
@@ -135,6 +139,7 @@ void core_set_mode(int width, int height, int bpp);
 /* switches between borderless full screen and a window; call on the window's thread */
 void core_set_windowed(BOOL windowed);
 void core_signal_frame();
+BOOL dd_is_surface(void* p);    /* one of our IDirectDrawSurface7 objects */
 void core_hook_all();
 
 /* the surface whose pixel memory contains p, or NULL */

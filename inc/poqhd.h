@@ -4,11 +4,14 @@
 #include <windows.h>
 
 /* in-game picture shape */
+#define POQHD_MAX_WIDTH 3200          /* widest in-game picture the game handles (by hand in ddraw.ini) */
+#define POQHD_MENU_MAX_WIDTH 1920     /* F11 menu and automatic: up to 1920x1080 / 1920x1200 */
+#define POQHD_MENU_MAX_HEIGHT 1200
 #define POQHD_ASPECT_CUSTOM     -1  /* width and height as written in ddraw.ini */
 #define POQHD_ASPECT_DISPLAY    0   /* the monitor's */
 #define POQHD_ASPECT_16_9       1
 #define POQHD_ASPECT_16_10      2
-#define POQHD_ASPECT_21_9       3
+#define POQHD_ASPECT_COUNT      3   /* the shapes above (common screens only) */
 
 typedef struct
 {
@@ -19,6 +22,7 @@ typedef struct
     int ui_size;            /* UI size in percent of the screen it covers, 100 = default, 120 = like the 800x600 original */
     int ambient;            /* blurred fill behind letterbox bars */
     int hdtext;             /* re-render bitmap font text as vector text */
+    int hdart;              /* redrawn menu pictures (PoqHD\hdart) */
     WCHAR text_font[64];
     float text_scale;       /* vector glyph size relative to the bitmap cell */
     int text_weight;
@@ -42,6 +46,9 @@ void poqhd_init();
 float poqhd_display_aspect();
 int poqhd_aspect_width(int aspect, int height);
 void poqhd_auto_size(int aspect, int* w, int* h);
+void poqhd_limit_size(int* w, int* h);
+void poqhd_set_size(int aspect, int height, int ui_size);
+void poqhd_size_commit(int w, int h);
 float poqhd_ui_scale_for(int percent, int height);
 
 /* Gfx3D.dll, the engine's 2D graphics library */
@@ -114,6 +121,50 @@ typedef struct
 void poqhd_weather_init();
 void poqhd_glow_init();
 void poqhd_memlog_init();
+void poqhd_hang_init();
+void poqhd_dev_init();      /* development build only */
+
+/* redrawn pictures (poqhd_hdart.c) */
+#define POQHD_MAX_ART 1024
+#define POQHD_ART_LOADING 1
+#define POQHD_ART_DECODED 2
+#define POQHD_ART_FAILED 3
+
+typedef struct
+{
+    DWORD hash;
+    int w, h;                   /* the original picture */
+    WORD* orig;                 /* its 565 pixels, 0xF81F = transparent */
+    BYTE wide;                  /* the redrawn one is extended to the sides */
+    volatile LONG state;
+    BYTE* hd;                   /* RGBA, hd_w x hd_h */
+    int hd_w, hd_h;
+    float u0, us;               /* the original's part of the redrawn one: u0 .. u0 + us */
+} POQHD_ART;
+
+#define POQHD_MAX_ART_REC 32
+
+typedef struct
+{
+    short art;
+    short flags;
+    short dx, dy;               /* where the picture's top left is */
+    short x0, y0, x1, y1;       /* the part painted */
+} POQHD_ART_REC;
+
+typedef struct POQHD_ART_LIST
+{
+    int n;
+    POQHD_ART_REC r[POQHD_MAX_ART_REC];
+} POQHD_ART_LIST;
+
+void poqhd_hdart_init();
+BOOL poqhd_hdart_on();
+POQHD_ART* poqhd_art(int i);
+DWORD poqhd_art_hash(const WORD* px, int w, int h);
+void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r);
+void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s);
+void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d);
 void poqhd_laa_init();
 void poqhd_weather_frame();
 int poqhd_weather_particles(POQHD_PARTICLE* out, int max_n);

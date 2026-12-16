@@ -171,8 +171,10 @@ float poqhd_display_aspect()
 }
 
 /*
- * Automatic in-game size: the primary monitor's native resolution (1920x1200,
- * 2560x1440, 3840x2160 ...), the width from the chosen shape if it is not the monitor's.
+ * Automatic in-game size: 1920x1080, or 1920x1200 for a 16:10 shape (smaller
+ * screens: their native size), scaled up to the screen. Every screen shows the
+ * same part of the world; text, light, weather and the UI are still drawn at the
+ * monitor's resolution, the UI size is a share of the screen.
  */
 void poqhd_auto_size(int aspect, int* w, int* h)
 {
@@ -186,14 +188,31 @@ void poqhd_auto_size(int aspect, int* w, int* h)
         mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
     }
 
-    *h = mh;
-    *w = aspect == POQHD_ASPECT_DISPLAY ? mw : poqhd_aspect_width(aspect, mh);
+    float shape = aspect == POQHD_ASPECT_DISPLAY ? (float)mw / mh : aspect == POQHD_ASPECT_16_10 ? 1.6f : 16.0f / 9.0f;
+
+    *h = min(mh, shape < 1.7f ? POQHD_MENU_MAX_HEIGHT : 1080);
+    *w = aspect == POQHD_ASPECT_DISPLAY && mh <= *h ? mw : poqhd_aspect_width(aspect, *h);
+    poqhd_limit_size(w, h);
+}
+
+/*
+ * The F11 menu and the automatic size go up to 1920x1080 / 1920x1200; larger
+ * sizes only by hand in ddraw.ini, up to 3200 wide (at 3840 the camera can no
+ * longer pan left): a wider one keeps its shape at 3200.
+ */
+void poqhd_limit_size(int* w, int* h)
+{
+    if (*w > POQHD_MAX_WIDTH)
+    {
+        *h = (*h * POQHD_MAX_WIDTH / *w) & ~1;
+        *w = POQHD_MAX_WIDTH;
+    }
 }
 
 /* in-game width for a shape (POQHD_ASPECT_*) and height, a multiple of 8 */
 int poqhd_aspect_width(int aspect, int height)
 {
-    float a = aspect == POQHD_ASPECT_16_10 ? 16.0f / 10.0f : aspect == POQHD_ASPECT_21_9 ? 64.0f / 27.0f :
+    float a = aspect == POQHD_ASPECT_16_10 ? 16.0f / 10.0f :
         aspect == POQHD_ASPECT_16_9 ? 16.0f / 9.0f : poqhd_display_aspect();
 
     return ((int)(height * a + 4) / 8) * 8;
@@ -204,6 +223,69 @@ float poqhd_ui_scale_for(int percent, int height)
 {
     float k = percent / 100.0f * (height > 0 ? height : 1080) / 720.0f;
     return k < 1.0f ? 1.0f : k > 6.0f ? 6.0f : k;
+}
+
+/*
+ * Size changes from the F11 menu: the game takes the in-game size from the
+ * patched instructions every time it enters a game, so new values are written
+ * there at once and take over (with the UI scale) at the next mode switch to
+ * that size, i.e. when a save is loaded. No restart.
+ */
+static DWORD* g_res_sites[8];       /* imm32 of the patched instructions: width, height, ... */
+static BOOL g_size_pending;
+static int g_pending_aspect, g_pending_height, g_pending_w, g_pending_h, g_pending_ui;
+
+void poqhd_set_size(int aspect, int height, int ui_size)
+{
+    int w = 0, h = height;
+
+    /* a size set by hand in ddraw.ini stays as it is (only the UI size changes) */
+    if (aspect < POQHD_ASPECT_DISPLAY || aspect >= POQHD_ASPECT_COUNT)
+    {
+        aspect = POQHD_ASPECT_CUSTOM;
+        w = g_poqhd.width;
+        h = g_poqhd.height;
+    }
+    else if (h <= 0)
+        poqhd_auto_size(aspect, &w, &h);
+    else
+        w = poqhd_aspect_width(aspect, h);
+
+    poqhd_limit_size(&w, &h);
+
+    g_pending_aspect = aspect;
+    g_pending_height = height;
+    g_pending_w = w;
+    g_pending_h = h;
+    g_pending_ui = max(50, min(ui_size, 200));
+    g_size_pending = TRUE;
+
+    for (int i = 0; i < 8 && g_res_sites[i]; i++)
+    {
+        DWORD old_protect;
+
+        VirtualProtect(g_res_sites[i], 4, PAGE_EXECUTE_READWRITE, &old_protect);
+        *g_res_sites[i] = (i % 2) ? (DWORD)h : (DWORD)w;
+        VirtualProtect(g_res_sites[i], 4, old_protect, &old_protect);
+    }
+
+    poqhd_log("PoqHD: next game %dx%d, UI %d%%\n", w, h, g_pending_ui);
+}
+
+/* the game switches the display mode (ddraw SetDisplayMode) */
+void poqhd_size_commit(int w, int h)
+{
+    if (!g_size_pending || w != g_pending_w || h != g_pending_h)
+        return;
+
+    g_size_pending = FALSE;
+    g_poqhd.aspect = g_pending_aspect;
+    g_poqhd.height_auto = g_pending_height <= 0;
+    g_poqhd.width = w;
+    g_poqhd.height = h;
+    g_poqhd.ui_size = g_pending_ui;
+    g_poqhd.ui_scale = poqhd_ui_scale_for(g_pending_ui, h);
+    poqhd_log("PoqHD: in game %dx%d, UI %d%% (%.2fx the world)\n", w, h, g_poqhd.ui_size, g_poqhd.ui_scale);
 }
 
 static void poqhd_load_config()
@@ -217,13 +299,13 @@ static void poqhd_load_config()
     g_poqhd.aspect = GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_CUSTOM, ini);
 
     /* a written size that is one of the shapes counts as that shape (the monitor's first) */
-    for (int a = POQHD_ASPECT_DISPLAY; g_poqhd.aspect == POQHD_ASPECT_CUSTOM && g_poqhd.height > 0 && a <= POQHD_ASPECT_21_9; a++)
+    for (int a = POQHD_ASPECT_DISPLAY; g_poqhd.aspect == POQHD_ASPECT_CUSTOM && g_poqhd.height > 0 && a < POQHD_ASPECT_COUNT; a++)
     {
         if (abs(poqhd_aspect_width(a, g_poqhd.height) - g_poqhd.width) <= 8)
             g_poqhd.aspect = a;
     }
 
-    if (g_poqhd.aspect >= POQHD_ASPECT_DISPLAY && g_poqhd.aspect <= POQHD_ASPECT_21_9)
+    if (g_poqhd.aspect >= POQHD_ASPECT_DISPLAY && g_poqhd.aspect < POQHD_ASPECT_COUNT)
     {
         /* height 0: automatic */
         g_poqhd.height_auto = g_poqhd.height <= 0;
@@ -237,8 +319,15 @@ static void poqhd_load_config()
     {
         g_poqhd.aspect = POQHD_ASPECT_CUSTOM;
     }
+
+    if (g_poqhd.width > POQHD_MAX_WIDTH && g_poqhd.height > 0)
+    {
+        poqhd_log("PoqHD: %dx%d is wider than %d, the game cannot pan left there\n", g_poqhd.width, g_poqhd.height, POQHD_MAX_WIDTH);
+        poqhd_limit_size(&g_poqhd.width, &g_poqhd.height);
+    }
     g_poqhd.ambient = GetPrivateProfileIntA("PoqHD", "ambient", 1, ini);
     g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
+    g_poqhd.hdart = GetPrivateProfileIntA("PoqHD", "hdart", 1, ini);
     g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
     g_poqhd.music_stream = GetPrivateProfileIntA("PoqHD", "music_stream", 1, ini);
     g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 0, ini);
@@ -305,6 +394,7 @@ void poqhd_init()
 
     poqhd_text_init();
     poqhd_ui_init();
+    poqhd_hdart_init();
     poqhd_video_init();
     poqhd_audio_init();
     poqhd_light_init();
@@ -314,6 +404,10 @@ void poqhd_init()
     poqhd_glow_init();
     poqhd_laa_init();
     poqhd_memlog_init();
+    poqhd_hang_init();
+#ifdef POQHD_DEV
+    poqhd_dev_init();
+#endif
     poqhd_patch_dialogs();
     poqhd_block_crash_upload();
     poqhd_patch_mode_select(base);
@@ -336,7 +430,12 @@ void poqhd_init()
             memcpy(res[i].prefix, (i % 2) ? h22c : w228, 6);
 
         if (poqhd_patch_imms(base, res, sizeof(res) / sizeof(res[0])))
+        {
+            for (int i = 0; i < 8; i++)
+                g_res_sites[i] = (DWORD*)(base + res[i].rva + 6);
+
             poqhd_log("in-game resolution patched to %dx%d\n", g_poqhd.width, g_poqhd.height);
+        }
     }
 }
 

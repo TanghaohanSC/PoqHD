@@ -9,6 +9,7 @@
  *   - the blurred ambient fill behind letterbox bars (800x600 menus),
  *   - the game frame (16 bit primary), upscaled with a cubic filter and
  *     optionally debanded (smooths the 565 steps of the engine's lighting),
+ *   - redrawn menu pictures where the frame shows the originals (poqhd_hdart.c),
  *   - the vector text overlay of the screen text,
  *   - the UI windows, their vector text and the cursor (poqhd_ui.c).
  */
@@ -76,6 +77,7 @@ typedef struct
     ID3D11PixelShader* ps_ambient;
     ID3D11PixelShader* ps_light;
     ID3D11PixelShader* ps_solid;
+    ID3D11PixelShader* ps_hdart;
     ID3D11BlendState* blend_mul;        /* dst * src colour: window background darkening */
     ID3D11Buffer* cb;
     ID3D11SamplerState* point;
@@ -113,6 +115,12 @@ typedef struct
     DWORD menu_serial;
     D3D11TEX video;                 /* Media Foundation video frame, dynamic */
     DWORD video_serial;
+
+    /* redrawn pictures: the original's pixels (R16_UINT) and the redrawn one, per art */
+    D3D11TEX art_orig[POQHD_MAX_ART];
+    D3D11TEX art_hd[POQHD_MAX_ART];
+    POQHD_ART_LIST hd_list;         /* on the frame shown */
+    BYTE hd_draw[POQHD_MAX_ART_REC];  /* 0 not shown, 1 shown, 2 shown with its sides */
 
     /* weather particles */
     ID3D11VertexShader* vs_particle;
@@ -319,6 +327,51 @@ static const char SHADERS_HLSL[] =
     "    o.uv = uv; o.col = col; o.kind = b.y;\n"
     "    return o;\n"
     "}\n"
+    /*
+     * Redrawn picture over the frame. uv = frame pixel position; p0 = the
+     * picture's top left in the frame and its size, p1.xy = the original's part
+     * of the redrawn picture (u0, width), p1.z = 1: draw its sides outside the
+     * picture (wide backgrounds). Where the frame still shows the original's
+     * pixel the redrawn one is shown, blended over the four nearest pixels.
+     */
+    "Texture2D<uint> t3 : register(t3);\n"
+    "Texture2D t4 : register(t4);\n"
+    "float4 ps_hdart(VO i) : SV_Target\n"
+    "{\n"
+    "    float2 fp = i.uv;\n"
+    "    float2 ip = fp - p0.xy;\n"
+    "    float2 huv = float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w);\n"
+    "    if (huv.x < 0 || huv.x > 1 || huv.y < 0 || huv.y > 1) discard;\n"
+    "    float4 hd = t4.SampleLevel(s0, huv, 0);\n"
+    "    float m;\n"
+    "    if (ip.x < 0 || ip.x >= p0.z) m = p1.z;\n"
+    "    else\n"
+    "    {\n"
+    "        float2 b = floor(fp - 0.5), f = fp - 0.5 - b;\n"
+    "        float mm[4];\n"
+    "        bool any = false;\n"
+    "        [unroll] for (int k = 0; k < 4; k++)\n"
+    "        {\n"
+    "            int2 q = int2(b) + int2(k & 1, k >> 1);\n"
+    "            int2 o = q - int2(p0.xy);\n"
+    "            float r = -1;\n"
+    "            if (all(o >= 0) && all(o < int2(p0.zw)) && all(q >= 0))\n"
+    "            {\n"
+    "                uint ov = t3.Load(int3(o, 0));\n"
+    "                float3 c = t0.Load(int3(q, 0)).rgb;\n"
+    "                uint fv = ((uint)round(c.r * 31) << 11) | ((uint)round(c.g * 63) << 5) | (uint)round(c.b * 31);\n"
+    "                r = ov == 0xF81F ? -1 : fv == ov ? 1 : 0;\n"
+    "                any = any || r > 0;\n"
+    "            }\n"
+    "            mm[k] = r;\n"
+    "        }\n"
+    /* the original's see-through pixels next to shown ones: the redrawn picture's own outline (its alpha) */
+    "        [unroll] for (int j = 0; j < 4; j++) mm[j] = mm[j] < 0 ? (any ? 1 : 0) : mm[j];\n"
+    "        m = lerp(lerp(mm[0], mm[1], f.x), lerp(mm[2], mm[3], f.x), f.y);\n"
+    "    }\n"
+    "    float a = m * hd.a;\n"
+    "    return float4(hd.rgb * a, a);\n"
+    "}\n"
     "float4 ps_particle(PO i) : SV_Target\n"
     "{\n"
     "    float a;\n"
@@ -425,8 +478,8 @@ static BOOL d3d11_create_shaders()
         return FALSE;
     }
 
-    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid" };
-    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid };
+    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid", "ps_hdart" };
+    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid, &g_d3d11.ps_hdart };
     D3DBLOB* code = NULL;
     BOOL ok = TRUE;
 
@@ -457,11 +510,11 @@ static BOOL d3d11_create_shaders()
         code->lpVtbl->Release(code);
     }
 
-    for (int i = 0; ok && i < 5; i++)
+    for (int i = 0; ok && i < 6; i++)
     {
         code = NULL;
 
-        if (!d3d11_compile(compile, ps_entries[i], "ps_4_0", &code))
+        if (!d3d11_compile(compile, ps_entries[i], i == 5 ? "ps_4_1" : "ps_4_0", &code))
             return FALSE;
 
         ok = SUCCEEDED(ID3D11Device_CreatePixelShader(g_d3d11.device,
@@ -812,6 +865,14 @@ BOOL d3d11_release()
     d3d11_tex_free(&g_d3d11.menu);
     d3d11_tex_free(&g_d3d11.video);
 
+    for (int i = 0; i < POQHD_MAX_ART; i++)
+    {
+        d3d11_tex_free(&g_d3d11.art_orig[i]);
+        d3d11_tex_free(&g_d3d11.art_hd[i]);
+    }
+
+    g_d3d11.hd_list.n = 0;
+
     for (int i = 0; i < MAX_LAYERS; i++)
     {
         d3d11_tex_free(&g_d3d11.ui[i]);
@@ -835,6 +896,7 @@ BOOL d3d11_release()
     SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend);
     SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend_mul);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_solid);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_hdart);
     SAFE_RELEASE(ID3D11SamplerState, g_d3d11.linear);
     SAFE_RELEASE(ID3D11SamplerState, g_d3d11.point);
     SAFE_RELEASE(ID3D11Buffer, g_d3d11.cb);
@@ -905,8 +967,66 @@ typedef struct
     DWORD* gl;
     BOOL gl_valid;
     int width;
+    POQHD_ART_LIST* hd;             /* redrawn pictures on it */
 } FRAMESRC;
 
+/*
+ * The redrawn pictures on the frame: which of them the frame still shows (a
+ * sample of their pixels compared with the frame's), and whether a full screen
+ * background is shown enough to draw its sides too.
+ */
+static void d3d11_hdart_frame(const FRAMESRC* f)
+{
+    g_d3d11.hd_list.n = 0;
+
+    /* the menus only: in a game the UI windows are drawn as their own layers (poqhd_ui.c) */
+    if (!f->hd || !f->hd->n || f->bpp != 32 || !g_d3d11.ps_hdart || g_ddraw.width > 800)
+        return;
+
+    g_d3d11.hd_list = *f->hd;
+
+    for (int i = 0; i < g_d3d11.hd_list.n; i++)
+    {
+        POQHD_ART_REC* r = &g_d3d11.hd_list.r[i];
+        POQHD_ART* a = poqhd_art(r->art);
+        int tested = 0, same = 0;
+
+        g_d3d11.hd_draw[i] = 0;
+
+        if (!a || a->state != POQHD_ART_DECODED)
+            continue;
+
+        for (int sy = 0; sy < 12; sy++)
+        {
+            for (int sx = 0; sx < 12; sx++)
+            {
+                int x = r->x0 + (r->x1 - r->x0) * (2 * sx + 1) / 24;
+                int y = r->y0 + (r->y1 - r->y0) * (2 * sy + 1) / 24;
+                int ox = x - r->dx, oy = y - r->dy;
+
+                if (x < 0 || y < 0 || x >= (int)g_ddraw.width || y >= (int)g_ddraw.height || ox < 0 || oy < 0 || ox >= a->w || oy >= a->h)
+                    continue;
+
+                WORD o = a->orig[oy * a->w + ox];
+
+                if (o == 0xF81F)
+                    continue;
+
+                DWORD d = *(DWORD*)(f->bits + y * f->pitch + x * 4);
+                WORD c = (WORD)((((d >> 19) & 31) << 11) | (((d >> 10) & 63) << 5) | ((d >> 3) & 31));
+
+                tested++;
+                same += c == o;
+            }
+        }
+
+        if (tested && same * 8 >= tested)
+        {
+            BOOL full = a->wide && r->dx == 0 && r->dy == 0 && a->w == (int)g_ddraw.width && a->h == (int)g_ddraw.height;
+            g_d3d11.hd_draw[i] = full && same * 10 >= tested * 7 ? 2 : 1;
+        }
+    }
+}
 /* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
 static BOOL d3d11_upload_frame(const FRAMESRC* f)
 {
@@ -947,6 +1067,8 @@ static BOOL d3d11_upload_frame(const FRAMESRC* f)
     }
 
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0);
+
+    d3d11_hdart_frame(f);
 
     /* GPU light input, when the frame copy produced one */
     g_d3d11.gl_on = FALSE;
@@ -1042,6 +1164,73 @@ static void d3d11_draw_ambient(ID3D11ShaderResourceView* src, int src_w, int src
         0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, u0, v0, u1, v1, p0, NULL);
 }
 
+/* the redrawn pictures the frame shows, over the upscaled frame */
+static void d3d11_draw_hdart()
+{
+    float vx = (float)g_ddraw.render.viewport.x, vy = (float)g_ddraw.render.viewport.y;
+    float kx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    float ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    BOOL blended = FALSE;
+
+    for (int i = 0; i < g_d3d11.hd_list.n; i++)
+    {
+        POQHD_ART_REC* r = &g_d3d11.hd_list.r[i];
+        POQHD_ART* a = poqhd_art(r->art);
+
+        if (!g_d3d11.hd_draw[i] || !a || a->state != POQHD_ART_DECODED)
+            continue;
+
+        D3D11TEX* o = &g_d3d11.art_orig[r->art];
+        D3D11TEX* h = &g_d3d11.art_hd[r->art];
+
+        if (!o->tex)
+        {
+            if (!d3d11_tex_alloc(o, a->w, a->h, DXGI_FORMAT_R16_UINT, FALSE))
+                continue;
+
+            d3d11_upload(o, a->orig, a->w * 2);
+        }
+
+        if (!h->tex)
+        {
+            if (!d3d11_tex_alloc(h, a->hd_w, a->hd_h, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE))
+                continue;
+
+            d3d11_upload(h, a->hd, a->hd_w * 4);
+        }
+
+        if (!blended)
+        {
+            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+            blended = TRUE;
+        }
+
+        /* frame area of the quad: the painted part, or the whole width for a background's sides */
+        float fx0 = r->x0, fy0 = r->y0, fx1 = r->x1, fy1 = r->y1;
+        BOOL sides = g_d3d11.hd_draw[i] == 2;
+
+        if (sides)
+        {
+            fx0 = -vx / kx;
+            fx1 = (g_d3d11.bb_w - vx) / kx;
+        }
+
+        float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
+        float p1[4] = { a->u0, a->us, sides ? 1.0f : 0.0f, 0 };
+        ID3D11ShaderResourceView* views[2] = { o->srv, h->srv };
+
+        ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 3, 2, views);
+        d3d11_quad(g_d3d11.frame.srv, g_d3d11.ps_hdart, g_d3d11.linear,
+            vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
+    }
+
+    if (blended)
+    {
+        ID3D11ShaderResourceView* none[2] = { NULL, NULL };
+        ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 3, 2, none);
+        ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+    }
+}
 static void d3d11_draw_frame(ID3D11ShaderResourceView* src)
 {
     float x0 = (float)g_ddraw.render.viewport.x;
@@ -1549,7 +1738,7 @@ DWORD WINAPI d3d11_render_main(void)
                 if (p->slot_count > 0)
                 {
                     p->slot_reading = p->slot_latest;
-                    FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width };
+                    FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width, p->slot_hd[p->slot_latest] };
                     LeaveCriticalSection(&g_ddraw.cs);
 
                     text_changed = d3d11_upload_frame(&f);
@@ -1561,7 +1750,7 @@ DWORD WINAPI d3d11_render_main(void)
                 }
                 else
                 {
-                    FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width };
+                    FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width, p->hd };
                     text_changed = d3d11_upload_frame(&f);
                 }
 
@@ -1622,6 +1811,7 @@ DWORD WINAPI d3d11_render_main(void)
                 d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
 
             d3d11_draw_frame(world);
+            d3d11_draw_hdart();
             d3d11_draw_weather();
             d3d11_draw_text();
             d3d11_draw_ui();

@@ -34,6 +34,11 @@ typedef struct
 static void* g_dd1_vtbl[22];
 static void* g_dd7_vtbl[30];
 static void* g_dds_vtbl[49];
+
+BOOL dd_is_surface(void* p)
+{
+    return p && !IsBadReadPtr(p, sizeof(SURFACE)) && ((SURFACE*)p)->lpVtbl == g_dds_vtbl;
+}
 static void* g_ddc_vtbl[9];
 
 static int g_surface_log;
@@ -705,6 +710,11 @@ static ULONG WINAPI dds_Release(SURFACE* This)
             _aligned_free(This->gl);
         }
 
+        free(This->hd);
+
+        for (int i = 0; i < 3; i++)
+            free(This->slot_hd[i]);
+
         free(This->lt_expect);
         free(This->lt_unlit);
         free(This->lt_level);
@@ -783,6 +793,20 @@ static BOOL dd_present_frame(SURFACE* dst, SURFACE* src, const RECT* s)
 
     core_parallel_for(dst->height, dd_convert_rows, &j);
 
+    /* the redrawn pictures on the frame go with it */
+    if (src->hd && src->hd->n && s->left == 0 && s->top == 0)
+    {
+        if (!dst->slot_hd[w])
+            dst->slot_hd[w] = malloc(sizeof(POQHD_ART_LIST));
+
+        if (dst->slot_hd[w])
+            *dst->slot_hd[w] = *src->hd;
+    }
+    else if (dst->slot_hd[w])
+    {
+        dst->slot_hd[w]->n = 0;
+    }
+
     EnterCriticalSection(&g_ddraw.cs);
     dst->surface = dst->slot_bits[w];
     dst->gl = dst->slot_gl[w];
@@ -827,6 +851,8 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
     {
         if (fx)
             dd_fill(This, &d, fx->dwFillColor);
+
+        poqhd_hdart_fill(This, &d);
     }
     else if (src)
     {
@@ -850,6 +876,7 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
         }
 
         dd_copy(This, &d, src, &s, keyed, key);
+        poqhd_hdart_blt(This, &d, src, &s);
     }
 
     dd_unlock_pair(This);
@@ -876,6 +903,7 @@ static HRESULT WINAPI dds_BltFast(SURFACE* This, DWORD x, DWORD y, SURFACE* src,
         dd_gl_invalidate(This, &d);
 
     dd_copy(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey, src->colorkey);
+    poqhd_hdart_blt(This, &d, src, &s);
     dd_unlock_pair(This);
     return DD_OK;
 }
@@ -1474,6 +1502,7 @@ static HRESULT WINAPI dd_SetCooperativeLevel(DDOBJ* This, HWND hwnd, DWORD flags
 static HRESULT WINAPI dd_SetDisplayMode7(DDOBJ* This, DWORD w, DWORD h, DWORD bpp, DWORD refresh, DWORD flags)
 {
     poqhd_log("ddraw: SetDisplayMode(%u, %u, %u)\n", (unsigned)w, (unsigned)h, (unsigned)bpp);
+    poqhd_size_commit((int)w, (int)h);
 
     if (bpp != 16 && bpp != 32)
         return DDERR_INVALIDMODE;

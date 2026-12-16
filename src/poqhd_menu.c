@@ -39,11 +39,10 @@ static const int UI_SIZES[] = { 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
 
 /*
  * In-game (logical) heights; the width follows the chosen shape. The game lays
- * out any size, the CPU composes every pixel: at most a 4K picture's worth.
+ * out any size, the menu offers up to 1920x1200, larger sizes by hand in ddraw.ini.
  */
-static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200, 1440, 1600, 1800, 2160 };
-#define HEIGHT_COUNT 9
-#define MAX_PIXELS (3840 * 2160)
+static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200 };
+#define HEIGHT_COUNT 5
 static CRITICAL_SECTION g_cs;
 static BOOL g_cs_ready;
 static BOOL g_open;
@@ -147,6 +146,7 @@ static void poqhd_menu_size_update()
     poqhd_ini_int("PoqHD", "aspect", g_aspect_next);
     poqhd_ini_int("PoqHD", "height", g_height_next);
     poqhd_ini_int("PoqHD", "width", g_width_next);
+    poqhd_set_size(g_aspect_next, g_height_next, g_ui_size_next);
 }
 
 /* the window mode is switched after the menu lock is released: the switch restarts the renderer, which takes that lock */
@@ -156,6 +156,7 @@ static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
 {
     static const WCHAR* filters[] = { L"清晰（最近邻）", L"柔和（双线性）", L"锐利（双三次）", L"更锐利（Lanczos）" };
     const WCHAR* restart = L"（重启后生效）";
+    const WCHAR* reload = L"（读档后生效）";
 
     switch (item)
     {
@@ -219,16 +220,15 @@ static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
         if (g_aspect_next == POQHD_ASPECT_DISPLAY)
         {
             float a = poqhd_display_aspect();
-            _snwprintf(shape, 32, L"跟随显示器（%s）", a > 2.2f ? L"21:9" : a > 1.7f ? L"16:9" : a > 1.5f ? L"16:10" : L"4:3");
+            _snwprintf(shape, 32, L"跟随显示器（%s）", a > 1.7f ? L"16:9" : a > 1.5f ? L"16:10" : L"4:3");
         }
         else
         {
-            wcscpy(shape, g_aspect_next == POQHD_ASPECT_16_9 ? L"16:9" : g_aspect_next == POQHD_ASPECT_16_10 ? L"16:10" :
-                g_aspect_next == POQHD_ASPECT_21_9 ? L"21:9" : L"自定义（ddraw.ini）");
+            wcscpy(shape, g_aspect_next == POQHD_ASPECT_16_9 ? L"16:9" : g_aspect_next == POQHD_ASPECT_16_10 ? L"16:10" : L"自定义（ddraw.ini）");
         }
 
         wcscpy(label, L"画面比例");
-        _snwprintf(value, n, L"%s%s", shape, g_aspect_next != g_poqhd.aspect ? restart : L"");
+        _snwprintf(value, n, L"%s%s", shape, g_aspect_next != g_poqhd.aspect ? reload : L"");
         break;
     }
     case IT_RESOLUTION:
@@ -237,13 +237,13 @@ static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
 
         wcscpy(label, L"游戏内分辨率");
         _snwprintf(value, n, L"%s%d×%d%s%s", g_height_next ? L"" : L"自动（", g_width_next, poqhd_menu_height(),
-            g_height_next ? L"" : L"）", changed ? restart : L"");
+            g_height_next ? L"" : L"）", changed ? reload : L"");
         break;
     }
     case IT_UI_SIZE:
         wcscpy(label, L"界面大小");
         _snwprintf(value, n, L"%d%%%s%s", g_ui_size_next, g_ui_size_next == 120 ? L"（同 800×600 原版）" : L"",
-            g_ui_size_next != g_poqhd.ui_size ? restart : L"");
+            g_ui_size_next != g_poqhd.ui_size ? reload : L"");
         break;    case IT_HDTEXT:
         wcscpy(label, L"高清文字");
         _snwprintf(value, n, L"%s%s", g_hdtext_next ? L"开" : L"关", g_hdtext_next != g_poqhd.hdtext ? restart : L"");
@@ -308,11 +308,11 @@ static void poqhd_menu_change(int item, int dir)
         break;
     case IT_ASPECT:
         /* custom sizes are only set by hand, the menu cycles the shapes */
-        g_aspect_next = g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : (g_aspect_next + dir + 4) % 4;
+        g_aspect_next = g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : (g_aspect_next + dir + POQHD_ASPECT_COUNT) % POQHD_ASPECT_COUNT;
 
         /* a wider shape may push the size over the limit: the largest height that fits */
         while (g_height_next > 0 && g_height_next > HEIGHTS[1] &&
-            poqhd_aspect_width(g_aspect_next, g_height_next) * g_height_next > MAX_PIXELS)
+            poqhd_aspect_width(g_aspect_next, g_height_next) > POQHD_MENU_MAX_WIDTH)
         {
             int i = HEIGHT_COUNT - 1;
 
@@ -329,8 +329,8 @@ static void poqhd_menu_change(int item, int dir)
         int aspect = g_aspect_next < 0 ? POQHD_ASPECT_DISPLAY : g_aspect_next;
         int i = 0, count = 1;
 
-        /* automatic, then the heights whose picture is not larger than the limit */
-        while (count < HEIGHT_COUNT && poqhd_aspect_width(aspect, HEIGHTS[count]) * HEIGHTS[count] <= MAX_PIXELS)
+        /* automatic, then the heights whose picture is not wider than the game handles */
+        while (count < HEIGHT_COUNT && poqhd_aspect_width(aspect, HEIGHTS[count]) <= POQHD_MENU_MAX_WIDTH)
             count++;
 
         while (i < count - 1 && HEIGHTS[i] < g_height_next)
@@ -360,6 +360,7 @@ static void poqhd_menu_change(int item, int dir)
 
         /* replaced by ui_size */
         WritePrivateProfileStringA("PoqHD", "ui_scale", NULL, g_config.ini_path);
+        poqhd_set_size(g_aspect_next, g_height_next, g_ui_size_next);
         break;
     }    case IT_HDTEXT:
         g_hdtext_next = !g_hdtext_next;

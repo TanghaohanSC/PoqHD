@@ -1,4 +1,6 @@
 # Builds the PoqHD DirectDraw layer (ddraw.dll) with llvm-mingw.
+# -Dev: development build (ddraw-dev.dll: art dump, sampling profiler), never released.
+param([switch]$Dev)
 $ErrorActionPreference = 'Stop'
 $p   = Split-Path -Parent $MyInvocation.MyCommand.Path
 # llvm-mingw (https://github.com/mstorsjo/llvm-mingw): on PATH, or unpacked into ..\toolchain
@@ -8,11 +10,13 @@ if (-not $cc) {
     if (-not $bin) { throw 'llvm-mingw not found: put its bin folder on PATH or unpack it into ..\toolchain' }
     $cc = "$bin\i686-w64-mingw32-gcc.exe"
 }
-$obj = "$p\obj"
+$obj = if ($Dev) { "$p\obj-dev" } else { "$p\obj" }
+$dll = if ($Dev) { "$p\ddraw-dev.dll" } else { "$p\ddraw.dll" }
 New-Item -ItemType Directory -Force $obj | Out-Null
 
 $cflags = @("-I$p\inc", '-O2', '-Wall', '-std=gnu99', '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-unknown-pragmas',
     '-Wno-int-to-pointer-cast', '-Wno-pointer-to-int-cast', '-Wno-incompatible-pointer-types', '-Wno-incompatible-function-pointer-types')
+if ($Dev) { $cflags += '-DPOQHD_DEV' }
 $objs = @()
 $fail = $false
 foreach ($c in Get-ChildItem "$p\src" -Filter *.c) {
@@ -26,6 +30,6 @@ foreach ($c in Get-ChildItem "$p\src" -Filter *.c) {
     }
 }
 if ($fail) { throw 'compile failed' }
-& $cc '-Wl,--enable-stdcall-fixup' -s -static -shared -o "$p\ddraw.dll" @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid 2>&1
+& $cc '-Wl,--enable-stdcall-fixup' -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
-Get-Item "$p\ddraw.dll" | Select-Object Name, Length, LastWriteTime
+Get-Item $dll | Select-Object Name, Length, LastWriteTime
