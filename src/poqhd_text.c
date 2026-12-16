@@ -220,9 +220,7 @@ static int __fastcall poqhd_font_track(
 
 /*
  * GPU drawing: the glyph is a record of the buffer it is painted into (the
- * renderer draws it as vector text); the screen buffer's text is no longer
- * tracked by its pixels. UI windows still are, while they are drawn as
- * pixel layers.
+ * renderer draws it as vector text), not tracked by its pixels.
  */
 static int __fastcall poqhd_font_paint(
     void* self, void* edx, BYTE* dst, int x, int y, int ch, int fg, int edge, int mode, int* clip, int font)
@@ -231,15 +229,10 @@ static int __fastcall poqhd_font_paint(
         return poqhd_font_track(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
 
     int fi = font == -1 ? *(int*)((BYTE*)self + 0x870) : font;
-    int tw, th, r;
-    BOOL screen = FALSE;
 
     poqhd_hdart_glyph(ch & 0xFFFF, *(WORD*)((BYTE*)self + fi * 0xB4 + 0x8A));
 
-    if (g_enabled && poqhd_text_target(dst, &tw, &th, &screen) && !screen)
-        r = poqhd_font_track(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
-    else
-        r = g_font_paint_orig(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
+    int r = g_font_paint_orig(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
 
     poqhd_hdart_glyph(0, 0);
     return r;

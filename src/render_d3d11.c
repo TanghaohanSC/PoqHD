@@ -3091,8 +3091,9 @@ static void d3d11_draw_records()
             }
 
             int tw = g_view.tw;
-            int sx0 = (int)fx0 / GPU_SQUARE, sx1 = ((int)fx1 - 1) / GPU_SQUARE;
-            int sy0 = (int)fy0 / GPU_SQUARE, sy1 = ((int)fy1 - 1) / GPU_SQUARE;
+            /* the squares it reaches into (a glyph's box is in fractions of a frame pixel) */
+            int sx0 = (int)fx0 / GPU_SQUARE, sx1 = ((int)ceilf(fx1) - 1) / GPU_SQUARE;
+            int sy0 = (int)fy0 / GPU_SQUARE, sy1 = ((int)ceilf(fy1) - 1) / GPU_SQUARE;
 
             for (int sy = sy0; sy <= sy1; sy++)
             {
