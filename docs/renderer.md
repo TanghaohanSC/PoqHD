@@ -46,6 +46,44 @@ every frame.
 Order: menus (replaces the present hdart overlay) → UI → world (ground, objects, characters,
 lighting) → effects.
 
+## As built
+
+GPU drawing is on by default (`gpu_draw=1`); `gpu_draw=0` shows the game's own frame, upscaled, as a
+fallback and a reference.
+
+* **Records.** Each buffer has its list of records (`poqhd_hdart.c`). Copying a buffer onto another
+  carries its records (`hdart_list_carry`). A keyed copy (DirectDraw colour key, CDD paint with a key,
+  DBUF, the lit carries) lets through what lies under the copy's key colour. Its key-coloured fills
+  therefore cut holes through the records below them, cut by the pixel: a mask of what is left,
+  merged row by row into rectangles (`hdart_carry_holed`, at most 256). Beyond that, the area becomes
+  one picture of what is there.
+* **Text.** All of the game's text goes through Gfx3D's `CFontBuffer` (`poqhd_text.c`):
+  * `Paint` (a character) is followed as part of the line being drawn. Each line becomes one text
+    record in the buffer it is drawn into (`POQHD_REC_TEXT`, its characters in the list's pool).
+  * `GetCxFont` (an advance) gives the advances of the font the text is drawn in. The game therefore
+    lays out, aligns and boxes the real text.
+  * The renderer lays a line out and rasterises it with DirectWrite (`poqhd_dwrite.cpp`) into an R8
+    atlas at the screen's resolution.
+  * Size: the font's CJK characters are as tall as the game font's (measured from `font\*.fnt`,
+    `poqhd_text_em`).
+  * Placement: one em and one baseline per line, centred in the game's line box by the font's ascent
+    and descent (half-leading).
+  * `hdtext=0` (it switches at once) leaves the game's bitmap font, drawn as the pictures it is. There
+    is no other text path.
+* **Check (dev build).** The CPU frame is compared with a CPU redo of the records. The first four
+  differing frames are saved as `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone).
+  Known and kept: the place name sign's inner 38x20 (the original darkens it twice through a save and
+  restore).
+* **Shaders.** The shaders are in `src/shaders.hlsl`. `build.ps1` compiles them with `tools/hlslc`
+  (the system's D3DCompile; warnings are errors) into `obj/shaders.h`, so the DLL carries the
+  bytecode.
+* **Ownership.** The renderer is C++ (`render_d3d11.cpp`, `inc/poqhd_com.h`):
+  * D3D objects are held in `com_ptr`, malloc'd buffers in `heap_array`, handles in `win_handle`.
+  * Releasing the renderer destroys its state whole and makes it anew. Its state is made in static
+    storage and never destroyed, so nothing is released while the process exits.
+  * Map/Unmap pair themselves (`d3d11_mapped`, `d3d11_write`, `d3d11_write_rows`).
+  * There is no `operator new`, which keeps the C++ runtime's unwinder out.
+
 ## Art
 
 * All pictures: `Res\*.Lib` ("Lib 1.01": +0x10 count, +0x100 (offset, size) per entry; picture entries
