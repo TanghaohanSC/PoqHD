@@ -335,6 +335,14 @@ static void poqhd_load_config()
     g_poqhd.skip_intro = GetPrivateProfileIntA("PoqHD", "skip_intro", 0, ini);
     g_poqhd.fps = GetPrivateProfileIntA("PoqHD", "fps", 0, ini);
     g_poqhd.light_smooth = GetPrivateProfileIntA("PoqHD", "light_smooth", 2, ini);
+
+    /* the GPU draws the scene from its records and lights them itself: the CPU lighting (0, 1) is for the game's own frame (gpu_draw=0) */
+    if (g_poqhd.gpu_draw && g_poqhd.light_smooth != 2)
+    {
+        poqhd_log("PoqHD: light_smooth=%d is for gpu_draw=0; the GPU lights the scene\n", g_poqhd.light_smooth);
+        g_poqhd.light_smooth = 2;
+    }
+
     g_poqhd.filter_stretch = GetPrivateProfileIntA("PoqHD", "filter_stretch", 1, ini);
     g_poqhd.video_mp4 = GetPrivateProfileIntA("PoqHD", "video_mp4", 1, ini);
     g_poqhd.weather_hd = GetPrivateProfileIntA("PoqHD", "weather_hd", 1, ini);

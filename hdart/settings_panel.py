@@ -117,11 +117,15 @@ def main():
     # value boxes (the 光影效果 box) and check emblems (the 血腥开关 one)
     box = hd[82 * K:118 * K, 115 * K:279 * K]
     emblem = hd[258 * K:280 * K, 57 * K:79 * K]
-    for r in range(d["SETTINGS_CHOICE_ROWS"]):
-        for c in range(d["SETTINGS_CHOICE_COLS"]):
-            bx = d["SETTINGS_CHOICE_X"] + c * d["SETTINGS_CHOICE_DX"] + d["SETTINGS_BOX_DX"]
-            by = d["SETTINGS_CHOICE_Y"] + r * d["SETTINGS_CHOICE_DY"] + d["SETTINGS_BOX_DY"] - Y0
-            sec[by * K:by * K + box.shape[0], bx * K:bx * K + box.shape[1]] = box
+    cols, count = d["SETTINGS_CHOICE_COLS"], d["SETTINGS_CHOICE_COUNT"]
+    for i in range(count):
+        # as poqhd_settings.c: a last row not full is centred
+        r, first = i // cols, i // cols * cols
+        in_row = min(cols, count - first)
+        x = d["SETTINGS_CHOICE_X"] + (i - first) * d["SETTINGS_CHOICE_DX"] + (cols - in_row) * d["SETTINGS_CHOICE_DX"] // 2
+        bx = x + d["SETTINGS_BOX_DX"]
+        by = d["SETTINGS_CHOICE_Y"] + r * d["SETTINGS_CHOICE_DY"] + d["SETTINGS_BOX_DY"] - Y0
+        sec[by * K:by * K + box.shape[0], bx * K:bx * K + box.shape[1]] = box
     for r in range(d["SETTINGS_TOGGLE_ROWS"]):
         for c in range(d["SETTINGS_TOGGLE_COLS"]):
             ex = d["SETTINGS_TOGGLE_X"] + c * d["SETTINGS_TOGGLE_DX"]

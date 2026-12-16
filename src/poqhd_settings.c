@@ -25,7 +25,7 @@
 #define SETTINGS_CHOICE_DX      262
 #define SETTINGS_CHOICE_DY      56
 #define SETTINGS_CHOICE_COLS    2
-#define SETTINGS_CHOICE_ROWS    3
+#define SETTINGS_CHOICE_COUNT   5       /* a last row not full: centred */
 #define SETTINGS_BOX_DX         26      /* the value box (164x36, the 光影效果 one) from the chooser's place */
 #define SETTINGS_BOX_DY         18
 #define SETTINGS_TOGGLE_X       44      /* check boxes: the emblem (22x22, the 血腥开关 one), its label right of it */
@@ -54,10 +54,11 @@
 #define ID_CHOICE           9000        /* + 3 * chooser: value, ◀, ▶ */
 #define ID_TOGGLE           9100        /* + check box */
 
-enum { CH_WINDOW, CH_FILTER, CH_PACING, CH_LIGHT, CH_ASPECT, CH_UI_SIZE, CH_COUNT };
+/* night lighting is not a choice: the GPU draws the frame and lights the scene (light_smooth 2) */
+enum { CH_WINDOW, CH_ASPECT, CH_UI_SIZE, CH_FILTER, CH_PACING, CH_COUNT };
 enum { TG_WEATHER, TG_GLOW, TG_MUSIC_LOOP, TG_DEBAND, TG_FPS, TG_HRTF, TG_SKIP_INTRO, TG_HDTEXT, TG_COUNT };
 
-static const char* g_choice_label[CH_COUNT] = { "显示方式", "画面放大", "帧同步", "夜间光照", "画面比例", "界面大小" };
+static const char* g_choice_label[CH_COUNT] = { "显示方式", "画面比例", "界面大小", "画面放大", "帧同步" };
 static const char* g_toggle_label[TG_COUNT] = { "高清雨雪", "特效发光", "音乐无缝循环", "暗部去色带", "显示帧率", "耳机3D音效", "跳过片头", "高清文字" };
 
 static const int UI_SIZES[] = { 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
@@ -66,6 +67,7 @@ static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200 };
 #define HEIGHT_COUNT 5
 
 /* what the panel shows */
+_Static_assert(CH_COUNT == SETTINGS_CHOICE_COUNT, "the panel picture has a box per chooser");
 static int g_choice[CH_COUNT];      /* CH_ASPECT: POQHD_ASPECT_*, CH_UI_SIZE: percent, the others an index */
 static int g_height;                /* 0: automatic */
 static int g_toggle[TG_COUNT];
@@ -143,7 +145,6 @@ static void settings_load()
     g_choice[CH_WINDOW] = g_config.windowed ? 1 : 0;
     g_choice[CH_FILTER] = g_config.filter >= 0 && g_config.filter <= 3 ? g_config.filter : 2;
     g_choice[CH_PACING] = g_poqhd.frame_pacing;
-    g_choice[CH_LIGHT] = g_poqhd.light_smooth;
     g_choice[CH_ASPECT] = settings_ini_get("aspect", POQHD_ASPECT_CUSTOM);
     g_choice[CH_UI_SIZE] = settings_ini_get("ui_size", g_poqhd.ui_size);
     g_height = settings_ini_get("height", 0);
@@ -163,7 +164,6 @@ static void settings_defaults()
     g_choice[CH_WINDOW] = 0;
     g_choice[CH_FILTER] = 3;
     g_choice[CH_PACING] = 0;
-    g_choice[CH_LIGHT] = 2;
     g_choice[CH_ASPECT] = POQHD_ASPECT_DISPLAY;
     g_choice[CH_UI_SIZE] = 100;
     g_height = 0;
@@ -196,7 +196,7 @@ static int settings_shape()
 
 static void settings_step(int item, int dir)
 {
-    static const int counts[CH_COUNT] = { 2, 4, 3, 3, POQHD_ASPECT_COUNT, 0 };
+    static const int counts[CH_COUNT] = { 2, POQHD_ASPECT_COUNT, 0, 4, 3 };
 
     if (item == CH_UI_SIZE)
     {
@@ -247,7 +247,6 @@ static void settings_text(int item, WCHAR* s, int n)
 {
     static const WCHAR* filters[] = { L"最近邻", L"双线性", L"双三次", L"Lanczos" };
     static const WCHAR* pacing[] = { L"标准", L"可变刷新率", L"锁定刷新率" };
-    static const WCHAR* light[] = { L"原版色块", L"平滑", L"高精度" };
     int v = g_choice[item];
 
     switch (item)
@@ -260,9 +259,6 @@ static void settings_text(int item, WCHAR* s, int n)
         break;
     case CH_PACING:
         wcsncpy(s, pacing[v], n);
-        break;
-    case CH_LIGHT:
-        wcsncpy(s, light[v], n);
         break;
     case CH_ASPECT:
         if (v == POQHD_ASPECT_DISPLAY)
@@ -313,12 +309,6 @@ static void settings_apply()
     {
         g_poqhd.frame_pacing = g_choice[CH_PACING];
         settings_ini("frame_pacing", g_poqhd.frame_pacing);
-    }
-
-    if (g_choice[CH_LIGHT] != g_poqhd.light_smooth)
-    {
-        g_poqhd.light_smooth = g_choice[CH_LIGHT];
-        settings_ini("light_smooth", g_poqhd.light_smooth);
     }
 
     /* the size: on loading */
@@ -441,10 +431,10 @@ static int __fastcall settings_init(void* dlg, void* edx)
     static void __fastcall settings_prev_##i(void* dlg, void* edx) { settings_step(i, -1); settings_show(dlg); } \
     static void __fastcall settings_next_##i(void* dlg, void* edx) { settings_step(i, 1); settings_show(dlg); }
 
-CHOOSER(0) CHOOSER(1) CHOOSER(2) CHOOSER(3) CHOOSER(4) CHOOSER(5)
+CHOOSER(0) CHOOSER(1) CHOOSER(2) CHOOSER(3) CHOOSER(4)
 
-static void* const g_prev[CH_COUNT] = { settings_prev_0, settings_prev_1, settings_prev_2, settings_prev_3, settings_prev_4, settings_prev_5 };
-static void* const g_next[CH_COUNT] = { settings_next_0, settings_next_1, settings_next_2, settings_next_3, settings_next_4, settings_next_5 };
+static void* const g_prev[CH_COUNT] = { settings_prev_0, settings_prev_1, settings_prev_2, settings_prev_3, settings_prev_4 };
+static void* const g_next[CH_COUNT] = { settings_next_0, settings_next_1, settings_next_2, settings_next_3, settings_next_4 };
 
 static void __fastcall settings_height_prev(void* dlg, void* edx)
 {
@@ -520,8 +510,10 @@ int poqhd_settings_lines(const char* section, char* buf, int size)
 
     for (int i = 0; i < CH_COUNT; i++)
     {
-        int x = SETTINGS_CHOICE_X + (i % SETTINGS_CHOICE_COLS) * SETTINGS_CHOICE_DX;
-        int y = SETTINGS_CHOICE_Y + (i / SETTINGS_CHOICE_COLS) * SETTINGS_CHOICE_DY;
+        int row = i / SETTINGS_CHOICE_COLS, first = row * SETTINGS_CHOICE_COLS;
+        int in_row = min(SETTINGS_CHOICE_COLS, CH_COUNT - first);
+        int x = SETTINGS_CHOICE_X + (i - first) * SETTINGS_CHOICE_DX + (SETTINGS_CHOICE_COLS - in_row) * SETTINGS_CHOICE_DX / 2;
+        int y = SETTINGS_CHOICE_Y + row * SETTINGS_CHOICE_DY;
         int bx = x + SETTINGS_BOX_DX, by = y + SETTINGS_BOX_DY;
 
         n = settings_put(buf, size, n, "m_pPoqLabel%d=10,%d,%d,140,16,25166105,0,,0,0,0,0,0,0,%s,宋体,1,dfe1d0,0\n",
