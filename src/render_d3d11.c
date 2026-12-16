@@ -705,7 +705,7 @@ static const char SHADERS_HLSL[] =
     "    RO o;\n"
     "    o.pos = float4(p.x / p0.x * 2 - 1, 1 - p.y / p0.y * 2, 0, 1);\n"
     "    o.fp = fp; o.b = rbuf.Load(i * 4 + 1); o.c = rbuf.Load(i * 4 + 2); o.d = rbuf.Load(i * 4 + 3);\n"
-    "    o.pos.z = o.d.z / 65535.0;\n"
+    "    o.pos.z = (o.d.z + 0.5) / 65535.0;    /* half a step above its own cover depth: never below it by rounding */\n"
     "    return o;\n"
     "}\n"
     /* the depth of a pixel: the number of the record that covers it (t10, frame pixels) */

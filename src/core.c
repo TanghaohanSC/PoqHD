@@ -672,6 +672,18 @@ static void core_place_windowed()
     core_frame_rect(&rc, style, exstyle);
 
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
+
+    /* never larger than the work area (a size saved on a bigger screen) */
+    if (w > work_w || h > work_h)
+    {
+        float k = min((float)work_w / w, (float)work_h / h);
+        int fw = w - cw, fh = h - ch;
+
+        cw = (int)(cw * k) - fw;
+        ch = (int)(ch * k) - fh;
+        w = cw + fw;
+        h = ch + fh;
+    }
     int x = g_config.window.left, y = g_config.window.top;
     RECT place = { x, y, x + w, y + h };
 
@@ -683,6 +695,16 @@ static void core_place_windowed()
     }
 
     SetWindowPos(g_ddraw.hwnd, HWND_NOTOPMOST, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+
+    /*
+     * The frame as measured can differ from the one computed (the DPI of the
+     * monitor the window ends up on): the client area is made the size it
+     * was, else the window would grow by that much at every start.
+     */
+    RECT cr;
+
+    if (GetClientRect(g_ddraw.hwnd, &cr) && (cr.right != cw || cr.bottom != ch))
+        SetWindowPos(g_ddraw.hwnd, NULL, 0, 0, w + cw - cr.right, h + ch - cr.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     if (g_config.window_max)
         ShowWindow(g_ddraw.hwnd, SW_MAXIMIZE);
