@@ -20,13 +20,31 @@ $cflags = @("-I$p\inc", '-O2', '-Wall', '-std=gnu99', '-Wno-unused-variable', '-
 if ($Dev) { $cflags += '-DPOQHD_DEV' }
 $objs = @()
 $fail = $false
+
+# the shaders, compiled now: the DLL carries their bytecode (obj\shaders.h)
+$hlslc = "$obj\hlslc.exe"
+$hlsl = "$p\src\shaders.hlsl"
+$shaders_h = "$obj\shaders.h"
+$entries = 'vs_main:vs_4_0', 'vs_particle:vs_4_0', 'vs_rec:vs_4_0',
+    'ps_copy:ps_4_0', 'ps_world:ps_4_0', 'ps_ambient:ps_4_0', 'ps_light:ps_4_0', 'ps_solid:ps_4_0', 'ps_particle:ps_4_0',
+    'ps_hdart:ps_4_1', 'ps_rec:ps_4_1', 'ps_layer:ps_4_1', 'ps_batch:ps_4_1', 'ps_cover:ps_4_1'
+if (-not (Test-Path $hlslc) -or (Get-Item $hlslc).LastWriteTime -lt (Get-Item "$p\tools\hlslc.c").LastWriteTime) {
+    & $cc -O2 -Wall -o $hlslc "$p\tools\hlslc.c" 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw 'hlslc build failed' }
+}
+if (-not (Test-Path $shaders_h) -or (Get-Item $shaders_h).LastWriteTime -lt (Get-Item $hlsl).LastWriteTime -or
+    (Get-Item $shaders_h).LastWriteTime -lt (Get-Item $hlslc).LastWriteTime) {
+    & $hlslc $hlsl $shaders_h @entries 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw 'shader compile failed' }
+}
+$cflags += "-I$obj"
 $cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++17', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
 if ($Dev) { $cxxflags += '-DPOQHD_DEV' }
 foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
     $o = "$obj\$($c.BaseName).o"
     $objs += $o
     if (-not (Test-Path $o) -or (Get-Item $o).LastWriteTime -lt $c.LastWriteTime -or
-        (Get-ChildItem "$p\inc" | Where-Object { $_.LastWriteTime -gt (Get-Item $o).LastWriteTime })) {
+        (Get-ChildItem "$p\inc", $shaders_h | Where-Object { $_.LastWriteTime -gt (Get-Item $o).LastWriteTime })) {
         $out = if ($c.Extension -eq '.cpp') { & $cxx @cxxflags -c $c.FullName -o $o 2>&1 } else { & $cc @cflags -c $c.FullName -o $o 2>&1 }
         if ($LASTEXITCODE -ne 0) { $fail = $true; Remove-Item $o -ErrorAction SilentlyContinue }
         $out | Where-Object { "$_" -match 'error|warning' } | ForEach-Object { "$_" }
