@@ -857,7 +857,7 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
         if (fx)
             dd_fill(This, &d, fx->dwFillColor);
 
-        poqhd_hdart_fill(This, &d);
+        poqhd_hdart_fill(This, &d, fx ? fx->dwFillColor : 0);
     }
     else if (src)
     {
@@ -881,7 +881,7 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
         }
 
         dd_copy(This, &d, src, &s, keyed, key);
-        poqhd_hdart_blt(This, &d, src, &s);
+        poqhd_hdart_blt(This, &d, src, &s, keyed);
     }
 
     dd_unlock_pair(This);
@@ -909,7 +909,7 @@ static HRESULT WINAPI dds_BltFast(SURFACE* This, DWORD x, DWORD y, SURFACE* src,
         dd_gl_invalidate(This, &d);
 
     dd_copy(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey, src->colorkey);
-    poqhd_hdart_blt(This, &d, src, &s);
+    poqhd_hdart_blt(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey);
     dd_unlock_pair(This);
     return DD_OK;
 }

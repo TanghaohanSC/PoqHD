@@ -1,6 +1,8 @@
 /*
- * PoqHD redrawn art: the menus' pictures (backgrounds, buttons, animation
- * frames) replaced by high resolution versions shipped in PoqHD\hdart.
+ * PoqHD pictures and drawing records.
+ *
+ * Redrawn art: the menus' pictures (backgrounds, buttons, animation frames)
+ * replaced by high resolution versions shipped in PoqHD\hdart.
  *
  * - Every picture the game creates from its resources while the 800x600
  *   menus are shown (CreateXBmp) is drawn onto a blank canvas and hashed; if a
@@ -14,6 +16,15 @@
  *   the game drew over it (text, highlights, other pictures) stays as it is.
  * - <hash>_wide.png: a full screen background extended to the sides, drawn in
  *   the letterbox bars (instead of the blurred fill) while it is shown.
+ *
+ * GPU drawing (gpu_draw=1, the menus for now): every picture is remembered,
+ * and every paint, fill and copy is recorded with how it is drawn (keyed,
+ * opaque, 50%, ...). The renderer redoes the frame from the records on the CPU
+ * at the game's resolution and compares it with the game's frame, square by
+ * square; where they agree the GPU draws the records at the screen's
+ * resolution (redrawn pictures where there are), elsewhere the game's frame is
+ * shown as before. Drawing the records does not need them to be complete: what
+ * is not recorded (text, pixels written directly) shows up as a difference.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -27,6 +38,7 @@ typedef BYTE*(__cdecl* CREATESBMPPROC)(int w, int h);
 typedef int(__attribute__((thiscall))* PAINTSHORTPROC)(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip);
 typedef int(__attribute__((thiscall))* PAINTLONGPROC)(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip);
 typedef int(__attribute__((thiscall))* PAINTNOCLIPPROC)(BYTE* self, BYTE* dst, int x, int y, DWORD flags);
+typedef void(__attribute__((thiscall))* CLEARPROC)(BYTE* self, int c, int x, int y, int w, int h);
 typedef void*(__attribute__((thiscall))* DTORPROC)(BYTE* self, int flags);
 
 #define KEY565 0xF81F
@@ -34,6 +46,8 @@ typedef void*(__attribute__((thiscall))* DTORPROC)(BYTE* self, int flags);
 static CREATEXBMPPROC g_create_xbmp;
 static CREATESBMPPROC g_create_sbmp;
 static BOOL g_on;
+static BOOL g_gpu;
+static DWORD g_tls = TLS_OUT_OF_INDEXES;     /* set while a picture is copied for its pixels */
 
 /* ---- the redrawn pictures shipped ---- */
 
@@ -48,7 +62,10 @@ static int g_avail_n;
 static char g_dir[MAX_PATH];
 
 static POQHD_ART g_art[POQHD_MAX_ART];
-static LONG g_art_n;
+static volatile LONG g_art_n;
+static size_t g_art_bytes;
+
+#define MAX_ART_BYTES ((size_t)384 << 20)
 
 static int hdart_find_avail(DWORD hash)
 {
@@ -164,9 +181,92 @@ POQHD_ART* poqhd_art(int i)
     return i >= 0 && i < g_art_n ? &g_art[i] : NULL;
 }
 
-/* ---- pictures of the game that have a redrawn version ---- */
+BOOL poqhd_gpu_draw()
+{
+    return g_gpu && g_ddraw.width <= 800;
+}
 
-#define PAPER_SLOTS 4096
+/* ---- the pictures, by their pixels ---- */
+
+#define HASH_SLOTS 32768
+
+static int g_by_hash[HASH_SLOTS];      /* art + 1 */
+static CRITICAL_SECTION g_cs;
+
+/*
+ * The picture entry for these pixels (taken over): the same picture loaded
+ * again is one entry. Without all only pictures that have a redrawn version
+ * get one. Returns -1 if there is none. Under g_cs.
+ */
+static int hdart_art_for(WORD* px, int w, int h, BOOL all)
+{
+    DWORD hash = poqhd_art_hash(px, w, h);
+    DWORD s = hash * 2654435761u >> 17;
+    int* free_slot = NULL;
+
+    for (int i = 0; i < HASH_SLOTS; i++)
+    {
+        int* e = &g_by_hash[(s + i) & (HASH_SLOTS - 1)];
+
+        if (!*e)
+        {
+            free_slot = e;
+            break;
+        }
+
+        POQHD_ART* a = &g_art[*e - 1];
+
+        if (a->hash == hash && a->w == w && a->h == h)
+        {
+            free(px);
+            return *e - 1;
+        }
+    }
+
+    int avail = hdart_find_avail(hash);
+    size_t bytes = (size_t)w * h * 2;
+
+    if ((avail < 0 && !all) || !free_slot || g_art_n >= POQHD_MAX_ART || g_art_bytes + bytes > MAX_ART_BYTES)
+    {
+        free(px);
+        return -1;
+    }
+
+    int art = g_art_n;
+    POQHD_ART* a = &g_art[art];
+    BOOL opaque = TRUE;
+
+    for (int i = 0; i < w * h && opaque; i++)
+        opaque = px[i] != KEY565;
+
+    a->hash = hash;
+    a->w = w;
+    a->h = h;
+    a->orig = px;
+    a->alpha = NULL;
+    a->opaque = (BYTE)opaque;
+    a->wide = avail >= 0 ? g_avail[avail].wide : 0;
+    a->state = avail >= 0 ? POQHD_ART_LOADING : POQHD_ART_ORIG;
+    g_art_bytes += bytes;
+    *free_slot = art + 1;
+    InterlockedIncrement(&g_art_n);
+
+    if (avail >= 0)
+    {
+        HANDLE t = CreateThread(NULL, 0, hdart_load, a, 0, NULL);
+
+        if (t)
+            CloseHandle(t);
+        else
+            a->state = POQHD_ART_FAILED;
+    }
+
+    return art;
+}
+
+/* ---- the game's pictures that have an entry ---- */
+
+#define PAPER_SLOTS 16384
 
 typedef struct
 {
@@ -175,11 +275,10 @@ typedef struct
 } PAPER;
 
 static PAPER g_paper[PAPER_SLOTS];
-static CRITICAL_SECTION g_cs;
 
 static DWORD hdart_slot(BYTE* p)
 {
-    return ((DWORD)p >> 4) * 2654435761u >> 20;
+    return ((DWORD)p >> 4) * 2654435761u >> 18;
 }
 
 static int hdart_paper_art(BYTE* p)
@@ -255,7 +354,9 @@ static WORD* hdart_pixels(BYTE* paper, int w, int h)
         for (int i = 0; i < w * h; i++)
             px[i] = KEY565;
 
+        TlsSetValue(g_tls, (void*)1);
         ((PAINTSHORTPROC)(*(void***)paper)[0x10 / 4])(paper, canvas, 0, 0, 0, NULL);
+        TlsSetValue(g_tls, NULL);
         memcpy(copy, px, (size_t)w * h * 2);
     }
     else
@@ -280,6 +381,34 @@ DWORD poqhd_art_hash(const WORD* px, int w, int h)
     return (hash ^ (DWORD)h) * 16777619u;
 }
 
+/* a picture's entry, made from its pixels now if it has none (GPU drawing) */
+static int hdart_paper_art_make(BYTE* p)
+{
+    int art = hdart_paper_art(p);
+
+    if (art >= 0 || IsBadReadPtr(p, 0x44))
+        return art;
+
+    int w = *(int*)(p + 0xC), h = *(int*)(p + 0x10);
+
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048 || p[0x40] != 16)
+        return -1;
+
+    WORD* px = hdart_pixels(p, w, h);
+
+    if (!px)
+        return -1;
+
+    EnterCriticalSection(&g_cs);
+    art = hdart_art_for(px, w, h, TRUE);
+
+    if (art >= 0)
+        hdart_paper_set(p, art);
+
+    LeaveCriticalSection(&g_cs);
+    return art;
+}
+
 static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 {
     int r = g_create_xbmp(data, paper);
@@ -299,49 +428,13 @@ static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
     if (!px)
         return r;
 
-    DWORD hash = poqhd_art_hash(px, w, h);
-    int avail = hdart_find_avail(hash);
-
-    if (avail < 0)
-    {
-        free(px);
-        return r;
-    }
-
     EnterCriticalSection(&g_cs);
+    int art = hdart_art_for(px, w, h, g_gpu);
 
-    /* the same picture loaded again: one entry */
-    int art = 0;
-
-    while (art < g_art_n && g_art[art].hash != hash)
-        art++;
-
-    if (art == g_art_n && g_art_n < POQHD_MAX_ART)
-    {
-        POQHD_ART* a = &g_art[art];
-
-        a->hash = hash;
-        a->w = w;
-        a->h = h;
-        a->orig = px;
-        a->wide = g_avail[avail].wide;
-        px = NULL;
-        InterlockedExchange(&a->state, POQHD_ART_LOADING);
-        InterlockedIncrement(&g_art_n);
-
-        HANDLE t = CreateThread(NULL, 0, hdart_load, a, 0, NULL);
-
-        if (t)
-            CloseHandle(t);
-        else
-            a->state = POQHD_ART_FAILED;
-    }
-
-    if (art < g_art_n)
+    if (art >= 0)
         hdart_paper_set(p, art);
 
     LeaveCriticalSection(&g_cs);
-    free(px);
     return r;
 }
 
@@ -354,6 +447,7 @@ static DTORPROC g_sbmp_dtor, g_rtbmp_dtor;
 static PAINTSHORTPROC g_imp_paint;
 static PAINTLONGPROC g_imp_paint_long;
 static PAINTNOCLIPPROC g_imp_noclip;
+static CLEARPROC g_sbmp_clear, g_sbmp_fclear, g_cdd_clear, g_cdd_fclear, g_imp_clear, g_imp_fclear;
 static void* g_sbmp_vtbl;
 static void* g_rtbmp_vtbl;
 
@@ -426,7 +520,35 @@ static void hdart_buffer_remove(BYTE* buf)
     }
 }
 
-static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r)
+/* whether the part (x0, y0)-(x1, y1) of a picture has no transparent pixel */
+static BOOL hdart_art_opaque(int art, int x0, int y0, int x1, int y1)
+{
+    POQHD_ART* a = poqhd_art(art);
+
+    if (!a)
+        return FALSE;
+
+    if (a->opaque)
+        return TRUE;
+
+    if (x0 < 0 || y0 < 0 || x1 > a->w || y1 > a->h || (x1 - x0) * (y1 - y0) > 65536)
+        return FALSE;
+
+    for (int y = y0; y < y1; y++)
+    {
+        const WORD* p = a->orig + y * a->w;
+
+        for (int x = x0; x < x1; x++)
+        {
+            if (p[x] == KEY565)
+                return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
     hdart_rect_and(&r, 0, 0, w, h);
 
@@ -442,22 +564,51 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     }
 
     POQHD_ART_LIST* l = *lp;
-    POQHD_ART_REC n = { (short)art, 0, (short)dx, (short)dy, (short)r.left, (short)r.top, (short)r.right, (short)r.bottom };
+    POQHD_ART_REC n = { (short)art, (BYTE)mode, (BYTE)param, (short)dx, (short)dy,
+        (short)r.left, (short)r.top, (short)r.right, (short)r.bottom, color };
 
-    /*
-     * Painted again at the same place (animation frames): the newest one. A
-     * large picture (background) painted over smaller ones drops them.
-     */
-    for (int i = 0; i < l->n; i++)
+    if (g_gpu)
     {
-        POQHD_ART_REC* o = &l->r[i];
+        /* drawn without anything showing through: what was there before is gone */
+        BOOL cover =
+            mode == POQHD_REC_FILL || (mode == POQHD_REC_OPAQUE && art >= 0) ||
+            (mode == POQHD_REC_KEYED && hdart_art_opaque(art, r.left - dx, r.top - dy, r.right - dx, r.bottom - dy));
 
-        if ((o->x0 == n.x0 && o->y0 == n.y0 && o->x1 == n.x1 && o->y1 == n.y1) ||
-            (o->x0 >= n.x0 && o->y0 >= n.y0 && o->x1 <= n.x1 && o->y1 <= n.y1 && n.x1 - n.x0 >= 400))
+        if (cover)
         {
-            memmove(o, o + 1, (l->n - i - 1) * sizeof(*o));
-            l->n--;
-            i--;
+            for (int i = 0; i < l->n; i++)
+            {
+                POQHD_ART_REC* o = &l->r[i];
+
+                if (o->x0 >= n.x0 && o->y0 >= n.y0 && o->x1 <= n.x1 && o->y1 <= n.y1)
+                {
+                    memmove(o, o + 1, (l->n - i - 1) * sizeof(*o));
+                    l->n--;
+                    i--;
+                }
+            }
+
+            if (n.x0 == 0 && n.y0 == 0 && n.x1 == w && n.y1 == h)
+                l->overflow = FALSE;
+        }
+    }
+    else
+    {
+        /*
+         * Painted again at the same place (animation frames): the newest one. A
+         * large picture (background) painted over smaller ones drops them.
+         */
+        for (int i = 0; i < l->n; i++)
+        {
+            POQHD_ART_REC* o = &l->r[i];
+
+            if ((o->x0 == n.x0 && o->y0 == n.y0 && o->x1 == n.x1 && o->y1 == n.y1) ||
+                (o->x0 >= n.x0 && o->y0 >= n.y0 && o->x1 <= n.x1 && o->y1 <= n.y1 && n.x1 - n.x0 >= 400))
+            {
+                memmove(o, o + 1, (l->n - i - 1) * sizeof(*o));
+                l->n--;
+                i--;
+            }
         }
     }
 
@@ -465,85 +616,160 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     {
         memmove(&l->r[0], &l->r[1], (l->n - 1) * sizeof(l->r[0]));
         l->n--;
+        l->overflow = TRUE;
     }
 
     l->r[l->n++] = n;
 }
 
-void poqhd_hdart_add(SURFACE* s, int art, int dx, int dy, RECT r)
+void poqhd_hdart_add(SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
-    hdart_list_add(&s->hd, s->width, s->height, art, dx, dy, r);
+    hdart_list_add(&s->hd, s->width, s->height, art, dx, dy, r, mode, param, color);
 }
 
-/* records of src (a list) copied into dst, moved by ox, oy, only within the part r (dst coordinates) */
-static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int ox, int oy, RECT part)
+/*
+ * Records of src (a list) copied into dst, moved by ox, oy, only within the
+ * part r (dst coordinates). mode: how src is drawn there, keyed or opaque; any
+ * other way is one record of a kind the GPU does not draw.
+ */
+static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int ox, int oy, RECT part, int mode)
 {
-    POQHD_ART_LIST copy = *src;
-
-    for (int i = 0; i < copy.n; i++)
+    if (mode != POQHD_REC_KEYED && mode != POQHD_REC_OPAQUE)
     {
-        POQHD_ART_REC* o = &copy.r[i];
+        hdart_list_add(dst, w, h, -1, 0, 0, part, POQHD_REC_OTHER, 0, 0);
+        return;
+    }
+
+    POQHD_ART_LIST* copy = malloc(sizeof(POQHD_ART_LIST));
+
+    if (!copy)
+        return;
+
+    *copy = *src;
+
+    for (int i = 0; i < copy->n; i++)
+    {
+        POQHD_ART_REC* o = &copy->r[i];
         RECT r = { o->x0 + ox, o->y0 + oy, o->x1 + ox, o->y1 + oy };
+        int m = o->mode;
 
         hdart_rect_and(&r, part.left, part.top, part.right, part.bottom);
 
-        if (r.right > r.left && r.bottom > r.top)
-            hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r);
+        if (r.right <= r.left || r.bottom <= r.top)
+            continue;
+
+        /* copied keyed: what was drawn in the key colour stays out */
+        if (mode == POQHD_REC_KEYED)
+        {
+            if (m == POQHD_REC_FILL && o->color == KEY565)
+                continue;
+
+            if (m == POQHD_REC_OPAQUE)
+                m = POQHD_REC_KEYED;
+        }
+
+        hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
     }
+
+    free(copy);
+}
+
+/* how a paint's flags draw (see analysis/gfx3d_primitives.md) */
+static int hdart_mode(BYTE* self, DWORD flags, int* param)
+{
+    BOOL rt = *(void**)self == g_rtbmp_vtbl;
+
+    *param = 0;
+
+    if (flags <= 1)
+        return POQHD_REC_KEYED;
+
+    if (flags == 0x80)
+        return POQHD_REC_HALF;
+
+    if (flags == 0x280)
+    {
+        int level = *(int*)(self + 0x34);
+        *param = level < 0 ? 0 : level > 16 ? 16 : level;
+        return POQHD_REC_LEVEL;
+    }
+
+    if (!rt && flags != 0x10 && flags != 0x11 && flags != 0x12 && flags != 0x500 && flags != 0x908)
+        return POQHD_REC_OPAQUE;
+
+    return POQHD_REC_OTHER;
+}
+
+/* the records of a paint destination (a ddraw surface or one of the game's buffers), its size and clip */
+static POQHD_ART_LIST** hdart_dst(BYTE* dst, int* w, int* h, RECT* clip)
+{
+    SURFACE* s = hdart_dst_surface(dst);
+
+    if (s)
+    {
+        if (s->bpp != 16)
+            return NULL;
+
+        *w = s->width;
+        *h = s->height;
+        SetRect(clip, *(int*)(dst + 4), *(int*)(dst + 8), *(int*)(dst + 4) + *(int*)(dst + 0xC), *(int*)(dst + 8) + *(int*)(dst + 0x10));
+        return &s->hd;
+    }
+
+    if (IsBadReadPtr(dst, 0x14) || (*(void**)dst != g_sbmp_vtbl && *(void**)dst != g_rtbmp_vtbl))
+        return NULL;
+
+    *w = *(int*)(dst + 0xC);
+    *h = *(int*)(dst + 0x10);
+    SetRect(clip, *(int*)(dst + 4), *(int*)(dst + 8), *(int*)(dst + 4) + *(int*)(dst + 0xC), *(int*)(dst + 8) + *(int*)(dst + 0x10));
+    return hdart_buffer_list(dst, TRUE);
 }
 
 static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, const int* clip, DWORD flags, const char* op)
 {
     POQHD_TRACE(op, self, dst, x - sx, y - sy, w, h, flags);
 
-    if (!g_on || !dst || self == dst)
+    if (!g_on || !dst || !self || self == dst || TlsGetValue(g_tls))
         return;
 
+    BOOL all = poqhd_gpu_draw();
     int art = hdart_paper_art(self);
     POQHD_ART_LIST** from = art < 0 ? hdart_buffer_list(self, FALSE) : NULL;
+    BOOL listed = from && *from && (*from)->n;
 
-    if (art < 0 && (!from || !*from || !(*from)->n))
+    if (art < 0 && !listed && !all)
         return;
 
     /* the destination: a ddraw surface, or one of the game's buffers */
-    POQHD_ART_LIST** to;
     int dw, dh;
-    SURFACE* s = hdart_dst_surface(dst);
+    RECT dclip;
+    POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &dclip);
 
-    if (s)
-    {
-        if (s->bpp != 16)
-            return;
-
-        to = &s->hd;
-        dw = s->width;
-        dh = s->height;
-    }
-    else
-    {
-        if (IsBadReadPtr(dst, 0x14) || (*(void**)dst != g_sbmp_vtbl && *(void**)dst != g_rtbmp_vtbl))
-            return;
-
-        to = hdart_buffer_list(dst, TRUE);
-        dw = *(int*)(dst + 0xC);
-        dh = *(int*)(dst + 0x10);
-
-        if (!to)
-            return;
-    }
+    if (!to)
+        return;
 
     RECT r = { x, y, x + w, y + h };
 
     if (clip)
         hdart_rect_and(&r, clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
-    else if (s)
-        hdart_rect_and(&r, *(int*)(dst + 4), *(int*)(dst + 8), *(int*)(dst + 4) + *(int*)(dst + 0xC), *(int*)(dst + 8) + *(int*)(dst + 0x10));
+    else if (hdart_dst_surface(dst))
+        hdart_rect_and(&r, dclip.left, dclip.top, dclip.right, dclip.bottom);
+
+    int param;
+    int mode = hdart_mode(self, flags, &param);
+
+    /* a picture of the game's resources (made into one now when it is not a buffer) */
+    if (art < 0 && !listed && *(void**)self == g_rtbmp_vtbl)
+        art = hdart_paper_art_make(self);
 
     if (art >= 0)
-        hdart_list_add(to, dw, dh, art, x - sx, y - sy, r);
+        hdart_list_add(to, dw, dh, art, x - sx, y - sy, r, mode, param, 0);
+    else if (listed)
+        hdart_list_carry(to, dw, dh, *from, x - sx, y - sy, r, mode);
     else
-        hdart_list_carry(to, dw, dh, *from, x - sx, y - sy, r);
+        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);    /* a buffer of unknown content, a glyph */
 }
+
 static int __attribute__((thiscall)) hdart_sbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip)
 {
     int r = g_sbmp_paint(self, dst, x, y, flags, clip);
@@ -607,6 +833,60 @@ static int __attribute__((thiscall)) hdart_imp_noclip(BYTE* self, BYTE* dst, int
     return r;
 }
 
+/* ---- solid fills (GPU drawing) ---- */
+
+static void hdart_cleared(BYTE* dst, int c, int x, int y, int w, int h)
+{
+    if (!poqhd_gpu_draw() || TlsGetValue(g_tls))
+        return;
+
+    int dw, dh;
+    RECT clip, r = { x, y, x + w, y + h };
+    POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &clip);
+
+    if (!to)
+        return;
+
+    hdart_rect_and(&r, clip.left, clip.top, clip.right, clip.bottom);
+    hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_FILL, 0, (WORD)c);
+}
+
+static void __attribute__((thiscall)) hdart_sbmp_clear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    g_sbmp_clear(self, c, x, y, w, h);
+    hdart_cleared(self, c, x, y, w, h);
+}
+
+static void __attribute__((thiscall)) hdart_sbmp_fclear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    g_sbmp_fclear(self, c, x, y, w, h);
+    hdart_cleared(self, c, x, y, w, h);
+}
+
+static void __attribute__((thiscall)) hdart_cdd_clear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    g_cdd_clear(self, c, x, y, w, h);
+    hdart_cleared(self, c, x, y, w, h);
+}
+
+static void __attribute__((thiscall)) hdart_cdd_fclear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    g_cdd_fclear(self, c, x, y, w, h);
+    hdart_cleared(self, c, x, y, w, h);
+}
+
+static void __attribute__((thiscall)) hdart_imp_clear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    g_imp_clear(self, c, x, y, w, h);
+    hdart_cleared(self, c, x, y, w, h);
+}
+
+static void __attribute__((thiscall)) hdart_imp_fclear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    g_imp_fclear(self, c, x, y, w, h);
+    hdart_cleared(self, c, x, y, w, h);
+}
+
 static void* __attribute__((thiscall)) hdart_sbmp_dtor(BYTE* self, int flags)
 {
     EnterCriticalSection(&g_cs);
@@ -627,36 +907,39 @@ static void* __attribute__((thiscall)) hdart_rtbmp_dtor(BYTE* self, int flags)
 
 /* ---- records carried by blits ---- */
 
-void poqhd_hdart_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s)
+void poqhd_hdart_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s, BOOL keyed)
 {
-    if (!g_on || !src || !src->hd || !src->hd->n || dst == src)
+    if (!g_on || !src || dst == src)
+        return;
+
+    BOOL all = poqhd_gpu_draw() && dst->bpp == 16;
+    BOOL listed = src->hd && src->hd->n;
+
+    if (!listed && !all)
         return;
 
     /* stretched copies are not followed */
-    if (d->right - d->left != s->right - s->left || d->bottom - d->top != s->bottom - s->top)
-        return;
-
-    int ox = d->left - s->left, oy = d->top - s->top;
-    POQHD_ART_LIST copy = *src->hd;
-
-    for (int i = 0; i < copy.n; i++)
+    if (d->right - d->left != s->right - s->left || d->bottom - d->top != s->bottom - s->top || !listed)
     {
-        POQHD_ART_REC* o = &copy.r[i];
-        RECT r = { o->x0, o->y0, o->x1, o->y1 };
+        if (all)
+            hdart_list_add(&dst->hd, dst->width, dst->height, -1, 0, 0, *d, POQHD_REC_OTHER, 0, 0);
 
-        hdart_rect_and(&r, s->left, s->top, s->right, s->bottom);
-
-        if (r.right <= r.left || r.bottom <= r.top)
-            continue;
-
-        OffsetRect(&r, ox, oy);
-        poqhd_hdart_add(dst, o->art, o->dx + ox, o->dy + oy, r);
+        return;
     }
+
+    hdart_list_carry(&dst->hd, dst->width, dst->height, src->hd, d->left - s->left, d->top - s->top, *d,
+        keyed ? POQHD_REC_KEYED : POQHD_REC_OPAQUE);
 }
 
-/* a solid fill over the whole surface forgets everything on it */
-void poqhd_hdart_fill(SURFACE* dst, const RECT* d)
+/* a solid fill: everything below it is gone */
+void poqhd_hdart_fill(SURFACE* dst, const RECT* d, DWORD color)
 {
+    if (g_on && poqhd_gpu_draw() && dst->bpp == 16)
+    {
+        hdart_list_add(&dst->hd, dst->width, dst->height, -1, 0, 0, *d, POQHD_REC_FILL, 0, (WORD)color);
+        return;
+    }
+
     if (dst->hd && d->left <= 0 && d->top <= 0 && d->right >= dst->width && d->bottom >= dst->height)
         dst->hd->n = 0;
 }
@@ -707,9 +990,11 @@ void poqhd_hdart_init()
     BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
 
     _snprintf(g_dir, sizeof(g_dir), "%sPoqHD\\hdart", g_config.game_path);
-    hdart_scan();
 
-    if (!g_poqhd.hdart || !g_avail_n || !gfx)
+    if (g_poqhd.hdart)
+        hdart_scan();
+
+    if ((!g_avail_n && !g_poqhd.gpu_draw) || !gfx)
     {
         poqhd_log("hdart: %s (%d redrawn pictures)\n", !g_poqhd.hdart ? "off" : "nothing to do", g_avail_n);
         return;
@@ -717,11 +1002,13 @@ void poqhd_hdart_init()
 
     void** sbmp = (void**)GetProcAddress(gfx, "??_7SBMP@@6B@");
     void** rtbmp = (void**)GetProcAddress(gfx, "??_7RTBMP@@6B@");
+    void** cdd = (void**)GetProcAddress(gfx, "??_7CDD@@6B@");
     void* create = (void*)GetProcAddress(gfx, "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z");
 
     g_create_sbmp = (CREATESBMPPROC)GetProcAddress(gfx, "?CreateSbmp@@YAPAVSBMP@@HH@Z");
+    g_tls = TlsAlloc();
 
-    if (!sbmp || !rtbmp || !create || !g_create_sbmp)
+    if (!sbmp || !rtbmp || !create || !g_create_sbmp || g_tls == TLS_OUT_OF_INDEXES)
     {
         poqhd_log("hdart: Gfx3D.dll exports not found, off\n");
         return;
@@ -753,9 +1040,29 @@ void poqhd_hdart_init()
     g_rtbmp_paint = hdart_vtbl_patch(rtbmp, 0x10 / 4, (void*)hdart_rtbmp_paint);
     g_rtbmp_noclip = hdart_vtbl_patch(rtbmp, 0x14 / 4, (void*)hdart_rtbmp_noclip);
 
+    /* solid fills: Clear(c, x, y, w, h) and FastClear16(c, x, y, w, h), the other forms call these */
+    if (g_poqhd.gpu_draw)
+    {
+        g_sbmp_clear = hdart_vtbl_patch(sbmp, 0x58 / 4, (void*)hdart_sbmp_clear);
+        g_sbmp_fclear = hdart_vtbl_patch(sbmp, 0x64 / 4, (void*)hdart_sbmp_fclear);
+
+        if (cdd)
+        {
+            g_cdd_clear = hdart_vtbl_patch(cdd, 0x58 / 4, (void*)hdart_cdd_clear);
+            g_cdd_fclear = hdart_vtbl_patch(cdd, 0x64 / 4, (void*)hdart_cdd_fclear);
+        }
+
+        g_imp_clear = (CLEARPROC)GetProcAddress(gfx, "?Clear@DBUF@@UAEXHHHHH@Z");
+        g_imp_fclear = (CLEARPROC)GetProcAddress(gfx, "?FastClear16@DBUF@@UAEXHHHHH@Z");
+        hdart_import_patch(exe, (void*)g_imp_clear, (void*)hdart_imp_clear);
+        hdart_import_patch(exe, (void*)g_imp_fclear, (void*)hdart_imp_fclear);
+    }
+
     g_create_xbmp = hdart_import_patch(exe, create, (void*)hdart_create_xbmp);
     g_on = g_create_xbmp != NULL;
-    poqhd_log("hdart: %d redrawn pictures, %s\n", g_avail_n, g_on ? "on" : "CreateXBmp import not found, off");
+    g_gpu = g_on && g_poqhd.gpu_draw;
+    poqhd_log("hdart: %d redrawn pictures, %s%s\n", g_avail_n, g_on ? "on" : "CreateXBmp import not found, off",
+        g_gpu ? ", GPU drawing (test)" : "");
 }
 
 BOOL poqhd_hdart_on()

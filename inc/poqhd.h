@@ -23,6 +23,7 @@ typedef struct
     int ambient;            /* blurred fill behind letterbox bars */
     int hdtext;             /* re-render bitmap font text as vector text */
     int hdart;              /* redrawn menu pictures (PoqHD\hdart) */
+    int gpu_draw;           /* the GPU draws the frame from the recorded drawing (test) */
     WCHAR text_font[64];
     float text_scale;       /* vector glyph size relative to the bitmap cell */
     int text_weight;
@@ -134,47 +135,66 @@ void poqhd_trace(const char* op, const void* src, const void* dst, int x, int y,
 #define POQHD_TRACE(...) ((void)0)
 #endif
 
-/* redrawn pictures (poqhd_hdart.c) */
-#define POQHD_MAX_ART 1024
-#define POQHD_ART_LOADING 1
-#define POQHD_ART_DECODED 2
+/*
+ * Pictures and drawing records (poqhd_hdart.c). With gpu_draw every picture
+ * painted is recorded (art = the picture, by its pixels); otherwise only the
+ * pictures that have a redrawn version.
+ */
+#define POQHD_MAX_ART 16384
+#define POQHD_ART_LOADING 1         /* the redrawn version is being read */
+#define POQHD_ART_DECODED 2         /* the redrawn version is there */
 #define POQHD_ART_FAILED 3
+#define POQHD_ART_ORIG 4            /* no redrawn version: the original only */
 
 typedef struct
 {
     DWORD hash;
     int w, h;                   /* the original picture */
     WORD* orig;                 /* its 565 pixels, 0xF81F = transparent */
+    BYTE* alpha;                /* its own alpha (paint mode 0x100), w x h, or NULL */
     BYTE wide;                  /* the redrawn one is extended to the sides */
+    BYTE opaque;                /* no transparent pixel */
     volatile LONG state;
     BYTE* hd;                   /* RGBA, hd_w x hd_h */
     int hd_w, hd_h;
     float u0, us;               /* the original's part of the redrawn one: u0 .. u0 + us */
 } POQHD_ART;
 
-#define POQHD_MAX_ART_REC 32
+/* how a record is drawn */
+#define POQHD_REC_KEYED 0           /* transparent where the original has the colour key */
+#define POQHD_REC_OPAQUE 1          /* the key colour drawn as a colour */
+#define POQHD_REC_HALF 2            /* keyed, 50% over what is below */
+#define POQHD_REC_ALPHA 3           /* the picture's own alpha (art.alpha) */
+#define POQHD_REC_LEVEL 4           /* keyed, param / 16 over what is below */
+#define POQHD_REC_FILL 5            /* solid colour (color, 565), art = -1 */
+#define POQHD_REC_OTHER 6           /* a paint mode not drawn on the GPU (yet) */
+
+#define POQHD_MAX_ART_REC 384
 
 typedef struct
 {
     short art;
-    short flags;
+    BYTE mode;                  /* POQHD_REC_* */
+    BYTE param;
     short dx, dy;               /* where the picture's top left is */
     short x0, y0, x1, y1;       /* the part painted */
+    WORD color;
 } POQHD_ART_REC;
 
 typedef struct POQHD_ART_LIST
 {
     int n;
+    BOOL overflow;              /* records were lost: the list is not the whole picture */
     POQHD_ART_REC r[POQHD_MAX_ART_REC];
 } POQHD_ART_LIST;
-
 void poqhd_hdart_init();
 BOOL poqhd_hdart_on();
 POQHD_ART* poqhd_art(int i);
 DWORD poqhd_art_hash(const WORD* px, int w, int h);
-void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r);
-void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s);
-void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d);
+void poqhd_hdart_add(struct SURFACE* s, int art, int dx, int dy, RECT r, int mode, int param, WORD color);
+BOOL poqhd_gpu_draw();      /* every picture recorded, the frame drawn by the GPU */
+void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s, BOOL keyed);
+void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d, DWORD color);
 void poqhd_laa_init();
 void poqhd_weather_frame();
 int poqhd_weather_particles(POQHD_PARTICLE* out, int max_n);

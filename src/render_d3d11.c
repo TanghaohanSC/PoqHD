@@ -49,6 +49,7 @@ typedef struct
     float uv[4];        /* u0, v0, u1, v1 */
     float p0[4];
     float p1[4];
+    float p2[4];
 } D3D11CONSTANTS;
 
 typedef struct
@@ -78,6 +79,7 @@ typedef struct
     ID3D11PixelShader* ps_light;
     ID3D11PixelShader* ps_solid;
     ID3D11PixelShader* ps_hdart;
+    ID3D11PixelShader* ps_rec;
     ID3D11BlendState* blend_mul;        /* dst * src colour: window background darkening */
     ID3D11Buffer* cb;
     ID3D11SamplerState* point;
@@ -119,8 +121,19 @@ typedef struct
     /* redrawn pictures: the original's pixels (R16_UINT) and the redrawn one, per art */
     D3D11TEX art_orig[POQHD_MAX_ART];
     D3D11TEX art_hd[POQHD_MAX_ART];
+    D3D11TEX art_rgba[POQHD_MAX_ART]; /* the original as a picture (premultiplied), GPU drawing */
     POQHD_ART_LIST hd_list;         /* on the frame shown */
     BYTE hd_draw[POQHD_MAX_ART_REC];  /* 0 not shown, 1 shown, 2 shown with its sides */
+
+    /* GPU drawing: the frame's squares that the records reproduce (R8, 255 = yes) */
+    D3D11TEX gpu_mask;
+    BOOL gpu_on;
+    WORD* gpu_px;                   /* the frame redone from the records */
+    BYTE* gpu_st;                   /* per pixel: 0 not drawn, 1 drawn, 2 drawn in a way not redone */
+    short* gpu_owner;               /* the record that drew it last */
+    BYTE* gpu_tile;
+    int gpu_w, gpu_h;
+    float qp2[4];                   /* the next quad's p2 */
 
     /* weather particles */
     ID3D11VertexShader* vs_particle;
@@ -160,7 +173,7 @@ typedef HRESULT(WINAPI* D3D11CREATEDEVICEPROC)(
 static const char SHADERS_HLSL[] =
     "Texture2D t0 : register(t0);\n"
     "SamplerState s0 : register(s0);\n"
-    "cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; };\n"
+    "cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; float4 p2; };\n"
     "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "\n"
     "VO vs_main(uint id : SV_VertexID)\n"
@@ -336,9 +349,12 @@ static const char SHADERS_HLSL[] =
      */
     "Texture2D<uint> t3 : register(t3);\n"
     "Texture2D t4 : register(t4);\n"
+    "Texture2D t6 : register(t6);\n"
+    "bool gpu_square(float2 fp) { return t6.Load(int3(int2(floor(fp / 16)), 0)).r > 0.5; }\n"
     "float4 ps_hdart(VO i) : SV_Target\n"
     "{\n"
     "    float2 fp = i.uv;\n"
+    "    if (p1.w > 0.5 && gpu_square(fp)) discard;\n"
     "    float2 ip = fp - p0.xy;\n"
     "    float2 huv = float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w);\n"
     "    if (huv.x < 0 || huv.x > 1 || huv.y < 0 || huv.y > 1) discard;\n"
@@ -371,6 +387,51 @@ static const char SHADERS_HLSL[] =
     "    }\n"
     "    float a = m * hd.a;\n"
     "    return float4(hd.rgb * a, a);\n"
+    "}\n"
+    /*
+     * A drawing record, in the squares where the records reproduce the frame.
+     * uv = frame pixel position; p0 = the picture's top left in the frame and
+     * its size (a fill: its colour), p1.xy = the original's part of the
+     * picture texture (u0, width), p1.z = opacity, p1.w = kind: bits 0-1
+     * keyed / opaque / fill, 4 straight alpha, 8 cubic, 16 tinted (test);
+     * p2.xy = texture size. Pictures are premultiplied.
+     */
+    "float4 cubic4(float2 uv, float2 size)\n"
+    "{\n"
+    "    float2 sp = uv * size, inv = 1.0 / size;\n"
+    "    float2 tc = floor(sp - 0.5) + 0.5;\n"
+    "    float2 f = sp - tc;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 a = (tc - 1.0) * inv, b = (tc + w2 / w12) * inv, c = (tc + 2.0) * inv;\n"
+    "    return\n"
+    "        (t0.SampleLevel(s0, float2(a.x, a.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, a.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, a.y), 0) * w3.x) * w0.y +\n"
+    "        (t0.SampleLevel(s0, float2(a.x, b.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, b.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, b.y), 0) * w3.x) * w12.y +\n"
+    "        (t0.SampleLevel(s0, float2(a.x, c.y), 0) * w0.x + t0.SampleLevel(s0, float2(b.x, c.y), 0) * w12.x + t0.SampleLevel(s0, float2(c.x, c.y), 0) * w3.x) * w3.y;\n"
+    "}\n"
+    "float4 ps_rec(VO i) : SV_Target\n"
+    "{\n"
+    "    float2 fp = i.uv;\n"
+    "    if (!gpu_square(fp)) discard;\n"
+    "    uint k = (uint)p1.w;\n"
+    "    float4 c;\n"
+    "    if ((k & 3) == 2) c = float4(p0.rgb, 1);\n"
+    "    else\n"
+    "    {\n"
+    "        float2 ip = fp - p0.xy;\n"
+    "        float2 uv = float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w);\n"
+    "        c = (k & 8) ? cubic4(uv, p2.xy) : t0.SampleLevel(s0, uv, 0);\n"
+    "        if (k & 4) c.rgb *= c.a;\n"
+    "        c = saturate(c);\n"
+    "        c.rgb = min(c.rgb, c.a);\n"
+    "        if ((k & 3) == 1) c = float4(c.a > 0.001 ? c.rgb / c.a : 0, 1);\n"
+    "        c *= p1.z;\n"
+    "    }\n"
+    "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
+    "    return c;\n"
     "}\n"
     "float4 ps_particle(PO i) : SV_Target\n"
     "{\n"
@@ -478,8 +539,8 @@ static BOOL d3d11_create_shaders()
         return FALSE;
     }
 
-    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid", "ps_hdart" };
-    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid, &g_d3d11.ps_hdart };
+    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid", "ps_hdart", "ps_rec" };
+    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid, &g_d3d11.ps_hdart, &g_d3d11.ps_rec };
     D3DBLOB* code = NULL;
     BOOL ok = TRUE;
 
@@ -510,11 +571,11 @@ static BOOL d3d11_create_shaders()
         code->lpVtbl->Release(code);
     }
 
-    for (int i = 0; ok && i < 6; i++)
+    for (int i = 0; ok && i < 7; i++)
     {
         code = NULL;
 
-        if (!d3d11_compile(compile, ps_entries[i], i == 5 ? "ps_4_1" : "ps_4_0", &code))
+        if (!d3d11_compile(compile, ps_entries[i], i >= 5 ? "ps_4_1" : "ps_4_0", &code))
             return FALSE;
 
         ok = SUCCEEDED(ID3D11Device_CreatePixelShader(g_d3d11.device,
@@ -869,7 +930,11 @@ BOOL d3d11_release()
     {
         d3d11_tex_free(&g_d3d11.art_orig[i]);
         d3d11_tex_free(&g_d3d11.art_hd[i]);
+        d3d11_tex_free(&g_d3d11.art_rgba[i]);
     }
+
+    d3d11_tex_free(&g_d3d11.gpu_mask);
+    g_d3d11.gpu_on = FALSE;
 
     g_d3d11.hd_list.n = 0;
 
@@ -897,6 +962,7 @@ BOOL d3d11_release()
     SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend_mul);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_solid);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_hdart);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_rec);
     SAFE_RELEASE(ID3D11SamplerState, g_d3d11.linear);
     SAFE_RELEASE(ID3D11SamplerState, g_d3d11.point);
     SAFE_RELEASE(ID3D11Buffer, g_d3d11.cb);
@@ -944,6 +1010,8 @@ static void d3d11_quad(
     c->uv[3] = v1;
     memcpy(c->p0, p0 ? p0 : (float[4]) { 0 }, sizeof(c->p0));
     memcpy(c->p1, p1 ? p1 : (float[4]) { 0 }, sizeof(c->p1));
+    memcpy(c->p2, g_d3d11.qp2, sizeof(c->p2));
+    memset(g_d3d11.qp2, 0, sizeof(g_d3d11.qp2));
 
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
 
@@ -1027,6 +1095,338 @@ static void d3d11_hdart_frame(const FRAMESRC* f)
         }
     }
 }
+/* ---- GPU drawing (poqhd_hdart.c): the frame drawn from its records where they reproduce it ---- */
+
+#define GPU_SQUARE 16
+
+static WORD gpu_half(WORD a, WORD b)
+{
+    return (WORD)(((((a >> 11) + (b >> 11)) >> 1) << 11) |
+        (((((a >> 5) & 63) + ((b >> 5) & 63)) >> 1) << 5) |
+        (((a & 31) + (b & 31)) >> 1));
+}
+
+static WORD gpu_level(WORD a, WORD b, int l)
+{
+    int m = 16 - l;
+    return (WORD)((((((a >> 11) * l + (b >> 11) * m) >> 4)) << 11) |
+        (((((a >> 5) & 63) * l + ((b >> 5) & 63) * m) >> 4) << 5) |
+        (((a & 31) * l + (b & 31) * m) >> 4));
+}
+
+/*
+ * Redoes the frame from the records at the game's resolution and compares it
+ * with the game's frame (f): the squares where every pixel was drawn by records
+ * the GPU can draw and comes out the same go into the square mask.
+ */
+static void d3d11_gpu_frame(const FRAMESRC* f)
+{
+    int W = g_ddraw.width, H = g_ddraw.height;
+    int tw = (W + GPU_SQUARE - 1) / GPU_SQUARE, th = (H + GPU_SQUARE - 1) / GPU_SQUARE;
+
+    g_d3d11.gpu_on = FALSE;
+
+    if (!poqhd_gpu_draw() || !f->hd || f->bpp != 32 || !g_d3d11.ps_rec)
+        return;
+
+    if (g_d3d11.gpu_w != W || g_d3d11.gpu_h != H)
+    {
+        free(g_d3d11.gpu_px);
+        free(g_d3d11.gpu_st);
+        free(g_d3d11.gpu_owner);
+        free(g_d3d11.gpu_tile);
+        g_d3d11.gpu_px = malloc((size_t)W * H * 2);
+        g_d3d11.gpu_st = malloc((size_t)W * H);
+        g_d3d11.gpu_owner = malloc((size_t)W * H * 2);
+        g_d3d11.gpu_tile = malloc((size_t)tw * th);
+        g_d3d11.gpu_w = W;
+        g_d3d11.gpu_h = H;
+    }
+
+    WORD* px = g_d3d11.gpu_px;
+    BYTE* st = g_d3d11.gpu_st;
+    short* owner = g_d3d11.gpu_owner;
+
+    if (!px || !st || !owner || !g_d3d11.gpu_tile ||
+        !d3d11_tex_alloc(&g_d3d11.gpu_mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
+    {
+        g_d3d11.gpu_w = 0;
+        return;
+    }
+
+    /* the menus' redrawn pictures took the list already when they could */
+    if (g_d3d11.hd_list.n == 0 && f->hd->n)
+    {
+        g_d3d11.hd_list = *f->hd;
+        memset(g_d3d11.hd_draw, 0, sizeof(g_d3d11.hd_draw));
+    }
+
+    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+    memset(st, 0, (size_t)W * H);
+
+    for (int i = 0; i < l->n; i++)
+    {
+        const POQHD_ART_REC* r = &l->r[i];
+        POQHD_ART* a = poqhd_art(r->art);
+        int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, W), y1 = min(r->y1, H);
+        BOOL pic = r->mode == POQHD_REC_KEYED || r->mode == POQHD_REC_OPAQUE || r->mode == POQHD_REC_HALF || r->mode == POQHD_REC_LEVEL;
+
+        /* drawn in a way not redone, or a picture not known: those pixels can not be compared */
+        if ((pic && (!a || r->x0 - r->dx < 0 || r->y0 - r->dy < 0 || r->x1 - r->dx > a->w || r->y1 - r->dy > a->h)) ||
+            (!pic && r->mode != POQHD_REC_FILL))
+        {
+            for (int y = y0; y < y1; y++)
+            {
+                memset(st + y * W + x0, 2, max(x1 - x0, 0));
+
+                for (int x = x0; x < x1; x++)
+                    owner[y * W + x] = (short)i;
+            }
+
+            continue;
+        }
+
+        for (int y = y0; y < y1; y++)
+        {
+            const WORD* o = pic ? a->orig + (y - r->dy) * a->w - r->dx : NULL;
+            int row = y * W;
+
+            for (int x = x0; x < x1; x++)
+            {
+                WORD v;
+
+                if (r->mode == POQHD_REC_FILL)
+                {
+                    v = r->color;
+                }
+                else
+                {
+                    v = o[x];
+
+                    if (v == 0xF81F && r->mode != POQHD_REC_OPAQUE)
+                        continue;
+
+                    if (r->mode == POQHD_REC_HALF || r->mode == POQHD_REC_LEVEL)
+                    {
+                        if (st[row + x] != 1)
+                        {
+                            st[row + x] = 2;
+                            owner[row + x] = (short)i;
+                            continue;
+                        }
+
+                        v = r->mode == POQHD_REC_HALF ? gpu_half(v, px[row + x]) : gpu_level(v, px[row + x], r->param);
+                    }
+                }
+
+                px[row + x] = v;
+                st[row + x] = 1;
+                owner[row + x] = (short)i;
+            }
+        }
+    }
+
+    /* compare, square by square */
+    int ok = 0, undrawn = 0, other = 0, differ = 0;
+    int differ_mode[8] = { 0 };
+    int sample_x = -1, sample_y = -1;
+
+    for (int ty = 0; ty < th; ty++)
+    {
+        for (int tx = 0; tx < tw; tx++)
+        {
+            int why = 0;    /* 0 the same, 1 not drawn, 2 not redone, 3 differs */
+
+            for (int y = ty * GPU_SQUARE; y < min((ty + 1) * GPU_SQUARE, H) && why < 3; y++)
+            {
+                const DWORD* frame = (const DWORD*)(f->bits + y * f->pitch);
+
+                for (int x = tx * GPU_SQUARE; x < min((tx + 1) * GPU_SQUARE, W); x++)
+                {
+                    int p = y * W + x;
+
+                    if (st[p] != 1)
+                    {
+                        why = max(why, st[p] == 0 ? 1 : 2);
+                        continue;
+                    }
+
+                    DWORD d = frame[x];
+                    WORD c = (WORD)((((d >> 19) & 31) << 11) | (((d >> 10) & 63) << 5) | ((d >> 3) & 31));
+
+                    if (c != px[p])
+                    {
+                        why = 3;
+                        differ_mode[l->r[owner[p]].mode & 7]++;
+
+                        if (sample_x < 0)
+                        {
+                            sample_x = x;
+                            sample_y = y;
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            g_d3d11.gpu_tile[ty * tw + tx] = why == 0 ? 255 : 0;
+            ok += why == 0;
+            undrawn += why == 1;
+            other += why == 2;
+            differ += why == 3;
+        }
+    }
+
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+    {
+        for (int y = 0; y < th; y++)
+            memcpy((BYTE*)m.pData + y * m.RowPitch, g_d3d11.gpu_tile + y * tw, tw);
+
+        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0);
+        g_d3d11.gpu_on = ok > 0;
+    }
+
+    static DWORD last_log;
+    static int last_ok = -1;
+
+    if (GetTickCount() - last_log > 5000 && ok != last_ok)
+    {
+        last_log = GetTickCount();
+        last_ok = ok;
+        poqhd_log("gpu: %d records%s, %d of %d squares drawn (%d%%); not drawn %d, not redone %d, different %d "
+            "(keyed %d opaque %d half %d alpha %d level %d fill %d)\n",
+            l->n, l->overflow ? " (some lost)" : "", ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ,
+            differ_mode[0], differ_mode[1], differ_mode[2], differ_mode[3], differ_mode[4], differ_mode[5]);
+
+        if (sample_x >= 0)
+        {
+            const POQHD_ART_REC* r = &l->r[owner[sample_y * W + sample_x]];
+            POQHD_ART* a = poqhd_art(r->art);
+            DWORD d = *(const DWORD*)(f->bits + sample_y * f->pitch + sample_x * 4);
+
+            poqhd_log("gpu: first difference at %d,%d: frame %06X, redone %04X by record %d (picture %08X mode %d at %d,%d)\n",
+                sample_x, sample_y, (unsigned)(d & 0xFFFFFF), px[sample_y * W + sample_x], (int)owner[sample_y * W + sample_x],
+                a ? (unsigned)a->hash : 0, r->mode, r->dx, r->dy);
+        }
+    }
+}
+
+/* the original picture as a premultiplied texture */
+static D3D11TEX* d3d11_art_rgba(int art, POQHD_ART* a)
+{
+    D3D11TEX* t = &g_d3d11.art_rgba[art];
+
+    if (t->tex)
+        return t;
+
+    DWORD* rgba = d3d11_scratch((size_t)a->w * a->h);
+
+    if (!rgba || !d3d11_tex_alloc(t, a->w, a->h, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE))
+        return NULL;
+
+    for (int i = 0; i < a->w * a->h; i++)
+    {
+        WORD c = a->orig[i];
+
+        if (c == 0xF81F)
+        {
+            rgba[i] = 0;
+        }
+        else
+        {
+            DWORD r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+            rgba[i] = 0xFF000000 | (((b << 3) | (b >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((r << 3) | (r >> 2));
+        }
+    }
+
+    d3d11_upload(t, rgba, a->w * 4);
+    return t;
+}
+
+/* the records, at the screen's resolution, in the squares where they reproduce the frame */
+static void d3d11_draw_gpu()
+{
+    if (!g_d3d11.gpu_on || !g_d3d11.gpu_mask.srv)
+        return;
+
+    float vx = (float)g_ddraw.render.viewport.x, vy = (float)g_ddraw.render.viewport.y;
+    float kx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    float ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    float tint = g_poqhd.gpu_draw == 2 ? 16.0f : 0.0f;
+    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_d3d11.gpu_mask.srv);
+
+    for (int i = 0; i < l->n; i++)
+    {
+        const POQHD_ART_REC* r = &l->r[i];
+        float fx0 = max(r->x0, 0), fy0 = max(r->y0, 0), fx1 = min(r->x1, g_ddraw.width), fy1 = min(r->y1, g_ddraw.height);
+
+        if (fx1 <= fx0 || fy1 <= fy0)
+            continue;
+
+        if (r->mode == POQHD_REC_FILL)
+        {
+            float p0[4] = { ((r->color >> 11) & 31) / 31.0f, ((r->color >> 5) & 63) / 63.0f, (r->color & 31) / 31.0f, 0 };
+            float p1[4] = { 0, 0, 1, 2 + tint };
+
+            d3d11_quad(g_d3d11.gpu_mask.srv, g_d3d11.ps_rec, g_d3d11.linear,
+                vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
+            continue;
+        }
+
+        POQHD_ART* a = poqhd_art(r->art);
+
+        if (!a || (r->mode != POQHD_REC_KEYED && r->mode != POQHD_REC_OPAQUE && r->mode != POQHD_REC_HALF && r->mode != POQHD_REC_LEVEL))
+            continue;
+
+        D3D11TEX* t = NULL;
+        float kind = r->mode == POQHD_REC_OPAQUE ? 1 : 0;
+        float u0 = 0, us = 1;
+
+        if (a->state == POQHD_ART_DECODED)
+        {
+            t = &g_d3d11.art_hd[r->art];
+
+            if (!t->tex)
+            {
+                if (!d3d11_tex_alloc(t, a->hd_w, a->hd_h, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE))
+                    continue;
+
+                d3d11_upload(t, a->hd, a->hd_w * 4);
+            }
+
+            kind += 4;
+            u0 = a->u0;
+            us = a->us;
+        }
+        else
+        {
+            t = d3d11_art_rgba(r->art, a);
+
+            if (!t)
+                continue;
+
+            kind += 8;
+        }
+
+        float alpha = r->mode == POQHD_REC_HALF ? 0.5f : r->mode == POQHD_REC_LEVEL ? r->param / 16.0f : 1.0f;
+        float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
+        float p1[4] = { u0, us, alpha, kind + tint };
+
+        g_d3d11.qp2[0] = (float)t->w;
+        g_d3d11.qp2[1] = (float)t->h;
+        d3d11_quad(t->srv, g_d3d11.ps_rec, g_d3d11.linear,
+            vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
+    }
+
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
+}
+
 /* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
 static BOOL d3d11_upload_frame(const FRAMESRC* f)
 {
@@ -1069,6 +1469,7 @@ static BOOL d3d11_upload_frame(const FRAMESRC* f)
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0);
 
     d3d11_hdart_frame(f);
+    d3d11_gpu_frame(f);
 
     /* GPU light input, when the frame copy produced one */
     g_d3d11.gl_on = FALSE;
@@ -1216,7 +1617,7 @@ static void d3d11_draw_hdart()
         }
 
         float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
-        float p1[4] = { a->u0, a->us, sides ? 1.0f : 0.0f, 0 };
+        float p1[4] = { a->u0, a->us, sides ? 1.0f : 0.0f, g_d3d11.gpu_on ? 1.0f : 0.0f };
         ID3D11ShaderResourceView* views[2] = { o->srv, h->srv };
 
         ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 3, 2, views);
@@ -1811,6 +2212,7 @@ DWORD WINAPI d3d11_render_main(void)
                 d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
 
             d3d11_draw_frame(world);
+            d3d11_draw_gpu();
             d3d11_draw_hdart();
             d3d11_draw_weather();
             d3d11_draw_text();
