@@ -3,6 +3,10 @@
 
 #include <windows.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* in-game picture shape */
 #define POQHD_MAX_WIDTH 3200          /* widest in-game picture the game handles (by hand in ddraw.ini) */
 #define POQHD_MENU_MAX_WIDTH 1920     /* F11 menu and automatic: up to 1920x1080 / 1920x1200 */
@@ -339,5 +343,9 @@ BOOL poqhd_menu_is_open();
 void poqhd_menu_refresh();
 POQHD_IMAGE* poqhd_menu_image(float scale);
 POQHD_IMAGE* poqhd_fps_image(BOOL game_frame, float scale);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

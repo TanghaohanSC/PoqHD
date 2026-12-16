@@ -38,8 +38,9 @@ if (-not (Test-Path $shaders_h) -or (Get-Item $shaders_h).LastWriteTime -lt (Get
     if ($LASTEXITCODE -ne 0) { throw 'shader compile failed' }
 }
 $cflags += "-I$obj"
-$cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++17', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
+$cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++20', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
 if ($Dev) { $cxxflags += '-DPOQHD_DEV' }
+$cxxflags += "-I$obj"
 foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
     $o = "$obj\$($c.BaseName).o"
     $objs += $o

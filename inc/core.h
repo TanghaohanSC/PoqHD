@@ -14,6 +14,10 @@
 #include <windows.h>
 #include "ddraw.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define FILTER_NEAREST 0
 #define FILTER_LINEAR 1
 #define FILTER_CUBIC 2
@@ -162,5 +166,9 @@ void blt_clean(BYTE* dst, int dst_x, int dst_y, int width, int height, int dst_p
     const BYTE* src, int src_x, int src_y, int src_pitch, int bpp);
 void blt_rgb565_to_rgba8888(DWORD* dst, int dst_x, int dst_y, int width, int height, int dst_pitch,
     const WORD* src, int src_x, int src_y, int src_pitch);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
