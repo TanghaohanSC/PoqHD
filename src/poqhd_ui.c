@@ -616,7 +616,14 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
 
     g_tip_blit_count = 0;
     g_in_tips = TRUE;
+
+    /* GPU drawing: what the tooltips draw is their records, not the screen's */
+    if (poqhd_gpu_draw())
+        poqhd_hdart_divert(dbuf);
+
     int ret = g_tips_paint_orig(self, edx, dst, pass);
+    POQHD_ART_LIST* tip_recs = poqhd_gpu_draw() ? poqhd_hdart_divert_end() : NULL;
+
     g_in_tips = FALSE;
 
     g_tip_owner_count = 0;
@@ -708,6 +715,7 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
         }
 
         poqhd_ui_anchor(l, sw, sh);
+        l->recs = poqhd_hdart_list_part(tip_recs, l->x, l->y, l->w, l->h);
 
         int glyphs = poqhd_text_take(
             dbuf, l->x, l->y, l->w, l->h, l->pixels, l->w, seq ? seq : 1, g_glyph_buf, MAX_GLYPHS);
@@ -744,6 +752,7 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
 
     free(stack);
     free(grid);
+    free(tip_recs);
     poqhd_dbuf_release(dbuf);
 
     return ret;

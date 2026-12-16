@@ -1144,10 +1144,15 @@ static int g_rec_flip;      /* the next records' flip */
 static int g_rec_ch, g_rec_ink0, g_rec_ink1, g_rec_cell;    /* the next records' glyph */
 static int g_glyph_ch, g_glyph_cell;    /* CFontBuffer::Paint under way (game thread) */
 static int g_paint_flip;    /* the paint being followed is mirrored (InversePaint) */
+static POQHD_ART_LIST** g_divert_from;  /* records for this list go to g_diverted (poqhd_hdart_divert) */
+static POQHD_ART_LIST* g_diverted;
 
 static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
     InterlockedIncrement(&g_rec_added);
+
+    if (g_divert_from && lp == g_divert_from)
+        lp = &g_diverted;
     hdart_rect_and(&r, 0, 0, w, h);
 
     if (r.right <= r.left || r.bottom <= r.top)
@@ -2367,6 +2372,64 @@ POQHD_ART_LIST* poqhd_hdart_buffer_records(BYTE* buf)
     }
 
     LeaveCriticalSection(&g_cs);
+    return c;
+}
+
+void poqhd_hdart_divert(BYTE* buf)
+{
+    int w, h;
+    RECT clip;
+
+    free(g_diverted);
+    g_diverted = NULL;
+    g_divert_from = buf ? hdart_dst(buf, &w, &h, &clip) : NULL;
+}
+
+POQHD_ART_LIST* poqhd_hdart_divert_end()
+{
+    POQHD_ART_LIST* l = g_diverted;
+
+    g_divert_from = NULL;
+    g_diverted = NULL;
+    return l;
+}
+
+POQHD_ART_LIST* poqhd_hdart_list_part(const POQHD_ART_LIST* l, int x, int y, int w, int h)
+{
+    if (!l || !l->n)
+        return NULL;
+
+    POQHD_ART_LIST* c = malloc(offsetof(POQHD_ART_LIST, r) + (size_t)l->n * sizeof(POQHD_ART_REC));
+
+    if (!c)
+        return NULL;
+
+    memcpy(c, l, offsetof(POQHD_ART_LIST, r));
+    c->n = 0;
+
+    for (int i = 0; i < l->n; i++)
+    {
+        POQHD_ART_REC r = l->r[i];
+        int x0 = max(r.x0, x), y0 = max(r.y0, y), x1 = min(r.x1, x + w), y1 = min(r.y1, y + h);
+
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+
+        r.x0 = (short)(x0 - x);
+        r.y0 = (short)(y0 - y);
+        r.x1 = (short)(x1 - x);
+        r.y1 = (short)(y1 - y);
+        r.dx = (short)(r.dx - x);
+        r.dy = (short)(r.dy - y);
+        c->r[c->n++] = r;
+    }
+
+    if (!c->n)
+    {
+        free(c);
+        return NULL;
+    }
+
     return c;
 }
 

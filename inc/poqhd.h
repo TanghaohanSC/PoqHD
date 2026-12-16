@@ -232,6 +232,11 @@ void* poqhd_hdart_xbmp_hook();
 void poqhd_art_hd_want(int art);    /* a pack picture's redrawn version read in the background */
 void poqhd_art_hd_drop(int art);    /* its pixels let go (uploaded) */
 struct POQHD_ART_LIST* poqhd_hdart_buffer_records(BYTE* buf);    /* a copy of a buffer's records (malloc), NULL: none */
+/* records the game adds to buf's list until poqhd_hdart_divert_end go to a list of their own (game thread) */
+void poqhd_hdart_divert(BYTE* buf);
+struct POQHD_ART_LIST* poqhd_hdart_divert_end();    /* that list (the caller frees it), NULL: none */
+/* the records of l within (x, y, w, h), moved to start there (malloc), NULL: none */
+struct POQHD_ART_LIST* poqhd_hdart_list_part(const struct POQHD_ART_LIST* l, int x, int y, int w, int h);
 void poqhd_hdart_glyph(int ch, int cell);    /* the paints until the next call draw this character of the font (0: none) */
 void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv);
 
