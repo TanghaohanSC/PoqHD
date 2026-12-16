@@ -201,8 +201,10 @@ static void poqhd_layer_free(POQHD_UI_LAYER* l)
 {
     free(l->pixels);
     free(l->glyphs);
+    free(l->recs);
     l->pixels = NULL;
     l->glyphs = NULL;
+    l->recs = NULL;
 }
 
 /* copies glyphs and hashes pixels + glyphs into the layer's serial */
@@ -352,6 +354,9 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
 
         poqhd_dbuf_release(dbuf);
         poqhd_ui_anchor(l, g_ddraw.width, g_ddraw.height);
+
+        if (poqhd_gpu_draw())
+            l->recs = poqhd_hdart_buffer_records(dbuf);
 
         int glyphs = poqhd_text_take(dbuf, 0, 0, l->w, l->h, l->pixels, l->w, 0, g_glyph_buf, MAX_GLYPHS);
 

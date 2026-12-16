@@ -850,9 +850,94 @@ static void census_init(HMODULE gfx)
 
     poqhd_log("dev: draw census on, %d functions\n", g_census_n);
 }
+/* the game's Sleep calls (more than 20 in 10 seconds), by caller: time it waits on purpose */
+typedef void(WINAPI* SLEEPPROC)(DWORD);
+
+#define SLEEPS_MAX 64
+
+static SLEEPPROC g_sleep;
+static CRITICAL_SECTION g_sleeps_cs;
+static struct { void* from; LONG count; LONGLONG ms; DWORD last; } g_sleeps[SLEEPS_MAX];
+static int g_sleeps_n;
+
+static void WINAPI dev_sleep(DWORD ms)
+{
+    void* from = __builtin_return_address(0);
+
+    EnterCriticalSection(&g_sleeps_cs);
+
+    int i = 0;
+
+    while (i < g_sleeps_n && g_sleeps[i].from != from)
+        i++;
+
+    if (i == g_sleeps_n && g_sleeps_n < SLEEPS_MAX)
+    {
+        g_sleeps[i].from = from;
+        g_sleeps_n++;
+    }
+
+    if (i < g_sleeps_n)
+    {
+        g_sleeps[i].count++;
+        g_sleeps[i].ms += ms;
+        g_sleeps[i].last = ms;
+    }
+
+    LeaveCriticalSection(&g_sleeps_cs);
+    g_sleep(ms);
+}
+
+static DWORD WINAPI sleeps_thread(void* p)
+{
+    BYTE* exe = (BYTE*)GetModuleHandleA(NULL);
+
+    for (;;)
+    {
+        g_sleep(10000);
+        EnterCriticalSection(&g_sleeps_cs);
+
+        for (int i = 0; i < g_sleeps_n; i++)
+        {
+            if (g_sleeps[i].count > 20)
+                poqhd_log("dev: %ld Sleep calls from POQ.exe+%X in 10 s, %lld ms in all (last %lu ms)\n",
+                    g_sleeps[i].count, (unsigned)((BYTE*)g_sleeps[i].from - exe), g_sleeps[i].ms, g_sleeps[i].last);
+
+            g_sleeps[i].count = 0;
+            g_sleeps[i].ms = 0;
+        }
+
+        LeaveCriticalSection(&g_sleeps_cs);
+    }
+
+    return 0;
+}
+
+static void sleeps_init()
+{
+    void* fn = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
+
+    InitializeCriticalSection(&g_sleeps_cs);
+    g_sleep = (SLEEPPROC)fn;
+
+    if (fn && dev_patch_import((BYTE*)GetModuleHandleA(NULL), fn, (void*)dev_sleep))
+    {
+        HANDLE t = CreateThread(NULL, 0, sleeps_thread, NULL, 0, NULL);
+
+        if (t)
+            CloseHandle(t);
+    }
+    else
+    {
+        poqhd_log("dev: Sleep not imported by the game\n");
+    }
+}
+
 void poqhd_dev_init()
 {
     HMODULE gfx = GetModuleHandleA("Gfx3D.dll");
+
+    sleeps_init();
 
     if (!gfx)
         return;

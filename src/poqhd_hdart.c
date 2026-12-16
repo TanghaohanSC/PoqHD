@@ -26,6 +26,7 @@
  * shown as before. Drawing the records does not need them to be complete: what
  * is not recorded (text, pixels written directly) shows up as a difference.
  */
+#include <stddef.h>
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -1232,6 +1233,25 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
             if (n.x0 == 0 && n.y0 == 0 && n.x1 == w && n.y1 == h)
                 l->overflow = FALSE;
         }
+        else if (base == POQHD_REC_OTHER)
+        {
+            /*
+             * Drawn in an unknown way: older such records within it say nothing
+             * more (it is after them, where they are not covered it is not either)
+             */
+            for (int i = 0; i < l->n; i++)
+            {
+                POQHD_ART_REC* o = &l->r[i];
+
+                if ((o->mode & ~POQHD_REC_LIT) == POQHD_REC_OTHER &&
+                    o->x0 >= n.x0 && o->y0 >= n.y0 && o->x1 <= n.x1 && o->y1 <= n.y1)
+                {
+                    memmove(o, o + 1, (l->n - i - 1) * sizeof(*o));
+                    l->n--;
+                    i--;
+                }
+            }
+        }
     }
     else
     {
@@ -1253,8 +1273,18 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
         }
     }
 
-    if (l->n == POQHD_MAX_ART_REC && g_gpu)
+    /*
+     * Full: the records no longer seen go. A prune goes over every pixel of
+     * the buffer; when it freed little (everything is still seen) it is not
+     * tried again before as many records were added, not at every record.
+     */
+    if (l->n == POQHD_MAX_ART_REC && g_gpu && l->prune_wait-- <= 0)
+    {
         hdart_list_prune(l, w, h);
+
+        if (l->n > POQHD_MAX_ART_REC - POQHD_MAX_ART_REC / 8)
+            l->prune_wait = POQHD_MAX_ART_REC / 8;
+    }
 
     if (l->n == POQHD_MAX_ART_REC)
     {
@@ -2319,6 +2349,25 @@ static void hdart_vtbl_wrap(HMODULE gfx, const char* name, BOOL dbuf, int extra,
         o->orig[slot / 4] = v[slot / 4];
         hdart_vtbl_patch(v, slot / 4, last ? extra_wrap : g_vwrap[i].wrap);
     }
+}
+
+POQHD_ART_LIST* poqhd_hdart_buffer_records(BYTE* buf)
+{
+    EnterCriticalSection(&g_cs);
+
+    POQHD_ART_LIST** lp = hdart_buffer_list(buf, FALSE);
+    POQHD_ART_LIST* c = NULL;
+
+    if (lp && *lp)
+    {
+        size_t size = offsetof(POQHD_ART_LIST, r) + (size_t)(*lp)->n * sizeof(POQHD_ART_REC);
+
+        if ((c = malloc(size)))
+            memcpy(c, *lp, size);
+    }
+
+    LeaveCriticalSection(&g_cs);
+    return c;
 }
 
 void poqhd_hdart_glyph(int ch, int cell)

@@ -180,6 +180,11 @@ typedef struct
     ID3D11BlendState* blend_none;   /* no colour written */
     ID3D11PixelShader* ps_cover;    /* the cover depth's records */
     D3D11TEX glyph_tex;             /* vector glyphs of the game's font (coverage), at the screen's resolution */
+    D3D11TEX ui_mask[MAX_LAYERS];   /* a UI window's squares drawn from its records */
+    BYTE* ui_tile;                  /* a UI window's squares, as gpu_tile, gpu_min (one window at a time) */
+    short* ui_min;
+    int ui_squares;
+    ID3D11PixelShader* ps_layer;    /* a UI window's picture where it is not drawn from its records */
     BOOL depth_on;                  /* this frame's records are depth tested */
 
     /* weather particles */
@@ -439,6 +444,8 @@ static const char SHADERS_HLSL[] =
     /* the frame squares GPU drawing draws (16 frame pixels each) */
     "Texture2D t6 : register(t6);\n"
     "bool gpu_square(float2 fp) { return t6.Load(int3(int2(floor(fp / 16)), 0)).r > 0.5; }\n"
+    /* a UI window's picture (p1.xy its size) in the squares not drawn from its records */
+    "float4 ps_layer(VO i) : SV_Target { if (gpu_square(i.uv * p1.xy)) discard; return t0.Sample(s0, i.uv); }\n"
     "\n"
     /*
      * Catmull-Rom in 5 bilinear taps (the 9 tap form without its corners,
@@ -903,8 +910,8 @@ static BOOL d3d11_create_shaders()
         return FALSE;
     }
 
-    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid", "ps_hdart", "ps_rec" };
-    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid, &g_d3d11.ps_hdart, &g_d3d11.ps_rec };
+    static const char* ps_entries[] = { "ps_copy", "ps_world", "ps_ambient", "ps_light", "ps_solid", "ps_hdart", "ps_rec", "ps_layer" };
+    ID3D11PixelShader** ps[] = { &g_d3d11.ps_copy, &g_d3d11.ps_world, &g_d3d11.ps_ambient, &g_d3d11.ps_light, &g_d3d11.ps_solid, &g_d3d11.ps_hdart, &g_d3d11.ps_rec, &g_d3d11.ps_layer };
     D3DBLOB* code = NULL;
     BOOL ok = TRUE;
 
@@ -958,7 +965,7 @@ static BOOL d3d11_create_shaders()
         code->lpVtbl->Release(code);
     }
 
-    for (int i = 0; ok && i < 7; i++)
+    for (int i = 0; ok && i < (int)(sizeof(ps_entries) / sizeof(ps_entries[0])); i++)
     {
         code = NULL;
 
@@ -1361,6 +1368,15 @@ BOOL d3d11_release()
 
     d3d11_tex_free(&g_d3d11.gpu_mask);
     d3d11_tex_free(&g_d3d11.glyph_tex);
+
+    for (int i = 0; i < MAX_LAYERS; i++)
+        d3d11_tex_free(&g_d3d11.ui_mask[i]);
+
+    free(g_d3d11.ui_tile);
+    free(g_d3d11.ui_min);
+    g_d3d11.ui_tile = NULL;
+    g_d3d11.ui_min = NULL;
+    g_d3d11.ui_squares = 0;
     g_d3d11.gpu_on = FALSE;
 
     g_d3d11.hd_list.n = 0;
@@ -1388,6 +1404,7 @@ BOOL d3d11_release()
     SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend);
     SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend_mul);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_solid);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_layer);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_hdart);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_rec);
     SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_rec);
@@ -1829,12 +1846,50 @@ static BOOL d3d11_art_solid(const BYTE* o, POQHD_ART* a, int dx, int dy, int x0,
  * last record covering all of it (gpu_min): what is before it is not drawn
  * there, and does not count. Returns how many squares are drawn.
  */
-static int d3d11_gpu_classify(const POQHD_ART_LIST* l, int tw, int th)
+/*
+ * What records are drawn into: the frame, or a UI window (its buffer's
+ * records, drawn scaled to where the window is shown). Its size, its squares
+ * (tile: 255 drawn from the records; low: the first record not covered) and
+ * their mask texture, and view pixels -> back buffer pixels.
+ */
+typedef struct
 {
-    BYTE* t = g_d3d11.gpu_tile;
-    short* low = g_d3d11.gpu_min;
+    const POQHD_ART_LIST* l;
+    int W, H, tw, th;
+    BYTE* tile;
+    short* low;
+    ID3D11ShaderResourceView* mask;
+    float kx, ky, vx, vy;
+    BOOL layer;                 /* a UI window: its key colour is see-through */
+} RECVIEW;
+
+static RECVIEW g_view;
+
+static void d3d11_view_frame()
+{
+    memset(&g_view, 0, sizeof(g_view));
+    g_view.l = &g_d3d11.hd_list;
+    g_view.W = g_ddraw.width;
+    g_view.H = g_ddraw.height;
+    g_view.tw = (g_view.W + GPU_SQUARE - 1) / GPU_SQUARE;
+    g_view.th = (g_view.H + GPU_SQUARE - 1) / GPU_SQUARE;
+    g_view.tile = g_d3d11.gpu_tile;
+    g_view.low = g_d3d11.gpu_min;
+    g_view.mask = g_d3d11.gpu_mask.srv;
+    g_view.kx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    g_view.ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    g_view.vx = (float)g_ddraw.render.viewport.x;
+    g_view.vy = (float)g_ddraw.render.viewport.y;
+}
+
+static int d3d11_gpu_classify()
+{
+    const POQHD_ART_LIST* l = g_view.l;
+    int tw = g_view.tw, th = g_view.th;
+    BYTE* t = g_view.tile;
+    short* low = g_view.low;
     BOOL grid = poqhd_light_grid(l->grid) != NULL;
-    int W = g_ddraw.width, H = g_ddraw.height;
+    int W = g_view.W, H = g_view.H;
 
     memset(t, l->overflow ? 0 : 255, (size_t)tw * th);
 
@@ -1954,7 +2009,10 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     }
 
     const POQHD_ART_LIST* l = &g_d3d11.hd_list;
-    int drawn = d3d11_gpu_classify(l, tw, th);
+
+    d3d11_view_frame();
+
+    int drawn = d3d11_gpu_classify();
     D3D11_MAPPED_SUBRESOURCE m;
 
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -2384,7 +2442,7 @@ static void d3d11_batch_constants(D3D11CONSTANTS* c);
  */
 static BOOL d3d11_depth_cover()
 {
-    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+    const POQHD_ART_LIST* l = g_view.l;
 
     if (!g_d3d11.ps_cover || !g_d3d11.ds_write || !g_d3d11.ds_test || !g_d3d11.ds_off || !g_d3d11.blend_none)
         return FALSE;
@@ -2435,7 +2493,7 @@ static BOOL d3d11_depth_cover()
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 7, 1, &g_d3d11.atlas_srv);
     ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    int tw = (g_ddraw.width + GPU_SQUARE - 1) / GPU_SQUARE;
+    int tw = g_view.tw;
 
     for (int i = 0; i <= l->n; i++)
     {
@@ -2443,7 +2501,7 @@ static BOOL d3d11_depth_cover()
         {
             const POQHD_ART_REC* r = &l->r[i];
             int base = r->mode & ~POQHD_REC_LIT;
-            int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, g_ddraw.width), y1 = min(r->y1, g_ddraw.height);
+            int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, g_view.W), y1 = min(r->y1, g_view.H);
             POQHD_ART* a = base == POQHD_REC_FILL ? NULL : poqhd_art(r->art);
             ATLAS_LOC loc = { 0 };
 
@@ -2468,7 +2526,7 @@ static BOOL d3d11_depth_cover()
             {
                 for (int sx = x0 / GPU_SQUARE; sx <= (x1 - 1) / GPU_SQUARE; sx++)
                 {
-#define SHOWN(c) (g_d3d11.gpu_tile[sy * tw + (c)] == 255 && i >= g_d3d11.gpu_min[sy * tw + (c)])
+#define SHOWN(c) (g_view.tile[sy * tw + (c)] == 255 && i >= g_view.low[sy * tw + (c)])
                     if (!SHOWN(sx))
                         continue;
 
@@ -2677,7 +2735,6 @@ static struct
     GLYPHLOC e[GLYPH_SLOTS];
     int n, x, y, row_h;
     BOOL full;
-    int ky;                 /* the screen's scale it is for */
 } g_glyphs;
 
 static void d3d11_glyphs_reset()
@@ -2753,10 +2810,9 @@ static const GLYPHLOC* d3d11_glyph_get(WCHAR ch, int cell_px)
  * centred on the bitmap's, latin glyphs no wider than the bitmap's ink, on
  * whole screen pixels. FALSE: drawn as its bitmap.
  */
-static BOOL d3d11_glyph_rec(const POQHD_ART_REC* r, float* rec, float* f)
+static BOOL d3d11_glyph_rec(const POQHD_ART_REC* r, const POQHD_ART* a, float* rec, float* f)
 {
-    float kx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
-    float ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    float kx = g_view.kx, ky = g_view.ky;
     int cell_px = (int)(r->cell * ky + 0.5f);
     const GLYPHLOC* g = g_d3d11.glyph_tex.srv && cell_px > 0 ? d3d11_glyph_get(r->ch, cell_px) : NULL;
 
@@ -2769,7 +2825,9 @@ static BOOL d3d11_glyph_rec(const POQHD_ART_REC* r, float* rec, float* f)
     if (r->ch < 0x2E80 && w > max_w && max_w > 0)
         w = max_w;
 
-    float left = floorf(centre * kx - w / 2.0f + 0.5f), top = floorf(r->dy * ky + 0.5f) + g->oy;
+    /* on whole back buffer pixels (a window's place is not) */
+    float left = floorf(g_view.vx + centre * kx - w / 2.0f + 0.5f) - g_view.vx;
+    float top = floorf(g_view.vy + r->dy * ky + 0.5f) + g->oy - g_view.vy;
 
     rec[4] = left / kx;
     rec[5] = top / ky;
@@ -2782,11 +2840,21 @@ static BOOL d3d11_glyph_rec(const POQHD_ART_REC* r, float* rec, float* f)
     rec[13] = 256 + ((int)rec[13] & 16);
     rec[15] = r->color;
 
-    /* within the cell as clipped, a pixel around it */
-    f[0] = max(rec[4], max(r->x0 - 1.0f, 0.0f));
-    f[1] = max(rec[5], max(r->y0 - 1.0f, 0.0f));
-    f[2] = min(rec[4] + rec[6], min(r->x1 + 1.0f, (float)g_ddraw.width));
-    f[3] = min(rec[5] + rec[7], min(r->y1 + 1.0f, (float)g_ddraw.height));
+    /*
+     * Clipped where the game hid part of the bitmap: across where its clip
+     * cuts into the ink (text is clipped to its line's width, right at the
+     * ink: not a cut), up and down where it cuts the cell (a list scrolled).
+     */
+    f[0] = max(rec[4], 0.0f);
+    f[1] = max(rec[5], 0.0f);
+    f[2] = min(rec[4] + rec[6], (float)g_view.W);
+    f[3] = min(rec[5] + rec[7], (float)g_view.H);
+
+    if (r->x0 > r->dx + r->ink0) f[0] = max(f[0], (float)r->x0);
+    if (r->x1 < r->dx + r->ink1 + 1) f[2] = min(f[2], (float)r->x1);
+    if (r->y0 > r->dy) f[1] = max(f[1], (float)r->y0);
+    if (r->y1 < r->dy + a->h) f[3] = min(f[3], (float)r->y1);
+
     return TRUE;
 }
 
@@ -2794,14 +2862,14 @@ static BOOL d3d11_glyph_rec(const POQHD_ART_REC* r, float* rec, float* f)
 static void d3d11_batch_constants(D3D11CONSTANTS* c)
 {
     memset(c, 0, sizeof(*c));
-    c->dst[0] = (float)g_ddraw.render.viewport.width / g_ddraw.width;
-    c->dst[1] = (float)g_ddraw.render.viewport.height / g_ddraw.height;
-    c->dst[2] = (float)g_ddraw.render.viewport.x;
-    c->dst[3] = (float)g_ddraw.render.viewport.y;
+    c->dst[0] = g_view.kx;
+    c->dst[1] = g_view.ky;
+    c->dst[2] = g_view.vx;
+    c->dst[3] = g_view.vy;
     c->p0[0] = (float)g_d3d11.bb_w;
     c->p0[1] = (float)g_d3d11.bb_h;
-    c->p2[2] = (float)g_ddraw.width;
-    c->p2[3] = (float)g_ddraw.height;
+    c->p2[2] = (float)g_view.W;
+    c->p2[3] = (float)g_view.H;
 }
 
 /* draws the records gathered so far in one draw */
@@ -2887,22 +2955,18 @@ static float d3d11_rec_light(const POQHD_ART_REC* r)
         r->light * 16384.0f + min(max(r->lv, 0), 16383) : 0;
 }
 
-static void d3d11_draw_gpu()
+/* the records of the view, in its squares drawn from them */
+static void d3d11_draw_records()
 {
-    if (!g_d3d11.gpu_on || !g_d3d11.gpu_mask.srv)
-        return;
-
-    float vx = (float)g_ddraw.render.viewport.x, vy = (float)g_ddraw.render.viewport.y;
-    float kx = (float)g_ddraw.render.viewport.width / g_ddraw.width;
-    float ky = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    float vx = g_view.vx, vy = g_view.vy, kx = g_view.kx, ky = g_view.ky;
     float tint = g_poqhd.gpu_draw == 2 ? 16.0f : 0.0f;
-    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+    const POQHD_ART_LIST* l = g_view.l;
     BOOL batch = d3d11_batch_init();
     int n = 0;
     BOOL retried = FALSE;
 
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
-    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_d3d11.gpu_mask.srv);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &g_view.mask);
 
     /* the light grid of the frame for the records that carry their light */
     ID3D11DeviceContext_PSSetConstantBuffers(g_d3d11.ctx, 1, 1, &g_d3d11.cb_k);
@@ -2911,17 +2975,10 @@ static void d3d11_draw_gpu()
     if (g_d3d11.grid_on)
         ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 11, 1, &g_d3d11.grid_tex.srv);
 
-    /* the font's glyphs: at the screen's resolution (it starts over when that changes, or it filled up) */
-    int cell_ky = g_ddraw.render.viewport.height * 1024 / max(g_ddraw.height, 1);
-
-    if (!g_d3d11.glyph_tex.tex && d3d11_tex_alloc(&g_d3d11.glyph_tex, GLYPH_TEX, GLYPH_TEX, DXGI_FORMAT_R8_UNORM, FALSE))
+    /* the font's glyphs (by their size on screen); when it filled up it starts over */
+    if ((!g_d3d11.glyph_tex.tex && d3d11_tex_alloc(&g_d3d11.glyph_tex, GLYPH_TEX, GLYPH_TEX, DXGI_FORMAT_R8_UNORM, FALSE)) ||
+        g_glyphs.full)
         d3d11_glyphs_reset();
-
-    if (g_glyphs.full || g_glyphs.ky != cell_ky)
-    {
-        d3d11_glyphs_reset();
-        g_glyphs.ky = cell_ky;
-    }
 
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 12, 1, &g_d3d11.glyph_tex.srv);
 
@@ -2948,6 +3005,10 @@ static void d3d11_draw_gpu()
         int base = r->mode & ~POQHD_REC_LIT;
         float lit = (r->mode & POQHD_REC_LIT) ? 32.0f : 0.0f;
         POQHD_ART* a = base == POQHD_REC_FILL ? NULL : poqhd_art(r->art);
+
+        /* a UI window cleared to its key colour: see-through there (it covers what was before) */
+        if (g_view.layer && base == POQHD_REC_FILL && r->color == 0xF81F)
+            continue;
 
         if (base != POQHD_REC_FILL && (!a || (base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE && base != POQHD_REC_HALF &&
             base != POQHD_REC_LEVEL && base != POQHD_REC_ALPHA)))
@@ -3017,7 +3078,7 @@ static void d3d11_draw_gpu()
             float gf[4];
 
             /* a glyph of the game's font: vector text */
-            if (r->ch && d3d11_glyph_rec(r, rec, gf))
+            if (r->ch && a && d3d11_glyph_rec(r, a, rec, gf))
             {
                 fx0 = gf[0];
                 fy0 = gf[1];
@@ -3029,7 +3090,7 @@ static void d3d11_draw_gpu()
                     continue;
             }
 
-            int tw = (g_ddraw.width + GPU_SQUARE - 1) / GPU_SQUARE;
+            int tw = g_view.tw;
             int sx0 = (int)fx0 / GPU_SQUARE, sx1 = ((int)fx1 - 1) / GPU_SQUARE;
             int sy0 = (int)fy0 / GPU_SQUARE, sy1 = ((int)fy1 - 1) / GPU_SQUARE;
 
@@ -3039,7 +3100,7 @@ static void d3d11_draw_gpu()
                 {
                     int s = sy * tw + sx;
 
-#define SHOWN(c) (g_d3d11.gpu_tile[sy * tw + (c)] == 255 && i >= g_d3d11.gpu_min[sy * tw + (c)] && \
+#define SHOWN(c) (g_view.tile[sy * tw + (c)] == 255 && i >= g_view.low[sy * tw + (c)] && \
     (!occ || d3d11_art_shows(occ, a, r->dx, r->dy, (c) * GPU_SQUARE, sy * GPU_SQUARE, ((c) + 1) * GPU_SQUARE, (sy + 1) * GPU_SQUARE)))
 
                     if (!SHOWN(sx))
@@ -3076,15 +3137,15 @@ static void d3d11_draw_gpu()
 
     alone:
         d3d11_batch_flush(&n);
-        g_d3d11.qp2[2] = (float)g_ddraw.width;
-        g_d3d11.qp2[3] = (float)g_ddraw.height;
+        g_d3d11.qp2[2] = (float)g_view.W;
+        g_d3d11.qp2[3] = (float)g_view.H;
 
         if (!a)
         {
             float p0[4] = { ((r->color >> 11) & 31) / 31.0f, ((r->color >> 5) & 63) / 63.0f, (r->color & 31) / 31.0f, 0 };
             float p1[4] = { 0, 0, 1, 2 + tint + lit };
 
-            d3d11_quad(g_d3d11.gpu_mask.srv, g_d3d11.ps_rec, g_d3d11.linear,
+            d3d11_quad(g_view.mask, g_d3d11.ps_rec, g_d3d11.linear,
                 vx + fx0 * kx, vy + fy0 * ky, vx + fx1 * kx, vy + fy1 * ky, fx0, fy0, fx1, fy1, p0, p1);
             continue;
         }
@@ -3148,6 +3209,121 @@ static void d3d11_draw_gpu()
 
     g_d3d11.depth_on = FALSE;
 }
+
+static void d3d11_draw_gpu()
+{
+    if (!g_d3d11.gpu_on || !g_d3d11.gpu_mask.srv)
+        return;
+
+    d3d11_view_frame();
+    d3d11_draw_records();
+}
+
+/*
+ * A UI window from its buffer's records, scaled into (x0, y0)-(x1, y1) on
+ * the back buffer, in the squares where they make its picture. Returns the
+ * squares drawn: 0 none, 1 some (the mask is bound, for its picture in the
+ * others), 2 all.
+ */
+#ifdef POQHD_DEV
+/* how a window was drawn, when that changes (by window) */
+static void d3d11_ui_note(POQHD_UI_LAYER* l, int drawn, int squares)
+{
+    static struct { void* key; int drawn; } seen[MAX_LAYERS];
+
+    for (int i = 0; i < MAX_LAYERS; i++)
+    {
+        if (seen[i].key == l->key || !seen[i].key)
+        {
+            if (seen[i].key == l->key && seen[i].drawn == drawn)
+                return;
+
+            seen[i].key = l->key;
+            seen[i].drawn = drawn;
+            break;
+        }
+    }
+
+    poqhd_log("ui: a %dx%d window, %d of %d squares drawn from its %d records%s\n", l->w, l->h, drawn, squares,
+        l->recs ? l->recs->n : 0, l->recs && l->recs->overflow ? " (records lost)" : "");
+}
+#endif
+
+static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0, float x1, float y1)
+{
+#ifdef POQHD_DEV
+    if (!l->recs || !l->recs->n)
+        d3d11_ui_note(l, 0, 0);
+#endif
+
+    if (!l->recs || !l->recs->n || !g_d3d11.ps_rec || !g_d3d11.ps_layer || l->w <= 0 || l->h <= 0)
+        return 0;
+
+    int tw = (l->w + GPU_SQUARE - 1) / GPU_SQUARE, th = (l->h + GPU_SQUARE - 1) / GPU_SQUARE;
+
+    if (g_d3d11.ui_squares < tw * th)
+    {
+        free(g_d3d11.ui_tile);
+        free(g_d3d11.ui_min);
+        g_d3d11.ui_tile = malloc((size_t)tw * th);
+        g_d3d11.ui_min = malloc((size_t)tw * th * sizeof(short));
+        g_d3d11.ui_squares = g_d3d11.ui_tile && g_d3d11.ui_min ? tw * th : 0;
+
+        if (!g_d3d11.ui_squares)
+            return 0;
+    }
+
+    D3D11TEX* mask = &g_d3d11.ui_mask[slot];
+
+    if (mask->tex && (mask->w != tw || mask->h != th))
+        d3d11_tex_free(mask);
+
+    if (!d3d11_tex_alloc(mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
+        return 0;
+
+    memset(&g_view, 0, sizeof(g_view));
+    g_view.l = l->recs;
+    g_view.W = l->w;
+    g_view.H = l->h;
+    g_view.tw = tw;
+    g_view.th = th;
+    g_view.tile = g_d3d11.ui_tile;
+    g_view.low = g_d3d11.ui_min;
+    g_view.mask = mask->srv;
+    g_view.kx = (x1 - x0) / l->w;
+    g_view.ky = (y1 - y0) / l->h;
+    g_view.vx = x0;
+    g_view.vy = y0;
+    g_view.layer = TRUE;
+
+    int drawn = d3d11_gpu_classify();
+    D3D11_MAPPED_SUBRESOURCE m;
+
+#ifdef POQHD_DEV
+    if (!drawn)
+        d3d11_ui_note(l, 0, tw * th);
+#endif
+
+    if (!drawn || FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)mask->tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return 0;
+
+    for (int y = 0; y < th; y++)
+        memcpy((BYTE*)m.pData + y * m.RowPitch, g_view.tile + y * tw, tw);
+
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)mask->tex, 0);
+
+#ifdef POQHD_DEV
+    d3d11_ui_note(l, drawn, tw * th);
+#endif
+
+    d3d11_draw_records();
+
+    /* the window's picture goes where the records do not */
+    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &mask->srv);
+    return drawn == tw * th ? 2 : 1;
+}
+
 /* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
 static BOOL d3d11_upload_frame(const FRAMESRC* f)
 {
@@ -3724,11 +3900,22 @@ static void d3d11_draw_ui()
             ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
         }
 
-        d3d11_quad(g_d3d11.ui[i].srv, g_d3d11.ps_copy, g_d3d11.linear, x0, y0, x1, y1, 0, 0, 1, 1, NULL, NULL);
+        /* from its records where they make it; its picture (and the text taken out of it) elsewhere */
+        int recs = d3d11_draw_ui_records(i, l, x0, y0, x1, y1);
+        ID3D11PixelShader* ps = recs ? g_d3d11.ps_layer : g_d3d11.ps_copy;
+        float size[4] = { (float)l->w, (float)l->h, 0, 0 };
 
-        if (l->glyph_count > 0 && d3d11_upload_ui_text(i, l, l->dw * sx / l->w))
-            d3d11_quad(g_d3d11.ui_text[i].srv, g_d3d11.ps_copy, g_d3d11.point, x0, y0, x1, y1, 0, 0, 1, 1, NULL, NULL);
+        if (recs < 2)
+        {
+            d3d11_quad(g_d3d11.ui[i].srv, ps, g_d3d11.linear, x0, y0, x1, y1, 0, 0, 1, 1, NULL, size);
+
+            if (l->glyph_count > 0 && d3d11_upload_ui_text(i, l, l->dw * sx / l->w))
+                d3d11_quad(g_d3d11.ui_text[i].srv, ps, g_d3d11.point, x0, y0, x1, y1, 0, 0, 1, 1, NULL, size);
+        }
     }
+
+    ID3D11ShaderResourceView* no_mask = NULL;
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &no_mask);
 
     /* the game cursor, at the real mouse position and UI scale */
     if (c && d3d11_tex_alloc(&g_d3d11.cursor, c->w, c->h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))

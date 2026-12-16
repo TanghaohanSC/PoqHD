@@ -100,7 +100,8 @@ typedef struct
     int tx, ty;             /* resting position (windows slide in/out), anchors are picked from it */
     float ax, ay;           /* scale anchor */
     float dx, dy, dw, dh;   /* displayed rectangle */
-    WORD* pixels;           /* RGB565, w*h, 0xF81F = transparent, bitmap text removed */
+    WORD* pixels;
+    struct POQHD_ART_LIST* recs;    /* the window buffer's records (GPU drawing), NULL: none */           /* RGB565, w*h, 0xF81F = transparent, bitmap text removed */
     POQHD_GLYPH* glyphs;    /* its text, layer coordinates */
     int glyph_count;
     BOOL interactive;       /* receives mouse input (windows, not tooltips) */
@@ -218,6 +219,7 @@ typedef struct POQHD_ART_LIST
     int n;
     BOOL overflow;              /* records were lost: the list is not the whole picture */
     DWORD grid;                 /* the light grid its lit records use (poqhd_light_grid) */
+    int prune_wait;             /* records to add before pruning a full list is tried again */
     POQHD_ART_REC r[POQHD_MAX_ART_REC];
 } POQHD_ART_LIST;
 void poqhd_hdart_init();
@@ -229,6 +231,7 @@ BOOL poqhd_gpu_draw();              /* every picture recorded, the frame drawn b
 void* poqhd_hdart_xbmp_hook();
 void poqhd_art_hd_want(int art);    /* a pack picture's redrawn version read in the background */
 void poqhd_art_hd_drop(int art);    /* its pixels let go (uploaded) */
+struct POQHD_ART_LIST* poqhd_hdart_buffer_records(BYTE* buf);    /* a copy of a buffer's records (malloc), NULL: none */
 void poqhd_hdart_glyph(int ch, int cell);    /* the paints until the next call draw this character of the font (0: none) */
 void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv);
 

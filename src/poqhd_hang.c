@@ -150,6 +150,18 @@ static void prof_add(PROF_SLOT* t, DWORD addr)
     }
 }
 
+/* a return address: what is before it is a call (E8 rel32, or FF /2 with its operand) */
+static BOOL prof_return_address(DWORD v)
+{
+    BYTE b[6];
+
+    if (v - 6 < g_exe_lo || !ReadProcessMemory(GetCurrentProcess(), (void*)(v - 6), b, 6, NULL))
+        return FALSE;
+
+    return b[1] == 0xE8 || (b[0] == 0xFF && (b[1] & 0x38) == 0x10) || (b[3] == 0xFF && (b[4] & 0x38) == 0x10) ||
+        (b[4] == 0xFF && (b[5] & 0x38) == 0x10);
+}
+
 static void prof_sample(PROF_THREAD* p, HANDLE thread)
 {
     CONTEXT ctx;
@@ -161,11 +173,11 @@ static void prof_sample(PROF_THREAD* p, HANDLE thread)
     if (GetThreadContext(thread, &ctx))
     {
         p->samples++;
-        prof_add(p->at, ctx.Eip & ~0x3Fu);
+        prof_add(p->at, ctx.Eip & ~0xFu);
 
         if (ctx.Eip >= g_exe_lo && ctx.Eip < g_exe_hi)
         {
-            prof_add(p->caller, ctx.Eip & ~0x3Fu);
+            prof_add(p->caller, ctx.Eip & ~0xFu);
         }
         else
         {
@@ -188,7 +200,7 @@ static void prof_sample(PROF_THREAD* p, HANDLE thread)
                     if (!ReadProcessMemory(GetCurrentProcess(), sp + i, &v, 4, NULL))
                         break;
 
-                    if (v >= g_exe_lo && v < g_exe_hi)
+                    if (v >= g_exe_lo && v < g_exe_hi && prof_return_address(v))
                     {
                         prof_add(p->caller, v);
                         found = 0;
