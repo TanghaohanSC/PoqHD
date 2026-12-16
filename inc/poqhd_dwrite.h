@@ -23,6 +23,9 @@ typedef struct
 /* the font (family, weight) the text is drawn in (any thread, once) */
 BOOL poqhd_dw_init(const WCHAR* family, int weight);
 
+/* the font's ascent and descent, per em (its line: ascent above the baseline, descent below) */
+BOOL poqhd_dw_line(float* ascent, float* descent);
+
 /* a character's advance in the font at em pixels, < 0: the font has none (any thread) */
 float poqhd_dw_advance(int ch, float em);
 

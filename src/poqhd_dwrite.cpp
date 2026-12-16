@@ -320,6 +320,19 @@ extern "C" BOOL poqhd_dw_ref(const WCHAR* body, float* ink_h, float* ink_mid)
     return TRUE;
 }
 
+extern "C" BOOL poqhd_dw_line(float* ascent, float* descent)
+{
+    DWRITE_FONT_METRICS fm;
+
+    if (!g_main)
+        return FALSE;
+
+    g_main->GetMetrics(&fm);
+    *ascent = (float)fm.ascent / fm.designUnitsPerEm;
+    *descent = (float)fm.descent / fm.designUnitsPerEm;
+    return TRUE;
+}
+
 extern "C" float poqhd_dw_advance(int ch, float em)
 {
     UINT32 cp = (UINT32)ch;

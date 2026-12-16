@@ -3062,8 +3062,8 @@ static void d3d11_batch_put(int i, const float* rec, float fx0, float fy0, float
  * A line of the game's text (POQHD_REC_TEXT) drawn as text of its own, at
  * the screen's resolution:
  *  - in the font the game laid it out for (poqhd_text_em: its CJK
- *    characters as large as the game font's), on one baseline: the middle
- *    of the CJK characters' ink where the game font's is;
+ *    characters as large as the game font's), the font's line (ascent,
+ *    descent) in the middle of the game's line (its font's cell);
  *  - each run of characters the game put one after another laid out by the
  *    font, to whole pixels as wide as the game made it;
  *  - within what the game drew of it;
@@ -3072,21 +3072,19 @@ static void d3d11_batch_put(int i, const float* rec, float fx0, float fy0, float
 static void d3d11_text_draw(int i, const POQHD_ART_REC* r, float tint, int* n)
 {
     static BOOL tried, ok;
-    static float ref_h, ref_mid;
+    static float ascent, descent;
 
     if (!tried)
     {
         tried = TRUE;
-        ok = poqhd_dw_init(g_poqhd.text_font, g_poqhd.text_weight) && poqhd_dw_ref(POQHD_CJK_BODY, &ref_h, &ref_mid);
+        ok = poqhd_dw_init(g_poqhd.text_font, g_poqhd.text_weight) && poqhd_dw_line(&ascent, &descent);
     }
 
     const POQHD_ART_LIST* l = g_view.l;
     const POQHD_TEXT_HEAD* h = &l->text[r->art].h;
     const POQHD_TEXT_GLYPH* tg = &l->text[r->art + 1].g;
     int cn = h->n;
-    POQHD_FONT_REF ref;
-
-    if (!ok || !cn || cn > 512 || !poqhd_text_font_ref(h->cell, &ref))
+    if (!ok || !cn || cn > 512 || poqhd_text_em(h->cell) <= 0)
         return;
 
     float vx = g_view.vx, vy = g_view.vy, kx = g_view.kx, ky = g_view.ky;
@@ -3101,7 +3099,9 @@ static void d3d11_text_draw(int i, const POQHD_ART_REC* r, float tint, int* n)
     if (!lay)
         return;
 
-    float base = floorf(vy + (r->dy + (ref.ink_top + ref.ink_bottom) / 2.0f) * ky + ref_mid * em8 / 8.0f + 0.5f);
+    /* the baseline: the font's line (ascent, descent) in the middle of the game's (its cell) */
+    float em = em8 / 8.0f;
+    float base = floorf(vy + r->dy * ky + (h->cell * ky - (ascent + descent) * em) / 2 + ascent * em + 0.5f);
     float cx0 = max(r->x0, 0), cy0 = max(r->y0, 0), cx1 = min(r->x1, g_view.W), cy1 = min(r->y1, g_view.H);
     int sdx = max((int)(kx + 0.5f), 1), sdy = max((int)(ky + 0.5f), 1);
     float rec[16] = { 0 };
