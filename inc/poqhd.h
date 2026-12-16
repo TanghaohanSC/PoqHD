@@ -295,6 +295,7 @@ typedef struct
     int ox, oy;             /* sprite offset from the mouse position, logical pixels */
     DWORD* pixels;          /* ARGB, w*h */
     DWORD serial;
+    struct POQHD_ART_LIST* recs;    /* its records, from its top left (GPU drawing), NULL: none */
 } POQHD_UI_CURSOR;
 
 POQHD_UI_CURSOR* poqhd_ui_cursor();

@@ -180,7 +180,7 @@ typedef struct
     ID3D11BlendState* blend_none;   /* no colour written */
     ID3D11PixelShader* ps_cover;    /* the cover depth's records */
     D3D11TEX glyph_tex;             /* vector glyphs of the game's font (coverage), at the screen's resolution */
-    D3D11TEX ui_mask[MAX_LAYERS];   /* a UI window's squares drawn from its records */
+    D3D11TEX ui_mask[MAX_LAYERS + 1];   /* a UI window's squares drawn from its records (the last: the cursor's) */
     BYTE* ui_tile;                  /* a UI window's squares, as gpu_tile, gpu_min (one window at a time) */
     short* ui_min;
     int ui_squares;
@@ -1369,7 +1369,7 @@ BOOL d3d11_release()
     d3d11_tex_free(&g_d3d11.gpu_mask);
     d3d11_tex_free(&g_d3d11.glyph_tex);
 
-    for (int i = 0; i < MAX_LAYERS; i++)
+    for (int i = 0; i <= MAX_LAYERS; i++)
         d3d11_tex_free(&g_d3d11.ui_mask[i]);
 
     free(g_d3d11.ui_tile);
@@ -3227,39 +3227,40 @@ static void d3d11_draw_gpu()
  */
 #ifdef POQHD_DEV
 /* how a window was drawn, when that changes (by window) */
-static void d3d11_ui_note(POQHD_UI_LAYER* l, int drawn, int squares)
+static void d3d11_ui_note(void* key, const POQHD_ART_LIST* recs, int w, int h, int drawn, int squares)
 {
-    static struct { void* key; int drawn; } seen[MAX_LAYERS];
+    static struct { void* key; int drawn; } seen[MAX_LAYERS + 1];
 
-    for (int i = 0; i < MAX_LAYERS; i++)
+    for (int i = 0; i <= MAX_LAYERS; i++)
     {
-        if (seen[i].key == l->key || !seen[i].key)
+        if (seen[i].key == key || !seen[i].key)
         {
-            if (seen[i].key == l->key && seen[i].drawn == drawn)
+            if (seen[i].key == key && seen[i].drawn == drawn)
                 return;
 
-            seen[i].key = l->key;
+            seen[i].key = key;
             seen[i].drawn = drawn;
             break;
         }
     }
 
-    poqhd_log("ui: a %dx%d window, %d of %d squares drawn from its %d records%s\n", l->w, l->h, drawn, squares,
-        l->recs ? l->recs->n : 0, l->recs && l->recs->overflow ? " (records lost)" : "");
+    poqhd_log("ui: a %dx%d %s, %d of %d squares drawn from its %d records%s\n", w, h, key ? "window" : "cursor", drawn, squares,
+        recs ? recs->n : 0, recs && recs->overflow ? " (records lost)" : "");
 }
 #endif
 
-static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0, float x1, float y1)
+/* a window (the cursor: key NULL, the last mask) from its records; see d3d11_draw_ui_records */
+static int d3d11_draw_view_records(int slot, void* key, const POQHD_ART_LIST* recs, int w, int h, float x0, float y0, float x1, float y1)
 {
 #ifdef POQHD_DEV
-    if (!l->recs || !l->recs->n)
-        d3d11_ui_note(l, 0, 0);
+    if (!recs || !recs->n)
+        d3d11_ui_note(key, recs, w, h, 0, 0);
 #endif
 
-    if (!l->recs || !l->recs->n || !g_d3d11.ps_rec || !g_d3d11.ps_layer || l->w <= 0 || l->h <= 0)
+    if (!recs || !recs->n || !g_d3d11.ps_rec || !g_d3d11.ps_layer || w <= 0 || h <= 0)
         return 0;
 
-    int tw = (l->w + GPU_SQUARE - 1) / GPU_SQUARE, th = (l->h + GPU_SQUARE - 1) / GPU_SQUARE;
+    int tw = (w + GPU_SQUARE - 1) / GPU_SQUARE, th = (h + GPU_SQUARE - 1) / GPU_SQUARE;
 
     if (g_d3d11.ui_squares < tw * th)
     {
@@ -3282,16 +3283,16 @@ static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0
         return 0;
 
     memset(&g_view, 0, sizeof(g_view));
-    g_view.l = l->recs;
-    g_view.W = l->w;
-    g_view.H = l->h;
+    g_view.l = recs;
+    g_view.W = w;
+    g_view.H = h;
     g_view.tw = tw;
     g_view.th = th;
     g_view.tile = g_d3d11.ui_tile;
     g_view.low = g_d3d11.ui_min;
     g_view.mask = mask->srv;
-    g_view.kx = (x1 - x0) / l->w;
-    g_view.ky = (y1 - y0) / l->h;
+    g_view.kx = (x1 - x0) / w;
+    g_view.ky = (y1 - y0) / h;
     g_view.vx = x0;
     g_view.vy = y0;
     g_view.layer = TRUE;
@@ -3301,7 +3302,7 @@ static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0
 
 #ifdef POQHD_DEV
     if (!drawn)
-        d3d11_ui_note(l, 0, tw * th);
+        d3d11_ui_note(key, recs, w, h, 0, tw * th);
 #endif
 
     if (!drawn || FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)mask->tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -3313,7 +3314,7 @@ static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)mask->tex, 0);
 
 #ifdef POQHD_DEV
-    d3d11_ui_note(l, drawn, tw * th);
+    d3d11_ui_note(key, recs, w, h, drawn, tw * th);
 #endif
 
     d3d11_draw_records();
@@ -3322,6 +3323,11 @@ static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &mask->srv);
     return drawn == tw * th ? 2 : 1;
+}
+
+static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0, float x1, float y1)
+{
+    return d3d11_draw_view_records(slot, l->key, l->recs, l->w, l->h, x0, y0, x1, y1);
 }
 
 /* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
@@ -3932,14 +3938,21 @@ static void d3d11_draw_ui()
         {
             float k = sx * g_poqhd.ui_scale;
             float x0 = pt.x + c->ox * k, y0 = pt.y + c->oy * k;
+            float x1 = x0 + c->w * k, y1 = y0 + c->h * k;
 
-            d3d11_quad(g_d3d11.cursor.srv, g_d3d11.ps_copy, g_d3d11.linear,
-                x0, y0, x0 + c->w * k, y0 + c->h * k, 0, 0, 1, 1, NULL, NULL);
+            /* from its records where they make it, its picture elsewhere */
+            int recs = d3d11_draw_view_records(MAX_LAYERS, NULL, c->recs, c->w, c->h, x0, y0, x1, y1);
+            float size[4] = { (float)c->w, (float)c->h, 0, 0 };
+
+            if (recs < 2)
+                d3d11_quad(g_d3d11.cursor.srv, recs ? g_d3d11.ps_layer : g_d3d11.ps_copy, g_d3d11.linear,
+                    x0, y0, x1, y1, 0, 0, 1, 1, NULL, size);
         }
     }
 
     poqhd_ui_unlock();
 
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 6, 1, &no_mask);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
 }
 

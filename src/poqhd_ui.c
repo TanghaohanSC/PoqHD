@@ -799,7 +799,12 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
     for (int y = 0; y < h; y++)
         memcpy(before + y * CURSOR_BOX, pixels + (y0 + y) * pitch + x0 * 2, (size_t)w * 2);
 
+    /* GPU drawing: what the cursor draws is its records, not the screen's */
+    if (poqhd_gpu_draw())
+        poqhd_hdart_divert(dst);
+
     int ret = g_xmouse_paint_orig(self, edx, dst);
+    POQHD_ART_LIST* recs = poqhd_gpu_draw() ? poqhd_hdart_divert_end() : NULL;
 
     /* bounding box of what changed */
     int minx = w, miny = h, maxx = -1, maxy = -1;
@@ -870,6 +875,9 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
                 c->serial++;
         }
 
+        free(c->recs);
+        c->recs = poqhd_hdart_list_part(recs, x0 + minx, y0 + miny, cw, ch);
+
         /* undo, the world layer must not contain the cursor */
         for (int y = 0; y < h; y++)
             memcpy(pixels + (y0 + y) * pitch + x0 * 2, before + y * CURSOR_BOX, (size_t)w * 2);
@@ -881,6 +889,7 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
     }
 
     LeaveCriticalSection(&g_cs);
+    free(recs);
 
     poqhd_dbuf_release(dst);
 
