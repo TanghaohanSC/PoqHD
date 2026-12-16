@@ -20,6 +20,7 @@ static BOOL g_applied_poq;   /* running inside Poq.exe */
 
 static void poqhd_patch_dialogs();
 static void poqhd_block_crash_upload();
+static void poqhd_patch_mp_check();
 
 void poqhd_log(const char* fmt, ...)
 {
@@ -325,7 +326,6 @@ static void poqhd_load_config()
         poqhd_log("PoqHD: %dx%d is wider than %d, the game cannot pan left there\n", g_poqhd.width, g_poqhd.height, POQHD_MAX_WIDTH);
         poqhd_limit_size(&g_poqhd.width, &g_poqhd.height);
     }
-    g_poqhd.ambient = GetPrivateProfileIntA("PoqHD", "ambient", 1, ini);
     g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
     g_poqhd.hdart = GetPrivateProfileIntA("PoqHD", "hdart", 1, ini);
     g_poqhd.gpu_draw = GetPrivateProfileIntA("PoqHD", "gpu_draw", 1, ini);
@@ -413,7 +413,9 @@ void poqhd_init()
 #endif
     poqhd_patch_dialogs();
     poqhd_block_crash_upload();
+    poqhd_patch_mp_check();
     poqhd_patch_mode_select(base);
+    poqhd_menus_init();
 
     if (g_poqhd.width > 0 && g_poqhd.height > 0)
     {
@@ -492,7 +494,7 @@ static HWND WINAPI poqhd_CreateDialogIndirectParamA(HINSTANCE inst, LPCDLGTEMPLA
 }
 
 /* replaces a module's import of dll!func, returns the previous target */
-static void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* hook)
+void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* hook)
 {
     BYTE* base = (BYTE*)mod;
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
@@ -581,6 +583,36 @@ static void poqhd_block_crash_upload()
     poqhd_log("crash upload: blocked (local dumps kept)\n");
 }
 
+/*
+ * The multiplayer button asks the publisher's server whether multiplayer is
+ * activated for this machine (UIWndEx.dll ordinal 7: an HTTP request with the
+ * machine's MAC address, made on the window's thread). The multiplayer
+ * service is closed: the answer was always "no", after many seconds in which
+ * the window stopped answering. It is now "no" at once, and nothing is sent;
+ * the game shows its own "not open yet" message as before.
+ */
+static char __cdecl poqhd_mp_check()
+{
+    poqhd_log("multiplayer: closed (the publisher's service is gone), not asked\n");
+    return 0;
+}
+static void poqhd_patch_mp_check()
+{
+    void** slot = (void**)((BYTE*)GetModuleHandleA(NULL) + 0x557B34);   /* POQ.exe import of UIWndEx.dll ordinal 7 */
+    HMODULE ui = GetModuleHandleA("UIWndEx.dll");
+    void* real = ui ? (void*)GetProcAddress(ui, "UIWndEx_IsEnableMutliPlayer") : NULL;
+    DWORD old_protect;
+
+    if (!real || *slot != real)
+    {
+        poqhd_log("multiplayer: import mismatch, check left as it was\n");
+        return;
+    }
+
+    VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
+    *slot = (void*)poqhd_mp_check;
+    VirtualProtect(slot, 4, old_protect, &old_protect);
+}
 HMODULE poqhd_gfx_module()
 {
     return GetModuleHandleA("Gfx3D.dll");

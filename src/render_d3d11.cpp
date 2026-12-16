@@ -6,7 +6,6 @@
  * exclusive mode used to, without its mode switches and alt-tab problems.
  *
  * Every frame is composed from:
- *   - the blurred ambient fill behind letterbox bars (800x600 menus),
  *   - the game frame (16 bit primary), upscaled with a cubic filter and
  *     optionally debanded (smooths the 565 steps of the engine's lighting),
  *   - redrawn menu pictures where the frame shows the originals (poqhd_hdart.c),
@@ -93,7 +92,6 @@ struct D3D11RENDERER
     com_ptr<ID3D11VertexShader> vs;
     com_ptr<ID3D11PixelShader> ps_copy;
     com_ptr<ID3D11PixelShader> ps_world;
-    com_ptr<ID3D11PixelShader> ps_ambient;
     com_ptr<ID3D11PixelShader> ps_light;
     com_ptr<ID3D11PixelShader> ps_solid;
     com_ptr<ID3D11PixelShader> ps_hdart;
@@ -116,10 +114,6 @@ struct D3D11RENDERER
     com_ptr<ID3D11Buffer> cb_k;
 
     /* the blurred frame behind the bars, small (stretched to the bars) */
-    com_ptr<ID3D11Texture2D> amb_tex;
-    com_ptr<ID3D11ShaderResourceView> amb_srv;
-    com_ptr<ID3D11RenderTargetView> amb_rtv;
-    int amb_w, amb_h;
 
     DXGI_FORMAT frame_fmt;
     BOOL frame_565;                 /* the GPU samples B5G6R5 directly (else converted to BGRA) */
@@ -146,7 +140,7 @@ struct D3D11RENDERER
     D3D11TEX art_rgba[POQHD_MAX_ART]; /* the original as a picture (premultiplied), GPU drawing */
     D3D11TEX art_rgba_a[POQHD_MAX_ART]; /* the same with its own alpha channel */
     POQHD_ART_LIST hd_list;         /* on the frame shown */
-    BYTE hd_draw[POQHD_MAX_ART_REC];  /* 0 not shown, 1 shown, 2 shown with its sides */
+    BYTE hd_draw[POQHD_MAX_ART_REC];  /* shown */
 
     /* GPU drawing: the frame's squares that the records reproduce (R8, 255 = yes) */
     D3D11TEX gpu_mask;
@@ -512,7 +506,7 @@ static BOOL d3d11_create_shaders()
 {
     BOOL ok = D3D11_VS(vs_main, g_d3d11.vs.put()) &&
         D3D11_PS(ps_copy, g_d3d11.ps_copy.put()) && D3D11_PS(ps_world, g_d3d11.ps_world.put()) &&
-        D3D11_PS(ps_ambient, g_d3d11.ps_ambient.put()) && D3D11_PS(ps_light, g_d3d11.ps_light.put()) &&
+        D3D11_PS(ps_light, g_d3d11.ps_light.put()) &&
         D3D11_PS(ps_solid, g_d3d11.ps_solid.put()) && D3D11_PS(ps_hdart, g_d3d11.ps_hdart.put()) &&
         D3D11_PS(ps_rec, g_d3d11.ps_rec.put()) && D3D11_PS(ps_layer, g_d3d11.ps_layer.put());
 
@@ -698,13 +692,6 @@ static BOOL d3d11_create_swapchain()
     return ok;
 }
 
-static void d3d11_ambient_free()
-{
-    g_d3d11.amb_rtv.reset();
-    g_d3d11.amb_srv.reset();
-    g_d3d11.amb_tex.reset();
-    g_d3d11.amb_w = g_d3d11.amb_h = 0;
-}
 
 static void d3d11_light_free()
 {
@@ -796,7 +783,6 @@ static BOOL d3d11_resize()
     }
 
     d3d11_light_free();
-    d3d11_ambient_free();
 
     if (g_ddraw.bpp == 32)
         d3d11_light_alloc(g_ddraw.width, g_ddraw.height);
@@ -943,15 +929,14 @@ typedef struct
 
 /*
  * The redrawn pictures on the frame: which of them the frame still shows (a
- * sample of their pixels compared with the frame's), and whether a full screen
- * background is shown enough to draw its sides too.
+ * sample of their pixels compared with the frame's).
  */
 static void d3d11_hdart_frame(const FRAMESRC* f)
 {
     g_d3d11.hd_list.n = 0;
 
     /* the menus only: in a game the UI windows are drawn as their own layers (poqhd_ui.c) */
-    if (!f->hd || !f->hd->n || f->bpp != 32 || !g_d3d11.ps_hdart || g_ddraw.width > 800)
+    if (!f->hd || !f->hd->n || f->bpp != 32 || !g_d3d11.ps_hdart || !g_poqhd.menu)
         return;
 
     g_d3d11.hd_list = *f->hd;
@@ -991,11 +976,7 @@ static void d3d11_hdart_frame(const FRAMESRC* f)
             }
         }
 
-        if (tested && same * 8 >= tested)
-        {
-            BOOL full = a->wide && r->dx == 0 && r->dy == 0 && a->w == (int)g_ddraw.width && a->h == (int)g_ddraw.height;
-            g_d3d11.hd_draw[i] = full && same * 10 >= tested * 7 ? 2 : 1;
-        }
+        g_d3d11.hd_draw[i] = tested && same * 8 >= tested;
     }
 }
 /* ---- GPU drawing (poqhd_hdart.c): the frame drawn from its records where they reproduce it ---- */
@@ -3071,89 +3052,6 @@ static ID3D11ShaderResourceView* d3d11_light_pass(BOOL k_ok)
     return g_d3d11.lit_srv;
 }
 
-/* src_w x src_h is the source size, it fills the backbuffer like "cover" */
-static void d3d11_draw_ambient(ID3D11ShaderResourceView* src, int src_w, int src_h)
-{
-    if (!g_poqhd.ambient || !src)
-        return;
-
-    /* "cover" the whole render area with the source frame, cropping the overflow */
-    float src_aspect = (float)src_w / src_h;
-    float dst_aspect = (float)g_d3d11.bb_w / g_d3d11.bb_h;
-    float u0 = 0.0f, u1 = 1.0f, v0 = 0.0f, v1 = 1.0f;
-
-    if (dst_aspect > src_aspect)
-    {
-        float f = src_aspect / dst_aspect;
-        v0 = (1.0f - f) / 2.0f;
-        v1 = (1.0f + f) / 2.0f;
-    }
-    else
-    {
-        float f = dst_aspect / src_aspect;
-        u0 = (1.0f - f) / 2.0f;
-        u1 = (1.0f + f) / 2.0f;
-    }
-
-    /*
-     * Blurred at a small size (it has no detail to lose: taps ~3.5% of the
-     * frame apart, 7x7 kernel, blur radius ~10%), then stretched into the
-     * bars only: the frame covers the rest.
-     */
-    int aw = 192, ah = max(16, 192 * g_d3d11.bb_h / max(g_d3d11.bb_w, 1));
-
-    if (g_d3d11.amb_w != aw || g_d3d11.amb_h != ah)
-    {
-        d3d11_ambient_free();
-
-        D3D11_TEXTURE2D_DESC desc;
-        memset(&desc, 0, sizeof(desc));
-        desc.Width = aw;
-        desc.Height = ah;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;    /* no steps in the stretched gradient */
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-
-        if (FAILED(g_d3d11.device->CreateTexture2D(&desc, NULL, g_d3d11.amb_tex.put())) ||
-            FAILED(g_d3d11.device->CreateShaderResourceView(g_d3d11.amb_tex, NULL, g_d3d11.amb_srv.put())) ||
-            FAILED(g_d3d11.device->CreateRenderTargetView(g_d3d11.amb_tex, NULL, g_d3d11.amb_rtv.put())))
-        {
-            d3d11_ambient_free();
-            return;
-        }
-
-        g_d3d11.amb_w = aw;
-        g_d3d11.amb_h = ah;
-    }
-
-    float p0[4] = { 0.035f, 0.035f, 0, 0 };
-    D3D11_VIEWPORT amb_vp = { 0, 0, (float)aw, (float)ah, 0, 1 };
-    D3D11_VIEWPORT bb_vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
-
-    g_d3d11.ctx->OMSetRenderTargets(1, g_d3d11.amb_rtv.addr(), NULL);
-    g_d3d11.ctx->RSSetViewports(1, &amb_vp);
-    d3d11_quad(src, g_d3d11.ps_ambient, g_d3d11.linear,
-        0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, u0, v0, u1, v1, p0, NULL);
-    g_d3d11.ctx->OMSetRenderTargets(1, g_d3d11.rtv.addr(), NULL);
-    g_d3d11.ctx->RSSetViewports(1, &bb_vp);
-
-    /* the bars: above, below, left and right of the frame */
-    float bw = (float)g_d3d11.bb_w, bh = (float)g_d3d11.bb_h;
-    float x0 = (float)g_ddraw.render.viewport.x, y0 = (float)g_ddraw.render.viewport.y;
-    float x1 = x0 + g_ddraw.render.viewport.width, y1 = y0 + g_ddraw.render.viewport.height;
-    float bars[4][4] = { { 0, 0, bw, y0 }, { 0, y1, bw, bh }, { 0, y0, x0, y1 }, { x1, y0, bw, y1 } };
-
-    for (int i = 0; i < 4; i++)
-    {
-        float* b = bars[i];
-
-        if (b[2] > b[0] && b[3] > b[1])
-            d3d11_quad(g_d3d11.amb_srv, g_d3d11.ps_copy, g_d3d11.linear, b[0], b[1], b[2], b[3], b[0] / bw, b[1] / bh, b[2] / bw, b[3] / bh, NULL, NULL);
-    }
-}
 /* the redrawn pictures the frame shows, over the upscaled frame */
 static void d3d11_draw_hdart()
 {
@@ -3195,18 +3093,10 @@ static void d3d11_draw_hdart()
             blended = TRUE;
         }
 
-        /* frame area of the quad: the painted part, or the whole width for a background's sides */
+        /* frame area of the quad: the painted part */
         float fx0 = r->x0, fy0 = r->y0, fx1 = r->x1, fy1 = r->y1;
-        BOOL sides = g_d3d11.hd_draw[i] == 2;
-
-        if (sides)
-        {
-            fx0 = -vx / kx;
-            fx1 = (g_d3d11.bb_w - vx) / kx;
-        }
-
         float p0[4] = { (float)r->dx, (float)r->dy, (float)a->w, (float)a->h };
-        float p1[4] = { a->u0, a->us, sides ? 1.0f : 0.0f, g_d3d11.gpu_on ? 1.0f : 0.0f };
+        float p1[4] = { a->u0, a->us, 0.0f, g_d3d11.gpu_on ? 1.0f : 0.0f };
         ID3D11ShaderResourceView* views[2] = { o->srv, h->srv };
 
         g_d3d11.ctx->PSSetShaderResources(3, 2, views);
@@ -3759,20 +3649,11 @@ DWORD WINAPI d3d11_render_main(void)
         }
         else if (g_d3d11.frame.srv)
         {
-            /*
-             * Every square drawn from the records and no sides around the
-             * frame: the game's own frame is not shown, nor lit.
-             */
+            /* every square drawn from the records: the game's own frame is not shown, nor lit */
             BOOL k_ok = d3d11_light_k();
-            BOOL sides = g_ddraw.render.viewport.x != 0 || g_ddraw.render.viewport.y != 0;
-            BOOL records_only = g_d3d11.gpu_on && g_d3d11.gpu_all && !sides;
+            BOOL records_only = g_d3d11.gpu_on && g_d3d11.gpu_all;
             ID3D11ShaderResourceView* world = records_only ? NULL : d3d11_light_pass(k_ok);
             prof_mark(2, "light");
-
-            if (sides)
-                d3d11_draw_ambient(world, g_ddraw.width, g_ddraw.height);
-
-            prof_mark(3, "sides");
 
             if (!records_only)
                 d3d11_draw_frame(world);

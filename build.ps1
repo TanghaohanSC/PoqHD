@@ -26,7 +26,7 @@ $hlslc = "$obj\hlslc.exe"
 $hlsl = "$p\src\shaders.hlsl"
 $shaders_h = "$obj\shaders.h"
 $entries = 'vs_main:vs_4_0', 'vs_particle:vs_4_0', 'vs_rec:vs_4_0',
-    'ps_copy:ps_4_0', 'ps_world:ps_4_0', 'ps_ambient:ps_4_0', 'ps_light:ps_4_0', 'ps_solid:ps_4_0', 'ps_particle:ps_4_0',
+    'ps_copy:ps_4_0', 'ps_world:ps_4_0', 'ps_light:ps_4_0', 'ps_solid:ps_4_0', 'ps_particle:ps_4_0',
     'ps_hdart:ps_4_1', 'ps_rec:ps_4_1', 'ps_layer:ps_4_1', 'ps_batch:ps_4_1', 'ps_cover:ps_4_1'
 if (-not (Test-Path $hlslc) -or (Get-Item $hlslc).LastWriteTime -lt (Get-Item "$p\tools\hlslc.c").LastWriteTime) {
     & $cc -O2 -Wall -o $hlslc "$p\tools\hlslc.c" 2>&1 | ForEach-Object { "$_" }

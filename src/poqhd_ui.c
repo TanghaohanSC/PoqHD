@@ -123,11 +123,14 @@ typedef struct
 
 static void* g_mgr_dst;
 static SCRATCH g_scratch[8];
-static int g_scratch_n;/* UI layering only applies at the patched in-game resolution, not in the 800x600 menus */
+static int g_scratch_n;
+
+/* UI layering only applies in a game, at the patched in-game resolution */
 static BOOL poqhd_ui_active()
 {
     return
         g_enabled &&
+        !g_poqhd.menu &&
         g_poqhd.ui_scale > 1.0f &&
         (int)g_ddraw.width == g_poqhd.width &&
         (int)g_ddraw.height == g_poqhd.height;
@@ -881,7 +884,7 @@ static BOOL poqhd_patch_slot(DWORD rva, DWORD thunk_rva, void* hook, void** orig
 }
 
 /* redirects the executable's import of fn (found by its current address) */
-static void* poqhd_patch_import(void* fn, void* hook)
+static void* ui_patch_import(void* fn, void* hook)
 {
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(g_base + ((IMAGE_DOS_HEADER*)g_base)->e_lfanew);
     IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -960,7 +963,7 @@ void poqhd_ui_init()
 
     HMODULE gfx = poqhd_gfx_module();
 
-    g_decline_orig = (DECLINEPROC)poqhd_patch_import(
+    g_decline_orig = (DECLINEPROC)ui_patch_import(
         gfx ? (void*)GetProcAddress(gfx, "?DeclineByPixelShade@DBUF@@QAEXHHHH@Z") : NULL, (void*)poqhd_decline);
 
     g_enabled = TRUE;

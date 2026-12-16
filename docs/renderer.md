@@ -89,5 +89,18 @@ fallback and a reference.
 * All pictures: `Res\*.Lib` ("Lib 1.01": +0x10 count, +0x100 (offset, size) per entry; picture entries
   start with `xbm\0`, +0x14 width, +0x18 height; other entries are animation tables pointing at
   picture entries). The development build exports them with the game's own decoder.
-* Redrawn with Real-ESRGAN (4x), wide backgrounds with FLUX.1 Fill; scripts in `hdart/`.
+* Redrawn with Real-ESRGAN (4x); scripts in `hdart/`.
+
+## Menus at 16:9
+
+* The menus are a 1280x720 page (`poqhd_menus.c`): the mode switch's default case (800x600) is
+  patched, and the mode is followed (`g_poqhd.menu`: modes other than 6..8, the in-game ones).
+* Layout: the game reads `ini\DialogInfo.ini` (XOR 0x78) with `fopen`; it gets a copy made at start in
+  which the pages listed in `g_layouts` are 1280x720 and their controls moved by BLOCK tables (a
+  control goes with the first block its top-left is in; outside all blocks: centred).
+* Background: `<hash>_page.png` (3840x2160) replaces the page's 800x600 picture when it is created.
+  `hdart/relayout.py <hash>` makes it from the same BLOCK tables: picture blocks pasted where they
+  moved to, bands lengthened at their best seam, the space between painted with FLUX.1 Fill (things
+  that must not repeat, like holes and gems, hidden from it), or left black where the original is black.
+* Popups (settings, help, difficulty) stay at their size, centred on the page.
 * Ground tiles must stay seamless: they are upscaled as assembled ground, not one by one.

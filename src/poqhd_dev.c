@@ -329,8 +329,8 @@ static int __cdecl dev_create_xbmp(void* data, BYTE** paper)
 {
     int r = g_create_xbmp_next(data, paper);
 
-    /* the menus run at 800x600; in a game the world's sprites are not wanted */
-    if (r && paper && *paper && g_ddraw.width <= 800)
+    /* the menus only; in a game the world's sprites are not wanted */
+    if (r && paper && *paper && g_poqhd.menu)
     {
         char tag[32];
         _snprintf(tag, sizeof(tag), "mode %ux%u", (unsigned)g_ddraw.width, (unsigned)g_ddraw.height);
@@ -807,7 +807,7 @@ static DWORD WINAPI census_thread(void* p)
         Sleep(10000);
 
         LONG frames = InterlockedExchange(&g_census_frames, 0);
-        BOOL game = g_ddraw.width > 800;
+        BOOL game = !g_poqhd.menu;
 
         for (int i = 0; i < g_census_n; i++)
             order[i] = &g_census[i];

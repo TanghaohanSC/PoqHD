@@ -143,7 +143,7 @@ static void fix_sound_distances()
     if (orig_min <= 0 || orig_max <= orig_min)
         return;
 
-    double k = g_ddraw.width > 800 ? g_ddraw.width / 800.0 : 1.0;
+    double k = !g_poqhd.menu && g_ddraw.width > 800 ? g_ddraw.width / 800.0 : 1.0;
 
     set_min = (int)(orig_min * k);
     set_max = (int)(orig_max * k);

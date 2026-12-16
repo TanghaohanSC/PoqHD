@@ -126,19 +126,6 @@ float4 ps_world(VO i) : SV_Target
     return float4(c, 1);
 }
 
-/* blurred, darkened frame behind letterbox bars; p0.xy = tap spacing in uv */
-float4 ps_ambient(VO i) : SV_Target
-{
-    float3 acc = 0; float wsum = 0;
-    [unroll] for (int y = -3; y <= 3; y++)
-    [unroll] for (int x = -3; x <= 3; x++)
-    {
-        float w = exp(-(x * x + y * y) / 12.0);
-        acc += fetch(i.uv + float2(x, y) * p0.xy) * w; wsum += w;
-    }
-    return float4(acc / wsum * 0.65, 1);
-}
-
 /*
  * Weather particles, 3 float4 each: tail.xy head.xy | width kind | rgba.
  * dst.xy = scale, dst.zw = offset from logical to backbuffer pixels,
@@ -179,9 +166,9 @@ PO vs_particle(uint id : SV_VertexID)
 /*
  * Redrawn picture over the frame. uv = frame pixel position; p0 = the
  * picture's top left in the frame and its size, p1.xy = the original's part
- * of the redrawn picture (u0, width), p1.z = 1: draw its sides outside the
- * picture (wide backgrounds). Where the frame still shows the original's
- * pixel the redrawn one is shown, blended over the four nearest pixels.
+ * of the redrawn picture (u0, width), p1.w = 1: GPU drawing (its squares are
+ * left to it). Where the frame still shows the original's pixel the redrawn
+ * one is shown, blended over the four nearest pixels.
  */
 Texture2D<uint> t3 : register(t3);
 Texture2D t4 : register(t4);
@@ -190,35 +177,29 @@ float4 ps_hdart(VO i) : SV_Target
     float2 fp = i.uv;
     if (p1.w > 0.5 && gpu_square(fp)) discard;
     float2 ip = fp - p0.xy;
-    float2 huv = float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w);
-    if (huv.x < 0 || huv.x > 1 || huv.y < 0 || huv.y > 1) discard;
-    float4 hd = t4.SampleLevel(s0, huv, 0);
-    float m;
-    if (ip.x < 0 || ip.x >= p0.z) m = p1.z;
-    else
+    if (any(ip < 0) || any(ip >= p0.zw)) discard;
+    float4 hd = t4.SampleLevel(s0, float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w), 0);
+    float2 b = floor(fp - 0.5), f = fp - 0.5 - b;
+    float mm[4];
+    bool any = false;
+    [unroll] for (int k = 0; k < 4; k++)
     {
-        float2 b = floor(fp - 0.5), f = fp - 0.5 - b;
-        float mm[4];
-        bool any = false;
-        [unroll] for (int k = 0; k < 4; k++)
+        int2 q = int2(b) + int2(k & 1, k >> 1);
+        int2 o = q - int2(p0.xy);
+        float r = -1;
+        if (all(o >= 0) && all(o < int2(p0.zw)) && all(q >= 0))
         {
-            int2 q = int2(b) + int2(k & 1, k >> 1);
-            int2 o = q - int2(p0.xy);
-            float r = -1;
-            if (all(o >= 0) && all(o < int2(p0.zw)) && all(q >= 0))
-            {
-                uint ov = t3.Load(int3(o, 0));
-                float3 c = t0.Load(int3(q, 0)).rgb;
-                uint fv = ((uint)round(c.r * 31) << 11) | ((uint)round(c.g * 63) << 5) | (uint)round(c.b * 31);
-                r = ov == 0xF81F ? -1 : fv == ov ? 1 : 0;
-                any = any || r > 0;
-            }
-            mm[k] = r;
+            uint ov = t3.Load(int3(o, 0));
+            float3 c = t0.Load(int3(q, 0)).rgb;
+            uint fv = ((uint)round(c.r * 31) << 11) | ((uint)round(c.g * 63) << 5) | (uint)round(c.b * 31);
+            r = ov == 0xF81F ? -1 : fv == ov ? 1 : 0;
+            any = any || r > 0;
         }
-        /* the original's see-through pixels next to shown ones: the redrawn picture's own outline (its alpha) */
-        [unroll] for (int j = 0; j < 4; j++) mm[j] = mm[j] < 0 ? (any ? 1 : 0) : mm[j];
-        m = lerp(lerp(mm[0], mm[1], f.x), lerp(mm[2], mm[3], f.x), f.y);
+        mm[k] = r;
     }
+    /* the original's see-through pixels next to shown ones: the redrawn picture's own outline (its alpha) */
+    [unroll] for (int j = 0; j < 4; j++) mm[j] = mm[j] < 0 ? (any ? 1 : 0) : mm[j];
+    float m = lerp(lerp(mm[0], mm[1], f.x), lerp(mm[2], mm[3], f.x), f.y);
     float a = m * hd.a;
     return float4(hd.rgb * a, a);
 }

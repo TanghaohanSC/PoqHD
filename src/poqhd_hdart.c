@@ -14,8 +14,8 @@
  * - The renderer draws the redrawn picture over the upscaled frame, per screen
  *   pixel only where the frame still shows the original picture's pixel: what
  *   the game drew over it (text, highlights, other pictures) stays as it is.
- * - <hash>_wide.png: a full screen background extended to the sides, drawn in
- *   the letterbox bars (instead of the blurred fill) while it is shown.
+ * - <hash>_page.png: a menu page's background laid out for 16:9 (the page is
+ *   1280x720, poqhd_menus.c): the game's 800x600 picture is replaced by it.
  *
  * GPU drawing (gpu_draw=1, the menus for now): every picture is remembered,
  * and every paint, fill and copy is recorded with how it is drawn (keyed,
@@ -58,7 +58,7 @@ static DWORD g_tls = TLS_OUT_OF_INDEXES;     /* set while a picture is copied fo
 typedef struct
 {
     DWORD hash;
-    BYTE wide;
+    BYTE page;          /* <hash>_page.png: the background of a page laid out for 16:9 */
 } AVAIL;
 
 static AVAIL* g_avail;
@@ -117,9 +117,9 @@ static void hdart_scan()
         if (sscanf(fd.cFileName, "%8X%15s", &hash, rest) < 1)
             continue;
 
-        BOOL wide = _stricmp(rest, "_wide.png") == 0;
+        BOOL page = _stricmp(rest, "_page.png") == 0;
 
-        if (!wide && _stricmp(rest, ".png") != 0)
+        if (!page && _stricmp(rest, ".png") != 0)
             continue;
 
         int i = 0;
@@ -136,12 +136,12 @@ static void hdart_scan()
             }
 
             g_avail[g_avail_n].hash = hash;
-            g_avail[g_avail_n].wide = 0;
+            g_avail[g_avail_n].page = 0;
             g_avail_n++;
         }
 
-        if (wide)
-            g_avail[i].wide = 1;
+        if (page)
+            g_avail[i].page = 1;
     } while (FindNextFileA(h, &fd));
 
     FindClose(h);
@@ -156,18 +156,15 @@ static DWORD WINAPI hdart_load(LPVOID param)
     unsigned w, h;
     BYTE* px = NULL;
 
-    _snprintf(path, sizeof(path), "%s\\%08X%s.png", g_dir, (unsigned)a->hash, a->wide ? "_wide" : "");
+    _snprintf(path, sizeof(path), "%s\\%08X.png", g_dir, (unsigned)a->hash);
 
     if (lodepng_decode32_file(&px, &w, &h, path) == 0 && px && w > 0 && h > 0)
     {
-        /* the original picture's part: the middle of a wide one, at the redrawn scale */
-        int hd_w = a->wide ? (int)((double)a->w * h / a->h + 0.5) : (int)w;
-
         a->hd = px;
         a->hd_w = (int)w;
         a->hd_h = (int)h;
-        a->u0 = a->wide ? (float)(w - hd_w) / 2.0f / w : 0.0f;
-        a->us = (float)hd_w / w;
+        a->u0 = 0.0f;
+        a->us = 1.0f;
         InterlockedExchange(&a->state, POQHD_ART_DECODED);
     }
     else
@@ -505,7 +502,6 @@ static int hdart_art_for(WORD* px, int w, int h, BOOL all)
     a->orig = px;
     a->alpha = NULL;
     a->opaque = (BYTE)opaque;
-    a->wide = avail >= 0 ? g_avail[avail].wide : 0;
     a->pak = pak + 1;
     a->state = avail >= 0 ? POQHD_ART_LOADING : pak >= 0 ? POQHD_ART_STREAM : POQHD_ART_ORIG;
     g_art_bytes += bytes;
@@ -891,7 +887,6 @@ static int hdart_alpha_art(int art, BYTE* paper, int cx, int cy, int vw, int vh)
         b->orig = px;
         b->alpha = levels;
         b->opaque = 0;
-        b->wide = 0;
         b->state = POQHD_ART_ORIG;
         g_art_bytes += bytes;
         found = g_art_n;
@@ -934,12 +929,167 @@ static int hdart_paper_art_make(BYTE* p)
     return art;
 }
 
+/*
+ * A menu page's background (an 800x600 picture that has a version laid out
+ * for the 16:9 page, <hash>_page.png, poqhd_menus.c): the game gets it scaled
+ * down to the page, the GPU draws it. NULL: not one.
+ */
+static BYTE* hdart_page_background(WORD* px, int w, int h)
+{
+    int pw, ph;
+    poqhd_menus_size(&pw, &ph);
+
+    DWORD hash = poqhd_art_hash(px, w, h);
+    int avail = hdart_find_avail(hash);
+
+    if (w != 800 || h != 600 || (pw == 800 && ph == 600) || avail < 0 || !g_avail[avail].page)
+        return NULL;
+
+    /* made before: the same entry */
+    DWORD s = hash * 2654435761u >> 17;
+    int* free_slot = NULL;
+    int art = -1;
+
+    EnterCriticalSection(&g_cs);
+
+    for (int i = 0; i < HASH_SLOTS; i++)
+    {
+        int* e = &g_by_hash[(s + i) & (HASH_SLOTS - 1)];
+
+        if (!*e)
+        {
+            free_slot = e;
+            break;
+        }
+
+        if (g_art[*e - 1].hash == hash && g_art[*e - 1].w == pw && g_art[*e - 1].h == ph)
+        {
+            art = *e - 1;
+            break;
+        }
+    }
+
+    LeaveCriticalSection(&g_cs);
+
+    WORD* page = NULL;
+    BYTE* hd = NULL;
+    unsigned hw = 0, hh = 0;
+    BOOL opaque = TRUE;
+
+    if (art < 0)
+    {
+        char path[MAX_PATH];
+        _snprintf(path, sizeof(path), "%s\\%08X_page.png", g_dir, (unsigned)hash);
+
+        if (lodepng_decode32_file(&hd, &hw, &hh, path) != 0 || !hd || !hw || !hh)
+        {
+            free(hd);
+            poqhd_log("hdart: %s can not be read\n", path);
+            return NULL;
+        }
+
+        page = malloc((size_t)pw * ph * 2);
+
+        if (!page)
+        {
+            free(hd);
+            return NULL;
+        }
+
+        /* scaled down, each page pixel the average of the redrawn pixels it covers */
+        for (int y = 0; y < ph; y++)
+        {
+            int y0 = (int)((long long)y * hh / ph), y1 = max(y0 + 1, (int)((long long)(y + 1) * hh / ph));
+
+            for (int x = 0; x < pw; x++)
+            {
+                int x0 = (int)((long long)x * hw / pw), x1 = max(x0 + 1, (int)((long long)(x + 1) * hw / pw));
+                unsigned sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+
+                for (int yy = y0; yy < y1; yy++)
+                {
+                    const BYTE* q = hd + ((size_t)yy * hw + x0) * 4;
+
+                    for (int xx = x0; xx < x1; xx++, q += 4, n++)
+                    {
+                        sr += q[0];
+                        sg += q[1];
+                        sb += q[2];
+                        sa += q[3];
+                    }
+                }
+
+                /* see-through where the redrawn one mostly is */
+                WORD c = (WORD)((((sr / n) >> 3) << 11) | (((sg / n) >> 2) << 5) | ((sb / n) >> 3));
+                page[y * pw + x] = sa < n * 128 ? KEY565 : c == KEY565 ? KEY565 ^ 0x20 : c;
+                opaque &= sa >= n * 128;
+            }
+        }
+    }
+
+    BYTE* canvas = g_create_sbmp(pw, ph);
+    WORD* dst = canvas ? *(WORD**)(canvas + 0x68) : NULL;
+
+    if (!dst)
+    {
+        free(page);
+        free(hd);
+        return NULL;
+    }
+
+    EnterCriticalSection(&g_cs);
+
+    if (art < 0 && free_slot && !*free_slot && g_art_n < POQHD_MAX_ART)
+    {
+        POQHD_ART* a = &g_art[g_art_n];
+
+        a->hash = hash;
+        a->w = pw;
+        a->h = ph;
+        a->orig = page;
+        a->alpha = NULL;
+        a->opaque = (BYTE)opaque;
+        a->pak = 0;
+        a->hd = hd;
+        a->hd_w = (int)hw;
+        a->hd_h = (int)hh;
+        a->u0 = 0.0f;
+        a->us = 1.0f;
+        a->version = 0;
+        a->state = POQHD_ART_DECODED;
+        g_art_bytes += (size_t)pw * ph * 2;
+        art = g_art_n;
+        *free_slot = art + 1;
+        InterlockedIncrement(&g_art_n);
+        page = NULL;
+        hd = NULL;
+    }
+
+    if (art >= 0)
+    {
+        memcpy(dst, g_art[art].orig, (size_t)pw * ph * 2);
+        hdart_paper_set(canvas, art);
+    }
+
+    LeaveCriticalSection(&g_cs);
+    free(page);
+    free(hd);
+
+    if (art < 0)
+    {
+        ((DTORPROC)(*(void***)canvas)[0])(canvas, 1);
+        return NULL;
+    }
+
+    return canvas;
+}
+
 static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 {
     int r = g_create_xbmp(data, paper);
 
-    /* the menus run at 800x600; the world's sprites are not looked at */
-    if (!r || !paper || !*paper || g_ddraw.width > 800)
+    /* the menus only: the world's sprites are not looked at */
+    if (!r || !paper || !*paper || !g_poqhd.menu)
         return r;
 
     BYTE* p = *paper;
@@ -952,6 +1102,21 @@ static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 
     if (!px)
         return r;
+
+#ifdef POQHD_DEV
+    if (w == 800 && h == 600)
+        poqhd_log("hdart: page background %08X\n", (unsigned)poqhd_art_hash(px, w, h));
+#endif
+    BYTE* page = hdart_page_background(px, w, h);
+
+    if (page)
+    {
+        /* the game gets the page's background instead */
+        ((DTORPROC)(*(void***)p)[0])(p, 1);
+        *paper = page;
+        free(px);
+        return r;
+    }
 
     EnterCriticalSection(&g_cs);
     int art = hdart_art_for(px, w, h, g_gpu);
@@ -2604,7 +2769,6 @@ static int hdart_art_shade(BYTE* alpha, int w, int h)
         b->orig = px;
         b->alpha = alpha;
         b->opaque = 0;
-        b->wide = 0;
         b->state = POQHD_ART_ORIG;
         g_art_bytes += bytes;
         found = g_art_n;

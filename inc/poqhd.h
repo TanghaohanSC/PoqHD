@@ -24,7 +24,7 @@ typedef struct
     int aspect;             /* POQHD_ASPECT_* */
     int height_auto;        /* size from the monitor (poqhd_auto_size) */
     int ui_size;            /* UI size in percent of the screen it covers, 100 = default, 120 = like the 800x600 original */
-    int ambient;            /* blurred fill behind letterbox bars */
+    int menu;               /* the menus are shown (the game is in its menu display mode, poqhd_menus.c) */
     int hdtext;             /* GPU drawing: the game's text drawn from a font (0: its bitmap font); switched at once */
     int hdart;              /* redrawn menu pictures (PoqHD\hdart) */
     int gpu_draw;           /* the GPU draws the frame from the recorded drawing (test) */
@@ -55,6 +55,14 @@ void poqhd_limit_size(int* w, int* h);
 void poqhd_set_size(int aspect, int height, int ui_size);
 void poqhd_size_commit(int w, int h);
 float poqhd_ui_scale_for(int percent, int height);
+
+/* the menus (poqhd_menus.c): a 1280x720 page */
+#define POQHD_MENU_WIDTH 1280
+#define POQHD_MENU_HEIGHT 720
+
+void poqhd_menus_init();
+void poqhd_menus_size(int* w, int* h);
+void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* hook);
 
 /* Gfx3D.dll, the engine's 2D graphics library */
 HMODULE poqhd_gfx_module();
@@ -153,7 +161,6 @@ typedef struct
     int w, h;                   /* the original picture */
     WORD* orig;                 /* its 565 pixels, 0xF81F = transparent */
     BYTE* alpha;                /* its own alpha (paint mode 0x100), w x h, or NULL */
-    BYTE wide;                  /* the redrawn one is extended to the sides */
     BYTE opaque;                /* no transparent pixel */
     volatile LONG state;
     BYTE* hd;                   /* RGBA, hd_w x hd_h */
