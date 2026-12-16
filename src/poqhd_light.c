@@ -815,6 +815,8 @@ static BOOL scene_selftest()
 
 static void __fastcall light_scene(BYTE* mgr, void* edx, BYTE* dst, BYTE* src, BYTE* grid, GRECT rect)
 {
+    POQHD_TRACE("light.scene", src, dst, rect.x, rect.y, rect.w, rect.h, 0);
+
     if (!g_poqhd.light_smooth || *(int*)(mgr + LIGHT_CELL) != 4 || (rect.x & 3) || (rect.y & 3) ||
         src[DBUF_BPP] != 16 || dst[DBUF_BPP] != 16 || !light_sync(mgr))
     {
@@ -1081,6 +1083,8 @@ static BOOL sprite_supported(BYTE* mgr, BYTE* dst, BYTE* spr)
 
 static int __fastcall light_opaque(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, GRECT* clip)
 {
+    POQHD_TRACE("light.opaque", spr, dst, x, y, *(int*)(spr + 0xC), *(int*)(spr + 0x10), 0);
+
     if (!sprite_supported(mgr, dst, spr))
         return g_opaque_orig(mgr, edx, dst, spr, grid, x, y, clip);
 
@@ -1091,6 +1095,8 @@ static int __fastcall light_opaque(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, B
 
 static int __fastcall light_blend(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, GRECT* clip)
 {
+    POQHD_TRACE("light.blend50", spr, dst, x, y, *(int*)(spr + 0xC), *(int*)(spr + 0x10), 0);
+
     if (!sprite_supported(mgr, dst, spr))
         return g_blend_orig(mgr, edx, dst, spr, grid, x, y, clip);
 
@@ -1101,6 +1107,8 @@ static int __fastcall light_blend(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BY
 
 static int __fastcall light_row(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, GRECT* clip, int base_y)
 {
+    POQHD_TRACE("light.row", spr, dst, x, y, *(int*)(spr + 0xC), *(int*)(spr + 0x10), base_y);
+
     if (!sprite_supported(mgr, dst, spr))
         return g_row_orig(mgr, edx, dst, spr, grid, x, y, clip, base_y);
 
@@ -1120,6 +1128,8 @@ static int __fastcall light_row(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE
 
 static int __fastcall light_fixed(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, int x, int y, int level, GRECT* clip)
 {
+    POQHD_TRACE("light.fixed", spr, dst, x, y, *(int*)(spr + 0xC), *(int*)(spr + 0x10), level);
+
     if (!sprite_supported(mgr, dst, spr) || level < 0 || level >= LEVELS)
         return g_level_orig(mgr, edx, dst, spr, x, y, level, clip);
 

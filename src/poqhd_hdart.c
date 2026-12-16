@@ -492,8 +492,10 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
     }
 }
 
-static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, const int* clip)
+static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, const int* clip, DWORD flags, const char* op)
 {
+    POQHD_TRACE(op, self, dst, x - sx, y - sy, w, h, flags);
+
     if (!g_on || !dst || self == dst)
         return;
 
@@ -545,63 +547,63 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
 static int __attribute__((thiscall)) hdart_sbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip)
 {
     int r = g_sbmp_paint(self, dst, x, y, flags, clip);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, clip);
+    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, clip, flags, "SBMP.Paint");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_rtbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip)
 {
     int r = g_rtbmp_paint(self, dst, x, y, flags, clip);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, clip);
+    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, clip, flags, "RTBMP.Paint");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_imp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip)
 {
     int r = g_imp_paint(self, dst, x, y, flags, clip);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, clip);
+    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, clip, flags, "imp.Paint");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_sbmp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {
     int r = g_sbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
-    hdart_painted(self, dst, x, y, w, h, sx, sy, clip);
+    hdart_painted(self, dst, x, y, w, h, sx, sy, clip, flags, "SBMP.PaintRect");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_rtbmp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {
     int r = g_rtbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
-    hdart_painted(self, dst, x, y, w, h, sx, sy, clip);
+    hdart_painted(self, dst, x, y, w, h, sx, sy, clip, flags, "RTBMP.PaintRect");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_imp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {
     int r = g_imp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
-    hdart_painted(self, dst, x, y, w, h, sx, sy, clip);
+    hdart_painted(self, dst, x, y, w, h, sx, sy, clip, flags, "imp.PaintRect");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_sbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     int r = g_sbmp_noclip(self, dst, x, y, flags);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL);
+    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL, flags, "SBMP.NoClip");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_rtbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     int r = g_rtbmp_noclip(self, dst, x, y, flags);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL);
+    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL, flags, "RTBMP.NoClip");
     return r;
 }
 
 static int __attribute__((thiscall)) hdart_imp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     int r = g_imp_noclip(self, dst, x, y, flags);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL);
+    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL, flags, "imp.NoClip");
     return r;
 }
 

@@ -821,6 +821,8 @@ static BOOL dd_present_frame(SURFACE* dst, SURFACE* src, const RECT* s)
 static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRECT src_rect, DWORD flags, LPDDBLTFX fx)
 {
     RECT d = { 0, 0, This->width, This->height };
+    POQHD_TRACE("dd.Blt", src, This, dst_rect ? dst_rect->left : 0, dst_rect ? dst_rect->top : 0,
+        dst_rect ? dst_rect->right - dst_rect->left : (int)This->width, dst_rect ? dst_rect->bottom - dst_rect->top : (int)This->height, flags);
 
     if (dst_rect)
         d = *dst_rect;
@@ -838,6 +840,9 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
             s.right <= src->width && s.bottom <= src->height && dd_present_frame(This, src, &s))
         {
             core_signal_frame();
+#ifdef POQHD_DEV
+            poqhd_dev_frame();
+#endif
             return DD_OK;
         }
     }
@@ -887,6 +892,7 @@ static HRESULT WINAPI dds_BltBatch(SURFACE* This, void* batch, DWORD count, DWOR
 
 static HRESULT WINAPI dds_BltFast(SURFACE* This, DWORD x, DWORD y, SURFACE* src, LPRECT src_rect, DWORD flags)
 {
+    POQHD_TRACE("dd.BltFast", src, This, (int)x, (int)y, src_rect ? src_rect->right - src_rect->left : 0, src_rect ? src_rect->bottom - src_rect->top : 0, flags);
     if (!src)
         return DDERR_INVALIDPARAMS;
 
@@ -1069,6 +1075,7 @@ static HRESULT WINAPI dds_IsLost(SURFACE* This) { return DD_OK; }
 
 static HRESULT WINAPI dds_Lock(SURFACE* This, LPRECT rect, LPDDSURFACEDESC2 desc, DWORD flags, HANDLE event)
 {
+    POQHD_TRACE("dd.Lock", NULL, This, rect ? rect->left : 0, rect ? rect->top : 0, rect ? rect->right - rect->left : 0, rect ? rect->bottom - rect->top : 0, flags);
     if (!desc)
         return DDERR_INVALIDPARAMS;
 

@@ -365,6 +365,457 @@ static void* dev_patch_import(BYTE* base, void* fn, void* hook)
     return NULL;
 }
 
+/*
+ * Frame trace: with a file named "trace" in the game folder (content: number
+ * of frames, default 1), the drawing operations of those frames (between
+ * presents) are written to trace.txt in order, and "trace" is deleted. Pictures are named by the hash
+ * the patch uses (as in hdart_dump / hdart_lib), surfaces by a short number.
+ */
+#define TRACE_MAX 65536
+
+typedef struct
+{
+    const char* op;
+    char src[44];
+    char dst[44];
+    int x, y, w, h;
+    DWORD flags;
+    int frame;
+} TRACE_OP;
+
+static void trace_name(char* out, size_t size, const void* p, BOOL hash);
+
+static TRACE_OP* g_trace;
+static volatile LONG g_trace_n;
+static volatile LONG g_trace_state;    /* 0 idle, 1 armed (from the next frame), 2 recording */
+static int g_trace_frames;             /* frames still to record */
+static int g_trace_frame;              /* frame number being recorded */
+static void* g_vt_sbmp;
+static void* g_vt_rtbmp;
+static void* g_vt_cdd;
+
+void poqhd_trace(const char* op, const void* src, const void* dst, int x, int y, int w, int h, DWORD flags)
+{
+    if (g_trace_state != 2)
+        return;
+
+    LONG i = InterlockedIncrement(&g_trace_n) - 1;
+
+    if (i < TRACE_MAX)
+    {
+        TRACE_OP* o = &g_trace[i];
+        BOOL picture = strncmp(op, "light.scene", 11) && strncmp(op, "CDD.", 4) && strncmp(op, "Clear", 5) && strncmp(op, "dd.", 3);
+
+        o->op = op;
+        trace_name(o->src, sizeof(o->src), src, picture);
+        trace_name(o->dst, sizeof(o->dst), dst, FALSE);
+        o->x = x; o->y = y; o->w = w; o->h = h;
+        o->flags = flags;
+        o->frame = g_trace_frame;
+    }
+}
+
+/* the picture's hash as in poqhd_hdart.c: drawn onto a key-filled canvas (cached by object and size) */
+static struct { const void* p; int w, h; DWORD hash; } g_hash_cache[4096];
+
+static DWORD trace_hash_calc(BYTE* paper);
+
+static DWORD trace_hash(BYTE* paper)
+{
+    int w = *(int*)(paper + 0xC), h = *(int*)(paper + 0x10);
+    unsigned k = ((unsigned)paper >> 4) % 4096;
+
+    if (g_hash_cache[k].p != paper || g_hash_cache[k].w != w || g_hash_cache[k].h != h)
+    {
+        g_hash_cache[k].p = paper;
+        g_hash_cache[k].w = w;
+        g_hash_cache[k].h = h;
+        g_hash_cache[k].hash = trace_hash_calc(paper);
+    }
+
+    return g_hash_cache[k].hash;
+}
+
+static DWORD trace_hash_calc(BYTE* paper)
+{
+    int w = *(int*)(paper + 0xC), h = *(int*)(paper + 0x10);
+
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || !g_create_sbmp)
+        return 0;
+
+    BYTE* canvas = g_create_sbmp(w, h);
+
+    if (!canvas)
+        return 0;
+
+    WORD* px = *(WORD**)(canvas + 0x68);
+
+    for (int i = 0; i < w * h; i++)
+        px[i] = 0xF81F;
+
+    LONG state = g_trace_state;
+    g_trace_state = 0;
+    ((PAINTPROC)(*(void***)paper)[0x10 / 4])(paper, canvas, 0, 0, 0, NULL);
+    g_trace_state = state;
+
+    DWORD hash = 2166136261u;
+    const BYTE* p = (const BYTE*)px;
+
+    for (int i = 0; i < w * h * 2; i++)
+        hash = (hash ^ p[i]) * 16777619u;
+
+    hash = (hash ^ (DWORD)w) * 16777619u;
+    hash = (hash ^ (DWORD)h) * 16777619u;
+    ((DTORPROC)(*(void***)canvas)[0])(canvas, 1);
+    return hash;
+}
+
+static const void* g_trace_ids[1024];
+static int g_trace_ids_n;
+
+static int trace_id(const void* p)
+{
+    const void** ids = g_trace_ids;
+    int* n = &g_trace_ids_n;
+    for (int i = 0; i < *n; i++)
+        if (ids[i] == p)
+            return i;
+
+    if (*n < 1024)
+        ids[(*n)++] = p;
+
+    return *n - 1;
+}
+
+static void trace_name(char* out, size_t size, const void* p, BOOL hash)
+{
+    const BYTE* b = p;
+
+    if (dd_is_surface((void*)p))
+    {
+        _snprintf(out, size, "dds#%d %dx%d", trace_id(p), (int)((SURFACE*)p)->width, (int)((SURFACE*)p)->height);
+        return;
+    }
+
+    if (!p || IsBadReadPtr(p, 0x78))
+    {
+        _snprintf(out, size, "%p", p);
+        return;
+    }
+
+    void* vt = *(void**)b;
+    int w = *(int*)(b + 0xC), h = *(int*)(b + 0x10);
+    SURFACE* s = *(SURFACE**)(b + 0x74);
+
+    if (vt == g_vt_rtbmp || vt == g_vt_sbmp)
+    {
+        if (hash)
+            _snprintf(out, size, "%s %08X %dx%d", vt == g_vt_rtbmp ? "rt" : "sb", (unsigned)trace_hash((BYTE*)b), w, h);
+        else
+            _snprintf(out, size, "%s#%d %dx%d", vt == g_vt_rtbmp ? "rtbuf" : "sbuf", trace_id(p), w, h);
+    }
+    else if (dd_is_surface(s))
+        _snprintf(out, size, "dds#%d %dx%d", trace_id(s), w, h);
+    else
+        _snprintf(out, size, "obj#%d vt %p %dx%d", trace_id(p), vt, w, h);
+}
+
+static void trace_write()
+{
+    char path[MAX_PATH];
+    LONG count = g_trace_n < TRACE_MAX ? g_trace_n : TRACE_MAX;
+
+    _snprintf(path, sizeof(path), "%strace.txt", g_config.game_path);
+
+    FILE* f = fopen(path, "w");
+
+    if (!f)
+        return;
+
+    fprintf(f, "frame %ux%u, %d operations\n", (unsigned)g_ddraw.width, (unsigned)g_ddraw.height, (int)g_trace_n);
+
+    for (LONG i = 0; i < count; i++)
+    {
+        TRACE_OP* o = &g_trace[i];
+        fprintf(f, "%3d %5d %-16s %-28s -> %-22s at %5d,%5d %4dx%-4d flags %X\n", o->frame, (int)i, o->op, o->src, o->dst, o->x, o->y, o->w, o->h, (unsigned)o->flags);
+    }
+
+    fclose(f);
+    poqhd_log("dev: frame trace written, %d operations\n", (int)g_trace_n);
+}
+/* called at each present (game thread) */
+static void trace_frame()
+{
+    static int tick;
+
+    if (g_trace_state == 2)
+    {
+        g_trace_frame++;
+
+        if (--g_trace_frames > 0 && g_trace_n < TRACE_MAX)
+            return;
+
+        g_trace_state = 0;
+        trace_write();
+        return;
+    }
+
+    if (g_trace_state == 1)
+    {
+        g_trace_n = 0;
+        g_trace_frame = 0;
+        g_trace_ids_n = 0;
+        g_trace_state = 2;
+        return;
+    }
+
+    if (++tick % 20 == 0 && GetFileAttributesA("trace") != INVALID_FILE_ATTRIBUTES)
+    {
+        FILE* tf = fopen("trace", "r");
+
+        g_trace_frames = 1;
+
+        if (tf)
+        {
+            if (fscanf(tf, "%d", &g_trace_frames) != 1 || g_trace_frames < 1)
+                g_trace_frames = 1;
+
+            fclose(tf);
+        }
+
+        DeleteFileA("trace");
+
+        if (!g_trace)
+            g_trace = calloc(TRACE_MAX, sizeof(TRACE_OP));
+
+        if (g_trace)
+            g_trace_state = 1;
+    }
+}
+
+typedef int(__attribute__((thiscall))* CDDPAINTPROC)(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip);
+typedef void(__attribute__((thiscall))* CLEARPROC)(BYTE* self, int c, int x, int y, int w, int h);
+static CDDPAINTPROC g_cdd_paint;
+static CLEARPROC g_clear;
+
+static int __attribute__((thiscall)) trace_cdd_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
+{
+    POQHD_TRACE("CDD.Paint", self, dst, x - sx, y - sy, w, h, flags);
+    return g_cdd_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
+}
+
+static void __attribute__((thiscall)) trace_clear(BYTE* self, int c, int x, int y, int w, int h)
+{
+    POQHD_TRACE("Clear", NULL, self, x, y, w, h, (DWORD)c);
+    g_clear(self, c, x, y, w, h);
+}
+/*
+ * Draw census: every Gfx3D function Poq.exe imports, and every slot of Gfx3D's
+ * own vtables, gets a counting stub (inc [count]; jmp [original]), so calls
+ * are counted whatever their arguments. Every 10 s in a game (not the menus)
+ * the calls per frame are logged, most first.
+ */
+#define CENSUS_MAX 1500
+
+typedef struct
+{
+    char name[96];
+    volatile LONG count;
+    void* orig;
+} CENSUS;
+
+static CENSUS* g_census;
+static int g_census_n;
+static BYTE* g_census_code;
+static volatile LONG g_census_frames;
+
+static void* census_stub(const char* name, void* orig)
+{
+    if (g_census_n >= CENSUS_MAX || !orig)
+        return NULL;
+
+    CENSUS* c = &g_census[g_census_n];
+    BYTE* s = g_census_code + g_census_n * 16;
+
+    lstrcpynA(c->name, name, sizeof(c->name));
+    c->orig = orig;
+
+    /* inc dword ptr [&count] ; jmp dword ptr [&orig] */
+    s[0] = 0xFF; s[1] = 0x05; *(void**)(s + 2) = (void*)&c->count;
+    s[6] = 0xFF; s[7] = 0x25; *(void**)(s + 8) = (void*)&c->orig;
+    g_census_n++;
+    return s;
+}
+
+static void census_patch(void** slot, void* value)
+{
+    DWORD old;
+
+    VirtualProtect(slot, 4, PAGE_READWRITE, &old);
+    *slot = value;
+    VirtualProtect(slot, 4, old, &old);
+}
+
+/* Gfx3D vtables (exported ??_7<class>@@6B@): the drawing slots of the picture and buffer classes */
+static void census_vtables(HMODULE gfx)
+{
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((BYTE*)gfx + ((IMAGE_DOS_HEADER*)gfx)->e_lfanew);
+    IMAGE_EXPORT_DIRECTORY* ex = (void*)((BYTE*)gfx + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+    DWORD* names = (DWORD*)((BYTE*)gfx + ex->AddressOfNames);
+    WORD* ords = (WORD*)((BYTE*)gfx + ex->AddressOfNameOrdinals);
+    DWORD* funcs = (DWORD*)((BYTE*)gfx + ex->AddressOfFunctions);
+
+    for (DWORD i = 0; i < ex->NumberOfNames; i++)
+    {
+        const char* n = (const char*)gfx + names[i];
+
+        if (strncmp(n, "??_7", 4))
+            continue;
+
+        void** vt = (void**)((BYTE*)gfx + funcs[ords[i]]);
+        char cls[64];
+        const char* at = strchr(n + 4, '@');
+        int len = at ? (int)(at - (n + 4)) : 0;
+
+        _snprintf(cls, sizeof(cls), "%.*s", len, n + 4);
+
+        /* drawing slots only: Paint, PaintNoClip, Rotate, Stretch, Inverse; fills and effects on DBUFs */
+        static const BYTE slots[] = { 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68, 0x6C, 0x70, 0x74, 0x78, 0x7C, 0x80 };
+        BOOL dbuf = strcmp(cls, "RTBMP") && strcmp(cls, "VPaper");
+
+        if (strcmp(cls, "SBMP") && strcmp(cls, "RTBMP") && strcmp(cls, "CDD") && strcmp(cls, "DBUF") && strcmp(cls, "CDIB"))
+            continue;
+
+        for (int j = 0; j < (int)sizeof(slots) && (dbuf || slots[j] <= 0x20); j++)
+        {
+            int k = slots[j] / 4;
+
+            if (IsBadReadPtr(&vt[k], 4))
+                break;
+
+            char name[96];
+            _snprintf(name, sizeof(name), "vt %s+%02X", cls, k * 4);
+
+            void* s = census_stub(name, vt[k]);
+
+            if (s)
+                census_patch(&vt[k], s);
+        }
+    }
+}
+static void census_imports(HMODULE gfx)
+{
+    BYTE* base = (BYTE*)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+
+    for (IMAGE_IMPORT_DESCRIPTOR* d = (void*)(base + dir->VirtualAddress); d->Name; d++)
+    {
+        if (lstrcmpiA((const char*)base + d->Name, "Gfx3D.dll") || !d->OriginalFirstThunk)
+            continue;
+
+        DWORD* names = (DWORD*)(base + d->OriginalFirstThunk);
+        void** slot = (void**)(base + d->FirstThunk);
+
+        for (; *names; names++, slot++)
+        {
+            if (*names & 0x80000000)
+                continue;
+
+            const char* n = (const char*)base + *names + 2;
+
+            /* data imports (vtables, globals) are not functions */
+            if (!strncmp(n, "??_7", 4) || !strncmp(n, "?m_", 3) || strstr(n, "@@3"))
+                continue;
+
+            char name[96];
+            _snprintf(name, sizeof(name), "imp %s", n);
+
+            void* s = census_stub(name, *slot);
+
+            if (s)
+                census_patch(slot, s);
+
+            if (s && !strcmp(n, "?Paint@CDD@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z"))
+            {
+                g_cdd_paint = (CDDPAINTPROC)s;
+                census_patch(slot, (void*)trace_cdd_paint);
+            }
+            else if (s && !strcmp(n, "?Clear@DBUF@@UAEXHHHHH@Z"))
+            {
+                g_clear = (CLEARPROC)s;
+                census_patch(slot, (void*)trace_clear);
+            }
+        }
+    }
+}
+
+void poqhd_dev_frame()
+{
+    if (g_census)
+        InterlockedIncrement(&g_census_frames);
+
+    trace_frame();
+}
+
+static int census_cmp(const void* a, const void* b)
+{
+    LONG x = (*(CENSUS**)a)->count, y = (*(CENSUS**)b)->count;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static DWORD WINAPI census_thread(void* p)
+{
+    static CENSUS* order[CENSUS_MAX];
+
+    for (;;)
+    {
+        Sleep(10000);
+
+        LONG frames = InterlockedExchange(&g_census_frames, 0);
+        BOOL game = g_ddraw.width > 800;
+
+        for (int i = 0; i < g_census_n; i++)
+            order[i] = &g_census[i];
+
+        qsort(order, g_census_n, sizeof(order[0]), census_cmp);
+
+        if (game && frames > 0)
+            poqhd_log("census: %d frames, %dx%d\n", (int)frames, (int)g_ddraw.width, (int)g_ddraw.height);
+
+        for (int i = 0; i < g_census_n; i++)
+        {
+            LONG c = InterlockedExchange(&order[i]->count, 0);
+
+            if (game && frames > 0 && c > 0)
+                poqhd_log("census: %9.1f  %s\n", (double)c / frames, order[i]->name);
+        }
+    }
+
+    return 0;
+}
+
+static void census_init(HMODULE gfx)
+{
+    g_census = calloc(CENSUS_MAX, sizeof(CENSUS));
+    g_census_code = VirtualAlloc(NULL, CENSUS_MAX * 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+
+    if (!g_census || !g_census_code)
+        return;
+
+    g_vt_sbmp = (void*)GetProcAddress(gfx, "??_7SBMP@@6B@");
+    g_vt_rtbmp = (void*)GetProcAddress(gfx, "??_7RTBMP@@6B@");
+    g_vt_cdd = (void*)GetProcAddress(gfx, "??_7CDD@@6B@");
+    census_imports(gfx);
+    census_vtables(gfx);
+
+    HANDLE t = CreateThread(NULL, 0, census_thread, NULL, 0, NULL);
+
+    if (t)
+        CloseHandle(t);
+
+    poqhd_log("dev: draw census on, %d functions\n", g_census_n);
+}
 void poqhd_dev_init()
 {
     HMODULE gfx = GetModuleHandleA("Gfx3D.dll");
@@ -381,6 +832,9 @@ void poqhd_dev_init()
         (void*)GetProcAddress(gfx, "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z"), (void*)dev_create_xbmp);
 
     poqhd_log("dev: art dump %s to %s\n", g_create_xbmp && g_create_sbmp ? "on" : "unavailable", g_dump_dir);
+
+    if (GetFileAttributesA("census") != INVALID_FILE_ATTRIBUTES || getenv("POQHD_CENSUS"))
+        census_init(gfx);
 }
 
 #endif

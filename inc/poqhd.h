@@ -122,7 +122,17 @@ void poqhd_weather_init();
 void poqhd_glow_init();
 void poqhd_memlog_init();
 void poqhd_hang_init();
-void poqhd_dev_init();      /* development build only */
+/* development build only */
+void poqhd_dev_init();
+void poqhd_dev_frame();
+
+/* development build: one frame's drawing operations, see poqhd_dev.c */
+#ifdef POQHD_DEV
+void poqhd_trace(const char* op, const void* src, const void* dst, int x, int y, int w, int h, DWORD flags);
+#define POQHD_TRACE(...) poqhd_trace(__VA_ARGS__)
+#else
+#define POQHD_TRACE(...) ((void)0)
+#endif
 
 /* redrawn pictures (poqhd_hdart.c) */
 #define POQHD_MAX_ART 1024
