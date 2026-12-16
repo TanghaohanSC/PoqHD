@@ -966,7 +966,7 @@ static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 
 static PAINTSHORTPROC g_sbmp_paint, g_rtbmp_paint;
 static PAINTLONGPROC g_sbmp_paint_long, g_rtbmp_paint_long;
-static PAINTNOCLIPPROC g_sbmp_noclip, g_rtbmp_noclip;
+static PAINTNOCLIPPROC g_rtbmp_noclip;
 static DTORPROC g_sbmp_dtor, g_rtbmp_dtor;
 static PAINTSHORTPROC g_imp_paint;
 static PAINTLONGPROC g_imp_paint_long;
@@ -974,6 +974,7 @@ static PAINTNOCLIPPROC g_imp_noclip;
 static CLEARPROC g_sbmp_clear, g_sbmp_fclear, g_cdd_clear, g_cdd_fclear, g_imp_clear, g_imp_fclear;
 static void* g_sbmp_vtbl;
 static void* g_rtbmp_vtbl;
+static volatile LONG g_rec_added;    /* records added so far (a drawing call that adds none drew what is not known) */
 
 /* the ddraw surface behind a CDD destination */
 static SURFACE* hdart_dst_surface(BYTE* dst)
@@ -1138,13 +1139,39 @@ static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
 
 /* the light of the lit records being added (game thread): set while the light functions record */
 static int g_rec_light, g_rec_lv;
+static int g_rec_flip;      /* the next records' flip */
+static int g_paint_flip;    /* the paint being followed is mirrored (InversePaint) */
 
 static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
+    InterlockedIncrement(&g_rec_added);
     hdart_rect_and(&r, 0, 0, w, h);
 
     if (r.right <= r.left || r.bottom <= r.top)
         return;
+
+#ifdef POQHD_DEV
+    /* where the records not drawn on the GPU come from: each place once */
+    extern IMAGE_DOS_HEADER __ImageBase;
+    if (mode == POQHD_REC_OTHER)
+    {
+        static void* seen[64];
+        static int seen_n;
+        void* at = __builtin_return_address(0);
+        void* key = (BYTE*)at + (w << 12) + h * 7 + (r.right - r.left) * 13;    /* the place, the buffer, the size */
+        int i = 0;
+
+        while (i < seen_n && seen[i] != key)
+            i++;
+
+        if (i == seen_n && seen_n < 64)
+        {
+            seen[seen_n++] = key;
+            poqhd_log("hdart: OTHER record from ddraw+%X %d,%d-%d,%d into %dx%d\n", (unsigned)((BYTE*)at - (BYTE*)&__ImageBase),
+                (int)r.left, (int)r.top, (int)r.right, (int)r.bottom, w, h);
+        }
+    }
+#endif
 
     if (!*lp)
     {
@@ -1157,6 +1184,8 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     POQHD_ART_LIST* l = *lp;
     POQHD_ART_REC n = { (short)art, (BYTE)mode, (BYTE)param, (short)dx, (short)dy,
         (short)r.left, (short)r.top, (short)r.right, (short)r.bottom, color };
+
+    n.flip = (BYTE)g_rec_flip;
 
     if (mode & POQHD_REC_LIT)
     {
@@ -1422,7 +1451,7 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
     }
 
     POQHD_ART_LIST* copy = malloc(sizeof(POQHD_ART_LIST));
-    int light = g_rec_light, lv = g_rec_lv;
+    int light = g_rec_light, lv = g_rec_lv, flip = g_rec_flip;
 
     if (!copy)
         return;
@@ -1456,14 +1485,38 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         if (mode == POQHD_REC_LIT)
             m = !(m & POQHD_REC_LIT) && base != POQHD_REC_OTHER ? m | POQHD_REC_LIT : POQHD_REC_OTHER;
 
+#ifdef POQHD_DEV
+        if ((m & ~POQHD_REC_LIT) == POQHD_REC_OTHER)
+        {
+            static DWORD seen[32];
+            static int seen_n;
+            DWORD key = (o->mode << 24) | (mode << 16) | ((w << 4) ^ h);
+            int k = 0;
+
+            while (k < seen_n && seen[k] != key)
+                k++;
+
+            if (k == seen_n && seen_n < 32)
+            {
+                seen[seen_n++] = key;
+                poqhd_log("hdart: carried as OTHER: record mode %02X art %d light %d (%d,%d-%d,%d, record %d of %d), copied %s (mode %d) "
+                    "by %d,%d into %dx%d at %d,%d-%d,%d\n",
+                    o->mode, o->art, o->light, o->x0, o->y0, o->x1, o->y1, i, copy->n, mode == POQHD_REC_LIT ? "lit" : "plainly", mode,
+                    ox, oy, w, h, (int)r.left, (int)r.top, (int)r.right, (int)r.bottom);
+            }
+        }
+#endif
+
         /* lit before: its own light; lit now: the light it is copied through */
         g_rec_light = (o->mode & POQHD_REC_LIT) ? o->light : light;
         g_rec_lv = (o->mode & POQHD_REC_LIT) ? o->lv : lv;
+        g_rec_flip = o->flip;
         hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
     }
 
     g_rec_light = light;
     g_rec_lv = lv;
+    g_rec_flip = flip;
 
     if (copy->grid && !(*dst ? (*dst)->grid : 0) && *dst)
         (*dst)->grid = copy->grid;
@@ -1558,6 +1611,7 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
     int param;
     int mode = hdart_mode(self, flags, &param);
 
+#ifdef POQHD_DEV
     if (mode == POQHD_REC_OTHER && all)
     {
         /* which ways of painting are not drawn on the GPU yet: each once */
@@ -1577,6 +1631,7 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
                 *(int*)(self + 0xC), *(int*)(self + 0x10));
         }
     }
+#endif
 
     /* a picture of the game's resources (made into one now when it is not a buffer) */
     if (art < 0 && !listed && *(void**)self == g_rtbmp_vtbl)
@@ -1611,6 +1666,29 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
         }
     }
 
+    /*
+     * Mirrored (InversePaint): the source's columns (rows) from its right
+     * (bottom) edge, sx (sy) not used; as the whole picture mirrored, at
+     * x + w - its width (y + h - its height). A buffer's records mirrored are
+     * not followed.
+     */
+    if (g_paint_flip)
+    {
+        POQHD_ART* a = art >= 0 && mode != POQHD_REC_ALPHA ? &g_art[art] : NULL;
+
+        if (a)
+        {
+            g_rec_flip = g_paint_flip;
+            hdart_list_add(to, dw, dh, art, (g_paint_flip & POQHD_FLIP_X) ? x + w - a->w : x - sx,
+                (g_paint_flip & POQHD_FLIP_Y) ? y + h - a->h : y - sy, r, mode, param, 0);
+            g_rec_flip = 0;
+        }
+        else
+            hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+
+        return;
+    }
+
     if (art >= 0)
         hdart_list_add(to, dw, dh, art, x - sx, y - sy, r, mode, param, 0);
     else if (listed)
@@ -1626,6 +1704,7 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
     }
     else
     {
+#ifdef POQHD_DEV
         static int told;
 
         if (told < 12 && !IsBadReadPtr(self, 0x44))
@@ -1634,6 +1713,7 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
             poqhd_log("gpu: unknown source %s %dx%d %dbpp flags %X\n", *(void**)self == g_rtbmp_vtbl ? "RTBMP" :
                 *(void**)self == g_sbmp_vtbl ? "SBMP" : "other", *(int*)(self + 0xC), *(int*)(self + 0x10), self[0x40], (unsigned)flags);
         }
+#endif
 
         hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);    /* a buffer of unknown content, a glyph */
     }
@@ -1681,17 +1761,26 @@ static int __attribute__((thiscall)) hdart_imp_paint_long(BYTE* self, BYTE* dst,
     return r;
 }
 
-static int __attribute__((thiscall)) hdart_sbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
-{
-    int r = g_sbmp_noclip(self, dst, x, y, flags);
-    hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL, flags, "SBMP.NoClip");
-    return r;
-}
 
 static int __attribute__((thiscall)) hdart_rtbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     int r = g_rtbmp_noclip(self, dst, x, y, flags);
     hdart_painted(self, dst, x, y, *(int*)(self + 0xC), *(int*)(self + 0x10), 0, 0, NULL, flags, "RTBMP.NoClip");
+    return r;
+}
+
+/* InversePaint (RTBMP; VPaper's draws nothing): direction 1 mirrored left to right, 2 top to bottom, else as Paint */
+typedef int(__attribute__((thiscall))* PAINTINVERSEPROC)(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags,
+    int dir, void* clip);
+static PAINTINVERSEPROC g_rtbmp_inverse;
+
+static int __attribute__((thiscall)) hdart_rtbmp_inverse(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags,
+    int dir, void* clip)
+{
+    int r = g_rtbmp_inverse(self, dst, x, y, w, h, sx, sy, flags, dir, clip);
+    g_paint_flip = dir == 1 ? POQHD_FLIP_X : dir == 2 ? POQHD_FLIP_Y : 0;
+    hdart_painted(self, dst, x, y, w, h, dir == 1 ? 0 : sx, dir == 2 ? 0 : sy, clip, flags, "RTBMP.Inverse");
+    g_paint_flip = 0;
     return r;
 }
 
@@ -1834,6 +1923,359 @@ static void* __attribute__((thiscall)) hdart_rtbmp_dtor(BYTE* self, int flags)
     return g_rtbmp_dtor(self, flags);
 }
 
+/*
+ * ---- the other drawing (GPU drawing) ----
+ *
+ * Every Gfx3D call that draws into a buffer: the buffer classes share their
+ * virtual table's layout (0x0C-0x20 paint the object into the buffer given
+ * first, 0x38-0x80 draw on the object itself), and the executable calls some
+ * of them directly too. A call that adds no record drew what is not known:
+ * the buffer's view gets an OTHER record, so the frame shows the game's
+ * pixels there. All their arguments are 4 bytes (floats too): the calls are
+ * passed on by count.
+ */
+#define TC __attribute__((thiscall))
+#define P0
+#define P1 , int a1
+#define P2 P1, int a2
+#define P3 P2, int a3
+#define P4 P3, int a4
+#define P5 P4, int a5
+#define P6 P5, int a6
+#define P7 P6, int a7
+#define P8 P7, int a8
+#define P9 P8, int a9
+#define P10 P9, int a10
+#define P11 P10, int a11
+#define A0
+#define A1 , a1
+#define A2 A1, a2
+#define A3 A2, a3
+#define A4 A3, a4
+#define A5 A4, a5
+#define A6 A5, a6
+#define A7 A6, a7
+#define A8 A7, a8
+#define A9 A8, a9
+#define A10 A9, a10
+#define A11 A10, a11
+
+#define VSLOTS (0x8C / 4)
+
+typedef struct
+{
+    void** vtbl;
+    void* orig[VSLOTS];
+} VORIG;
+
+static VORIG g_vorig[8];
+static int g_vorig_n;
+static void* g_iorig[32];
+
+static void* hdart_vorig(BYTE* self, int slot)
+{
+    void** v = *(void***)self;
+
+    for (int i = 0; i < g_vorig_n; i++)
+        if (g_vorig[i].vtbl == v)
+            return g_vorig[i].orig[slot];
+
+    return NULL;
+}
+
+static void hdart_unknown(BYTE* dst, LONG before, const char* what)
+{
+    if (!g_gpu || g_rec_added != before || TlsGetValue(g_tls))
+        return;
+
+    int dw, dh;
+    RECT clip;
+    POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &clip);
+
+    if (!to)
+        return;
+
+    hdart_list_add(to, dw, dh, -1, 0, 0, clip, POQHD_REC_OTHER, 0, 0);
+
+#ifdef POQHD_DEV
+    /* each kind once */
+    static const char* seen[64];
+    static int seen_n;
+    int i = 0;
+
+    while (i < seen_n && seen[i] != what)
+        i++;
+
+    if (i == seen_n && seen_n < 64)
+    {
+        seen[seen_n++] = what;
+        poqhd_log("hdart: drawn without records by %s into a %dx%d %s\n", what, dw, dh, hdart_dst_surface(dst) ? "surface" : "buffer");
+    }
+#endif
+}
+
+/* a virtual call: the object's own (its class's function in that slot) */
+#define VSLOT(s, n, dst) \
+    static int TC hdart_v##s(BYTE* self P##n) \
+    { \
+        LONG before = g_rec_added; \
+        int r = ((int (TC*)(BYTE* P##n))hdart_vorig(self, 0x##s / 4))(self A##n); \
+        hdart_unknown(dst, before, "slot " #s); \
+        return r; \
+    }
+
+VSLOT(0C, 9, (BYTE*)a1)
+VSLOT(10, 5, (BYTE*)a1)
+VSLOT(14, 4, (BYTE*)a1)
+VSLOT(18, 6, (BYTE*)a1)
+VSLOT(1C, 11, (BYTE*)a1)
+VSLOT(20, 10, (BYTE*)a1)
+VSLOT(38, 0, self)
+VSLOT(3C, 0, self)
+VSLOT(4C, 2, self)
+VSLOT(50, 3, self)
+VSLOT(54, 6, self)
+VSLOT(58, 5, self)
+VSLOT(5C, 1, self)
+VSLOT(60, 6, self)
+VSLOT(64, 5, self)
+VSLOT(68, 1, self)
+VSLOT(6C, 5, self)
+VSLOT(70, 4, self)
+VSLOT(74, 7, self)
+VSLOT(78, 6, self)
+VSLOT(7C, 3, self)
+VSLOT(80, 8, self)
+
+/* a direct call from the executable */
+#define ISLOT(id, n, dst) \
+    static int TC hdart_i##id(BYTE* self P##n) \
+    { \
+        LONG before = g_rec_added; \
+        int r = ((int (TC*)(BYTE* P##n))g_iorig[id])(self A##n); \
+        hdart_unknown(dst, before, g_inames[id]); \
+        return r; \
+    }
+
+static const char* g_inames[] =
+{
+    "?StretchPaint@DBUF@@UAEHPAV1@HHHHHHKHHPBVGRECT@@@Z",
+    "",    /* VPaper's paints draw nothing */
+    "",
+    "",
+    "",    /* CDD::Paint: hdart_cdd_painted */
+    "",
+    "?Out@CTextDevice@@QAEXPAVDBUF@@PA_WHHH@Z",
+    "?OutInt@CTextDevice@@QAEXPAVDBUF@@HHHH@Z",
+    "?SetPixel@DBUF@@UAEXHHH@Z",
+    "?SetPixel@DBUF@@UAEXHABVGPOINT@@@Z",
+    "?Rectangle@DBUF@@UAEXHHHHHHPBVGRECT@@@Z",
+    "?Line@DBUF@@UAEXHHHHHPBVGRECT@@@Z",
+    "?Flat@DBUF@@UAEXHHHHHHPAXPBVGRECT@@@Z",
+    "?Flat3232@DBUF@@UAEXHHPAX@Z",
+    "?DeclineByPixelShade@DBUF@@QAEXHHHH@Z",
+    "?DeclineFast@DBUF@@UAEXHHHH@Z",
+    "?Decline@DBUF@@UAEXHHHHH@Z",
+    "?Convet565To555@DBUF@@UAEXXZ",
+    "?Convet555To565@DBUF@@UAEXXZ",
+    "?Clear@DBUF@@UAEXH@Z",
+    "?Clear@DBUF@@UAEXHHHHHPAVGRECT@@@Z",
+    "?FastClear16@DBUF@@UAEXHHHHHPAVGRECT@@@Z",
+    "?FastClear16@DBUF@@UAEXH@Z",
+};
+
+ISLOT(0, 11, (BYTE*)a1)
+ISLOT(1, 6, (BYTE*)a1)
+ISLOT(2, 4, (BYTE*)a1)
+ISLOT(3, 5, (BYTE*)a1)
+ISLOT(4, 9, (BYTE*)a1)
+ISLOT(5, 10, (BYTE*)a1)
+ISLOT(6, 5, (BYTE*)a1)
+ISLOT(7, 5, (BYTE*)a1)
+ISLOT(8, 3, self)
+ISLOT(9, 2, self)
+ISLOT(10, 7, self)
+ISLOT(11, 6, self)
+ISLOT(12, 8, self)
+ISLOT(13, 3, self)
+ISLOT(14, 4, self)
+ISLOT(15, 4, self)
+ISLOT(16, 5, self)
+ISLOT(17, 0, self)
+ISLOT(18, 0, self)
+ISLOT(19, 1, self)
+ISLOT(20, 6, self)
+ISLOT(21, 6, self)
+ISLOT(22, 1, self)
+
+static void* const g_iwrap[] =
+{
+    hdart_i0, hdart_i1, hdart_i2, hdart_i3, hdart_i4, hdart_i5, hdart_i6, hdart_i7, hdart_i8, hdart_i9, hdart_i10, hdart_i11,
+    hdart_i12, hdart_i13, hdart_i14, hdart_i15, hdart_i16, hdart_i17, hdart_i18, hdart_i19, hdart_i20, hdart_i21, hdart_i22,
+};
+
+static const struct
+{
+    int slot;
+    void* wrap;
+    BOOL dbuf;    /* only a buffer's (a picture has nothing there, or its own) */
+} g_vwrap[] =
+{
+    { 0x0C, hdart_v0C, FALSE }, { 0x10, hdart_v10, FALSE }, { 0x14, hdart_v14, FALSE }, { 0x18, hdart_v18, FALSE },
+    { 0x1C, hdart_v1C, FALSE }, { 0x20, hdart_v20, FALSE }, { 0x38, hdart_v38, TRUE }, { 0x3C, hdart_v3C, TRUE },
+    { 0x4C, hdart_v4C, TRUE }, { 0x50, hdart_v50, TRUE }, { 0x54, hdart_v54, TRUE }, { 0x58, hdart_v58, TRUE },
+    { 0x5C, hdart_v5C, TRUE }, { 0x60, hdart_v60, TRUE }, { 0x64, hdart_v64, TRUE }, { 0x68, hdart_v68, TRUE },
+    { 0x6C, hdart_v6C, TRUE }, { 0x70, hdart_v70, TRUE }, { 0x74, hdart_v74, TRUE }, { 0x78, hdart_v78, TRUE },
+    { 0x7C, hdart_v7C, TRUE }, { 0x80, hdart_v80, TRUE },
+};
+
+/*
+ * A ddraw surface (CDD) painted into a buffer: its records go along (as a
+ * blit's); one without (the game wrote its pixels) is a picture of its pixels
+ * as they are now when small, else the game's pixels are shown there. Into
+ * another CDD with flags 0 (keyed) or 1 (opaque) it is a BltFast, which the
+ * ddraw layer follows.
+ */
+static PAINTLONGPROC g_cdd_paint_long, g_imp_cdd_paint_long;
+
+static void hdart_cdd_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
+{
+    if (!g_gpu || !dst || self == dst || TlsGetValue(g_tls))
+        return;
+
+    int dw, dh;
+    RECT dclip, r = { x, y, x + w, y + h };
+    POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &dclip);
+    SURFACE* s = hdart_dst_surface(self);
+
+    if (!to || (flags <= 1 && hdart_dst_surface(dst)))
+        return;
+
+    if (clip)
+        hdart_rect_and(&r, clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
+
+    hdart_rect_and(&r, dclip.left, dclip.top, dclip.right, dclip.bottom);
+
+    if (r.right <= r.left || r.bottom <= r.top)
+        return;
+
+    const char* how = "not known";
+    int art = -1, mode = flags == 1 ? POQHD_REC_OPAQUE : POQHD_REC_KEYED;
+
+    if (s && flags <= 1 && s->hd && s->hd->n)
+    {
+        how = "its records";
+        hdart_list_carry(to, dw, dh, s->hd, x - sx, y - sy, r, mode);
+    }
+    else if (s && flags <= 1 && s->bpp == 16 && s->surface && w > 0 && h > 0 && w * h <= 65536 &&
+        sx >= 0 && sy >= 0 && sx + w <= s->width && sy + h <= s->height)
+    {
+        WORD* px = malloc((size_t)w * h * 2);
+
+        if (px)
+        {
+            for (int j = 0; j < h; j++)
+                memcpy(px + j * w, s->surface + (sy + j) * s->pitch + sx * 2, (size_t)w * 2);
+
+            EnterCriticalSection(&g_cs);
+            art = hdart_art_for(px, w, h, TRUE);    /* takes the pixels */
+            LeaveCriticalSection(&g_cs);
+        }
+
+        if (art >= 0)
+        {
+            how = "its pixels now";
+            hdart_list_add(to, dw, dh, art, x, y, r, mode, 0, 0);
+        }
+    }
+
+    if (art < 0 && strcmp(how, "its records"))
+        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+
+#ifdef POQHD_DEV
+    static DWORD seen[32];
+    static int seen_n;
+    DWORD key = (s ? (DWORD)(s->width << 16 | s->height) : 0) ^ (flags << 28) ^ (DWORD)(w * 31 + h);
+    int i = 0;
+
+    while (i < seen_n && seen[i] != key)
+        i++;
+
+    if (i == seen_n && seen_n < 32)
+    {
+        seen[seen_n++] = key;
+        poqhd_log("hdart: CDD painted: a %dx%d surface (%d records) %d,%d %dx%d flags %X into %dx%d at %d,%d: %s\n",
+            s ? s->width : 0, s ? s->height : 0, s && s->hd ? s->hd->n : 0, sx, sy, w, h, (unsigned)flags, dw, dh, x, y, how);
+    }
+#endif
+}
+
+static int __attribute__((thiscall)) hdart_cdd_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
+{
+    int r = g_cdd_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
+    hdart_cdd_painted(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return r;
+}
+
+static int __attribute__((thiscall)) hdart_imp_cdd_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
+{
+    int r = g_imp_cdd_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
+    hdart_cdd_painted(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return r;
+}
+
+static BOOL hdart_in_module(HMODULE m, void* p)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return p && VirtualQuery(p, &mbi, sizeof(mbi)) && mbi.AllocationBase == (void*)m;
+}
+
+static void* hdart_vtbl_patch(void** vtbl, int slot, void* hook);
+
+/* VPaper's paints: stubs that draw nothing (analysis/gfx3d_primitives.md) */
+static const char* const g_stub_names[] =
+{
+    "?Paint@VPaper@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z",
+    "?Paint@VPaper@@UAEHPAVDBUF@@HHKPBVGRECT@@@Z",
+    "?PaintNoClip@VPaper@@UAEHPAVDBUF@@HHW4PAINT_TYPE@@@Z",
+    "?RotatePaint@VPaper@@UAEHPAVDBUF@@HHMMPBVGRECT@@@Z",
+    "?StretchPaint@VPaper@@UAEHPAVDBUF@@HHHHHHKHHPBVGRECT@@@Z",
+    "?InversePaint@VPaper@@UAEHPAVDBUF@@HHHHHHKW4PAINT_DIRECTION@@PBVGRECT@@@Z",
+};
+
+static BOOL hdart_stub(HMODULE gfx, void* fn)
+{
+    for (int i = 0; i < (int)(sizeof(g_stub_names) / sizeof(g_stub_names[0])); i++)
+        if (fn == (void*)GetProcAddress(gfx, g_stub_names[i]))
+            return TRUE;
+
+    return FALSE;
+}
+
+/* the drawing slots of a class not taken by a hook of their own */
+static void hdart_vtbl_wrap(HMODULE gfx, const char* name, BOOL dbuf, int extra, void* extra_wrap)
+{
+    void** v = (void**)GetProcAddress(gfx, name);
+
+    if (!v || g_vorig_n == sizeof(g_vorig) / sizeof(g_vorig[0]))
+        return;
+
+    VORIG* o = &g_vorig[g_vorig_n++];
+    o->vtbl = v;
+
+    for (int i = 0; i < (int)(sizeof(g_vwrap) / sizeof(g_vwrap[0])) + (extra ? 1 : 0); i++)
+    {
+        BOOL last = i == (int)(sizeof(g_vwrap) / sizeof(g_vwrap[0]));
+        int slot = last ? extra : g_vwrap[i].slot;
+
+        if ((!last && g_vwrap[i].dbuf && !dbuf) || !hdart_in_module(gfx, v[slot / 4]) || hdart_stub(gfx, v[slot / 4]))
+            continue;
+
+        o->orig[slot / 4] = v[slot / 4];
+        hdart_vtbl_patch(v, slot / 4, last ? extra_wrap : g_vwrap[i].wrap);
+    }
+}
+
 /* ---- records carried by blits ---- */
 
 void poqhd_hdart_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s, BOOL keyed)
@@ -1974,7 +2416,7 @@ void poqhd_hdart_init()
     g_sbmp_dtor = hdart_vtbl_patch(sbmp, 0, (void*)hdart_sbmp_dtor);
     g_sbmp_paint_long = hdart_vtbl_patch(sbmp, 0x0C / 4, (void*)hdart_sbmp_paint_long);
     g_sbmp_paint = hdart_vtbl_patch(sbmp, 0x10 / 4, (void*)hdart_sbmp_paint);
-    g_sbmp_noclip = hdart_vtbl_patch(sbmp, 0x14 / 4, (void*)hdart_sbmp_noclip);
+    /* (SBMP's 0x14 is VPaper's PaintNoClip, which draws nothing; its own is 0x88) */
     g_rtbmp_dtor = hdart_vtbl_patch(rtbmp, 0, (void*)hdart_rtbmp_dtor);
     g_rtbmp_paint_long = hdart_vtbl_patch(rtbmp, 0x0C / 4, (void*)hdart_rtbmp_paint_long);
     g_rtbmp_paint = hdart_vtbl_patch(rtbmp, 0x10 / 4, (void*)hdart_rtbmp_paint);
@@ -1990,12 +2432,36 @@ void poqhd_hdart_init()
         {
             g_cdd_clear = hdart_vtbl_patch(cdd, 0x58 / 4, (void*)hdart_cdd_clear);
             g_cdd_fclear = hdart_vtbl_patch(cdd, 0x64 / 4, (void*)hdart_cdd_fclear);
+            g_cdd_paint_long = hdart_vtbl_patch(cdd, 0x0C / 4, (void*)hdart_cdd_paint_long);
         }
+
+        g_imp_cdd_paint_long = (PAINTLONGPROC)GetProcAddress(gfx, "?Paint@CDD@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z");
+        hdart_import_patch(exe, (void*)g_imp_cdd_paint_long, (void*)hdart_imp_cdd_paint_long);
 
         g_imp_clear = (CLEARPROC)GetProcAddress(gfx, "?Clear@DBUF@@UAEXHHHHH@Z");
         g_imp_fclear = (CLEARPROC)GetProcAddress(gfx, "?FastClear16@DBUF@@UAEXHHHHH@Z");
         hdart_import_patch(exe, (void*)g_imp_clear, (void*)hdart_imp_clear);
         hdart_import_patch(exe, (void*)g_imp_fclear, (void*)hdart_imp_fclear);
+
+        g_rtbmp_inverse = hdart_vtbl_patch(rtbmp, 0x20 / 4, (void*)hdart_rtbmp_inverse);
+
+        /* the other drawing: what it drew is the game's */
+        hdart_vtbl_wrap(gfx, "??_7DBUF@@6B@", TRUE, 0, NULL);
+        hdart_vtbl_wrap(gfx, "??_7CDD@@6B@", TRUE, 0, NULL);
+        hdart_vtbl_wrap(gfx, "??_7SBMP@@6B@", TRUE, g_imp_noclip ? 0x88 : 0, (void*)hdart_imp_noclip);    /* its own PaintNoClip: a picture */
+        hdart_vtbl_wrap(gfx, "??_7WINDBUF@@6B@", TRUE, 0, NULL);
+        hdart_vtbl_wrap(gfx, "??_7RTBMP@@6B@", FALSE, 0, NULL);
+        hdart_vtbl_wrap(gfx, "??_7VPaper@@6B@", FALSE, 0, NULL);
+
+        int imports = 0;
+
+        for (int i = 0; i < (int)(sizeof(g_inames) / sizeof(g_inames[0])); i++)
+        {
+            g_iorig[i] = g_inames[i][0] ? GetProcAddress(gfx, g_inames[i]) : NULL;
+            imports += hdart_import_patch(exe, g_iorig[i], g_iwrap[i]) != NULL;
+        }
+
+        poqhd_log("hdart: %d drawing classes, %d drawing imports followed\n", g_vorig_n, imports);
     }
 
     g_create_xbmp = hdart_import_patch(exe, create, (void*)hdart_create_xbmp);

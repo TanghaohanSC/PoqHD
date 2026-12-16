@@ -30,6 +30,8 @@ foreach ($c in Get-ChildItem "$p\src" -Filter *.c) {
     }
 }
 if ($fail) { throw 'compile failed' }
-& $cc '-Wl,--enable-stdcall-fixup' -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid 2>&1
+$lflags = @()
+if ($Dev) { $lflags += "-Wl,-Map=$p\ddraw-dev.map" }    # dev: where the ddraw+offsets in the log are
+& $cc '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 Get-Item $dll | Select-Object Name, Length, LastWriteTime

@@ -138,12 +138,14 @@ typedef struct
     /* GPU drawing: the frame's squares that the records reproduce (R8, 255 = yes) */
     D3D11TEX gpu_mask;
     BOOL gpu_on;
-    WORD* gpu_px;                   /* the frame redone from the records */
+    BYTE* gpu_tile;                 /* per square: 255 drawn from the records, 0 the game's frame */
+    short* gpu_min;                 /* per square: the last record covering all of it (those before are not drawn there) */
+#ifdef POQHD_DEV
+    WORD* gpu_px;                   /* the check: the frame redone from the records */
     BYTE* gpu_st;                   /* per pixel: 0 not drawn, 1 drawn, 2 drawn in a way not redone */
     short* gpu_owner;               /* the record that drew it last */
-    short* gpu_base;                /* the record that last drew it over everything below */
-    short* gpu_min;                 /* per square: the records before this one are covered there */
-    BYTE* gpu_tile;
+    BYTE* gpu_check;                /* per square, 255 where the redone frame is the game's */
+#endif
     int gpu_w, gpu_h;
     float qp2[4];                   /* the next quad's p2 */
     float qp3[4];                   /* and p3 */
@@ -170,15 +172,16 @@ typedef struct
      * depth buffer, each record is drawn at its own number and only where
      * that is not below it (early depth test).
      */
-    D3D11TEX base_tex;
+
     ID3D11Texture2D* depth_tex;
     ID3D11DepthStencilView* dsv;
     int depth_w, depth_h;
-    ID3D11PixelShader* ps_depth;
+
     ID3D11DepthStencilState* ds_write;
     ID3D11DepthStencilState* ds_test;
     ID3D11DepthStencilState* ds_off;
     ID3D11BlendState* blend_none;   /* no colour written */
+    ID3D11PixelShader* ps_cover;    /* the cover depth's records */
     BOOL depth_on;                  /* this frame's records are depth tested */
 
     /* weather particles */
@@ -688,6 +691,8 @@ static const char SHADERS_HLSL[] =
     "    else\n"
     "    {\n"
     "        float2 ip = fp - p0.xy;\n"
+    "        if (k & 64) ip.x = p0.z - ip.x;\n"    /* mirrored (within its size) */
+    "        if (k & 128) ip.y = p0.w - ip.y;\n"
     "        float2 uv = float2(p1.x + ip.x / p0.z * p1.y, ip.y / p0.w);\n"
     /*
      * Originals (8): colour filtered, see-through exactly on the original's
@@ -738,12 +743,7 @@ static const char SHADERS_HLSL[] =
     "    o.pos.z = (o.d.z + 0.5) / 65535.0;    /* half a step above its own cover depth: never below it by rounding */\n"
     "    return o;\n"
     "}\n"
-    /* the depth of a pixel: the number of the record that covers it (t10, frame pixels) */
-    "Texture2D<uint> tb : register(t10);\n"
-    "float ps_depth(VO i) : SV_Depth\n"
-    "{\n"
-    "    return tb.Load(int3(int2(i.uv), 0)) / 65535.0;\n"
-    "}\n"
+
     "float4 cubic_atlas(float2 tp, float page)\n"
     "{\n"
     "    float2 size; float n; ta.GetDimensions(size.x, size.y, n);\n"
@@ -779,7 +779,10 @@ static const char SHADERS_HLSL[] =
     "    if ((k & 3) == 2) c = float4(i.c.rgb, 1);\n"
     "    else\n"
     "    {\n"
-    "        float2 tp = i.c.xy + (fp - i.b.xy) * i.c.z;\n"
+    "        float2 ip = fp - i.b.xy;\n"
+    "        if (k & 64) ip.x = i.b.z - ip.x;\n"    /* mirrored (within its size) */
+    "        if (k & 128) ip.y = i.b.w - ip.y;\n"
+    "        float2 tp = i.c.xy + ip * i.c.z;\n"
     "        int2 lo = int2(i.c.xy), hi = int2(i.c.xy + i.b.zw * i.c.z) - 1;\n"
     /* an original (8): cubic; a redrawn one (more texels a pixel): bilinear. The outline is the original's either way */
     "        float2 asz; float an; ta.GetDimensions(asz.x, asz.y, an);\n"
@@ -801,6 +804,20 @@ static const char SHADERS_HLSL[] =
     "    }\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
     "    return c;\n"
+    "}\n"
+    /* the cover depth: a record's pixels that nothing shows through (its depth from vs_rec) */
+    "void ps_cover(RO i)\n"
+    "{\n"
+    "    uint k = (uint)i.d.y;\n"
+    "    if ((k & 3) == 0)\n"
+    "    {\n"
+    "        float2 ip = i.fp - i.b.xy;\n"
+    "        if (k & 64) ip.x = i.b.z - ip.x;\n"
+    "        if (k & 128) ip.y = i.b.w - ip.y;\n"
+    "        float2 tp = i.c.xy + ip * i.c.z;\n"
+    "        int2 lo = int2(i.c.xy), hi = int2(i.c.xy + i.b.zw * i.c.z) - 1;\n"
+    "        if (ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a < 0.5) discard;\n"
+    "    }\n"
     "}\n"
     "float4 ps_particle(PO i) : SV_Target\n"
     "{\n"
@@ -941,12 +958,6 @@ static BOOL d3d11_create_shaders()
         code->lpVtbl->Release(code);
     }
 
-    if (ok && d3d11_compile(compile, "ps_depth", "ps_4_1", &code))
-    {
-        ID3D11Device_CreatePixelShader(g_d3d11.device,
-            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_depth);
-        code->lpVtbl->Release(code);
-    }
 
     if (ok && d3d11_compile(compile, "ps_lf", "ps_4_1", &code))
     {
@@ -959,6 +970,13 @@ static BOOL d3d11_create_shaders()
     {
         ID3D11Device_CreatePixelShader(g_d3d11.device,
             code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_batch);
+        code->lpVtbl->Release(code);
+    }
+
+    if (ok && d3d11_compile(compile, "ps_cover", "ps_4_1", &code))
+    {
+        ID3D11Device_CreatePixelShader(g_d3d11.device,
+            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_cover);
         code->lpVtbl->Release(code);
     }
 
@@ -1063,6 +1081,7 @@ static BOOL d3d11_create_states()
 
     if (ok && FAILED(ID3D11Device_CreateBlendState(g_d3d11.device, &bld, &g_d3d11.blend_none)))
         g_d3d11.blend_none = NULL;
+
 
     return ok;
 }
@@ -1405,14 +1424,15 @@ BOOL d3d11_release()
     SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_rec);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_batch);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_lf);
-    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_depth);
+
     SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_write);
     SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_test);
     SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_off);
     SAFE_RELEASE(ID3D11BlendState, g_d3d11.blend_none);
+    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_cover);
     SAFE_RELEASE(ID3D11DepthStencilView, g_d3d11.dsv);
     SAFE_RELEASE(ID3D11Texture2D, g_d3d11.depth_tex);
-    d3d11_tex_free(&g_d3d11.base_tex);
+
     g_d3d11.depth_w = g_d3d11.depth_h = 0;
     SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.atlas_srv);
     SAFE_RELEASE(ID3D11Texture2D, g_d3d11.atlas);
@@ -1521,7 +1541,7 @@ static void d3d11_hdart_frame(const FRAMESRC* f)
 
         g_d3d11.hd_draw[i] = 0;
 
-        if (!a || a->state != POQHD_ART_DECODED)
+        if (!a || a->state != POQHD_ART_DECODED || r->flip)
             continue;
 
         for (int sy = 0; sy < 12; sy++)
@@ -1558,6 +1578,9 @@ static void d3d11_hdart_frame(const FRAMESRC* f)
 /* ---- GPU drawing (poqhd_hdart.c): the frame drawn from its records where they reproduce it ---- */
 
 #define GPU_SQUARE 16
+
+#ifdef POQHD_DEV
+/* ---- the check (development build): the frame redone from the records as the game draws it ---- */
 
 static WORD gpu_half(WORD a, WORD b)
 {
@@ -1620,10 +1643,8 @@ static void gpu_redo_rows(void* ctx, int b, int e)
     WORD* px = g_d3d11.gpu_px;
     BYTE* st = g_d3d11.gpu_st;
     short* owner = g_d3d11.gpu_owner;
-    short* base_of = g_d3d11.gpu_base;
 
     memset(st + b * W, 0, (size_t)(e - b) * W);
-    memset(base_of + b * W, 0, (size_t)(e - b) * W * 2);
 
     for (int i = 0; i < l->n; i++)
     {
@@ -1667,13 +1688,17 @@ static void gpu_redo_rows(void* ctx, int b, int e)
 
         for (int y = y0; y < y1; y++)
         {
-            const WORD* o = pic ? a->orig + (y - r->dy) * a->w - r->dx : NULL;
-            const BYTE* al = base == POQHD_REC_ALPHA ? a->alpha + (y - r->dy) * a->w - r->dx : NULL;
+            /* mirrored: the row and the columns from the other edge */
+            int oy = (r->flip & POQHD_FLIP_Y) ? a->h - 1 - (y - r->dy) : y - r->dy;
+            int fx = (r->flip & POQHD_FLIP_X) ? 1 : 0;
+            const WORD* o = pic ? a->orig + oy * a->w : NULL;
+            const BYTE* al = base == POQHD_REC_ALPHA ? a->alpha + oy * a->w : NULL;
             int row = y * W;
 
             for (int x = x0; x < x1; x++)
             {
                 WORD v;
+                int ox = fx ? a->w - 1 - (x - r->dx) : x - r->dx;
                 int level = lk == POQHD_LIGHT_FIXED ? r->lv : lk == POQHD_LIGHT_ROW ? poqhd_light_grid_level(grid, x, r->lv) :
                     lk == POQHD_LIGHT_GRID ? poqhd_light_grid_level(grid, x, y) : 0;
 
@@ -1683,12 +1708,12 @@ static void gpu_redo_rows(void* ctx, int b, int e)
                 }
                 else
                 {
-                    v = o[x];
+                    v = o[ox];
 
                     if (v == 0xF81F && base != POQHD_REC_OPAQUE)
                         continue;
 
-                    if (al && al[x] == 0)
+                    if (al && al[ox] == 0)
                         continue;
 
                     /* a lit sprite 50% over what is below: as the game blends it, over the lit scene */
@@ -1726,7 +1751,7 @@ static void gpu_redo_rows(void* ctx, int b, int e)
                         BYTE approx = (st[row + x] & 16) | (al ? 16 : 0);
 
                         v = base == POQHD_REC_HALF ? gpu_half(v, px[row + x]) :
-                            base == POQHD_REC_LEVEL ? gpu_level(v, px[row + x], r->param) : gpu_alpha(v, px[row + x], al[x]);
+                            base == POQHD_REC_LEVEL ? gpu_level(v, px[row + x], r->param) : gpu_alpha(v, px[row + x], al[ox]);
                         px[row + x] = v;
                         st[row + x] = mark | approx;
                         owner[row + x] = (short)i;
@@ -1740,7 +1765,6 @@ static void gpu_redo_rows(void* ctx, int b, int e)
                 px[row + x] = v;
                 st[row + x] = mark;
                 owner[row + x] = (short)i;
-                base_of[row + x] = (short)i;
             }
         }
 
@@ -1771,17 +1795,6 @@ static void gpu_compare_rows(void* ctx, int b, int e)
         for (int tx = 0; tx < tw; tx++)
         {
             int why = 0;    /* 0 the same, 1 not drawn, 2 not redone, 3 differs */
-            short low = 32767;
-
-            for (int y = ty * GPU_SQUARE; y < min((ty + 1) * GPU_SQUARE, H); y++)
-            {
-                const short* bo = g_d3d11.gpu_base + y * W;
-
-                for (int x = tx * GPU_SQUARE; x < min((tx + 1) * GPU_SQUARE, W); x++)
-                    low = min(low, bo[x]);
-            }
-
-            g_d3d11.gpu_min[ty * tw + tx] = low;
 
             for (int y = ty * GPU_SQUARE; y < min((ty + 1) * GPU_SQUARE, H) && why < 3; y++)
             {
@@ -1829,16 +1842,101 @@ static void gpu_compare_rows(void* ctx, int b, int e)
                 }
             }
 
-            g_d3d11.gpu_tile[ty * tw + tx] = why == 0 ? 255 : 0;
+            g_d3d11.gpu_check[ty * tw + tx] = why == 0 ? 255 : 0;
             InterlockedIncrement(&j->count[why]);
 
         }
     }
 }
+#endif
+
+static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha);
+static BOOL d3d11_art_solid(const BYTE* o, POQHD_ART* a, int dx, int dy, int x0, int y0, int x1, int y1);
+
 /*
- * Redoes the frame from the records at the game's resolution and compares it
- * with the game's frame (f): the squares where every pixel was drawn by records
- * the GPU can draw and comes out the same go into the square mask.
+ * The squares drawn from the records (255): all, but where a record shows
+ * that the GPU can not draw as the game did (a way of drawing not known, a
+ * picture not known or not all of it, a light not known); there the game's
+ * frame is shown. A list that lost records draws none. And per square the
+ * last record covering all of it (gpu_min): what is before it is not drawn
+ * there, and does not count. Returns how many squares are drawn.
+ */
+static int d3d11_gpu_classify(const POQHD_ART_LIST* l, int tw, int th)
+{
+    BYTE* t = g_d3d11.gpu_tile;
+    short* low = g_d3d11.gpu_min;
+    BOOL grid = poqhd_light_grid(l->grid) != NULL;
+    int W = g_ddraw.width, H = g_ddraw.height;
+
+    memset(t, l->overflow ? 0 : 255, (size_t)tw * th);
+
+    for (int s = 0; s < tw * th; s++)
+        low[s] = -1;
+
+    for (int i = l->n - 1; i >= 0 && !l->overflow; i--)
+    {
+        const POQHD_ART_REC* r = &l->r[i];
+        int base = r->mode & ~POQHD_REC_LIT;
+        int x0 = max((int)r->x0, 0), y0 = max((int)r->y0, 0), x1 = min((int)r->x1, W), y1 = min((int)r->y1, H);
+
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+
+        POQHD_ART* a = base == POQHD_REC_FILL ? NULL : poqhd_art(r->art);
+        BOOL pic = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE || base == POQHD_REC_HALF || base == POQHD_REC_LEVEL ||
+            base == POQHD_REC_ALPHA;
+        BOOL can = base == POQHD_REC_FILL ||
+            (pic && a && r->x0 - r->dx >= 0 && r->y0 - r->dy >= 0 && r->x1 - r->dx <= a->w && r->y1 - r->dy <= a->h &&
+            (base != POQHD_REC_ALPHA || (a->alpha && a->alpha != (BYTE*)1)));
+
+        /* lit: by its own light (a sprite's light blended in levels or by alpha is not drawn) */
+        if (can && (r->mode & POQHD_REC_LIT))
+            can = r->light && (r->light == POQHD_LIGHT_FIXED || grid) &&
+                !(r->light != POQHD_LIGHT_SCENE && (base == POQHD_REC_LEVEL || base == POQHD_REC_ALPHA));
+
+        /* what covers whole squares: fills, opaque paints, keyed pictures where they are solid */
+        int covers = can && (base == POQHD_REC_FILL || base == POQHD_REC_OPAQUE || (base == POQHD_REC_KEYED && !r->flip)) ? base : -1;
+        const BYTE* occ = covers == POQHD_REC_KEYED ? d3d11_art_occ(r->art, a, FALSE) : NULL;
+
+        if (covers == POQHD_REC_KEYED && !occ)
+            covers = -1;
+
+        for (int sy = y0 / GPU_SQUARE; sy <= (y1 - 1) / GPU_SQUARE; sy++)
+        {
+            for (int sx = x0 / GPU_SQUARE; sx <= (x1 - 1) / GPU_SQUARE; sx++)
+            {
+                int s = sy * tw + sx;
+
+                if (low[s] >= 0)
+                    continue;    /* covered there by one after it */
+
+                if (!can)
+                    t[s] = 0;
+
+                int qx0 = sx * GPU_SQUARE, qy0 = sy * GPU_SQUARE;
+                int qx1 = min(qx0 + GPU_SQUARE, W), qy1 = min(qy0 + GPU_SQUARE, H);
+
+                if (covers >= 0 && x0 <= qx0 && y0 <= qy0 && x1 >= qx1 && y1 >= qy1 &&
+                    (covers != POQHD_REC_KEYED || d3d11_art_solid(occ, a, r->dx, r->dy, qx0, qy0, qx1, qy1)))
+                    low[s] = (short)i;
+            }
+        }
+    }
+
+    int n = 0;
+
+    for (int s = 0; s < tw * th; s++)
+    {
+        n += t[s] == 255;
+        low[s] = max(low[s], 0);
+    }
+
+    return n;
+}
+/*
+ * The squares drawn from the records into the square mask; the development
+ * build also redoes the frame from the records and compares it with the
+ * game's frame (f).
  */
 static void d3d11_gpu_frame(const FRAMESRC* f)
 {
@@ -1852,27 +1950,28 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
 
     if (g_d3d11.gpu_w != W || g_d3d11.gpu_h != H)
     {
+        free(g_d3d11.gpu_tile);
+        free(g_d3d11.gpu_min);
+        g_d3d11.gpu_tile = malloc((size_t)tw * th);
+        g_d3d11.gpu_min = malloc((size_t)tw * th * sizeof(short));
+#ifdef POQHD_DEV
         free(g_d3d11.gpu_px);
         free(g_d3d11.gpu_st);
         free(g_d3d11.gpu_owner);
-        free(g_d3d11.gpu_tile);
-        free(g_d3d11.gpu_base);
-        free(g_d3d11.gpu_min);
-        g_d3d11.gpu_base = malloc((size_t)W * H * 2);
-        g_d3d11.gpu_min = malloc((size_t)tw * th * 2);
+        free(g_d3d11.gpu_check);
+        g_d3d11.gpu_check = malloc((size_t)tw * th);
         g_d3d11.gpu_px = malloc((size_t)W * H * 2);
         g_d3d11.gpu_st = malloc((size_t)W * H);
         g_d3d11.gpu_owner = malloc((size_t)W * H * 2);
-        g_d3d11.gpu_tile = malloc((size_t)tw * th);
+#endif
         g_d3d11.gpu_w = W;
         g_d3d11.gpu_h = H;
     }
 
-    WORD* px = g_d3d11.gpu_px;
-    BYTE* st = g_d3d11.gpu_st;
-    short* owner = g_d3d11.gpu_owner;
-
-    if (!px || !st || !owner || !g_d3d11.gpu_tile || !g_d3d11.gpu_base || !g_d3d11.gpu_min ||
+    if (!g_d3d11.gpu_tile || !g_d3d11.gpu_min ||
+#ifdef POQHD_DEV
+        !g_d3d11.gpu_px || !g_d3d11.gpu_st || !g_d3d11.gpu_owner || !g_d3d11.gpu_check ||
+#endif
         !d3d11_tex_alloc(&g_d3d11.gpu_mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
     {
         g_d3d11.gpu_w = 0;
@@ -1887,16 +1986,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     }
 
     const POQHD_ART_LIST* l = &g_d3d11.hd_list;
-    BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
-    GPUJOB j = { f, l, lit_ok, W, H, tw, poqhd_light_grid(l->grid), { 0 }, { 0 }, -1 };
-
-    /* the frame redone from the records, then compared square by square */
-    core_parallel_for(H, gpu_redo_rows, &j);
-    core_parallel_for(H, gpu_compare_rows, &j);
-
-    int ok = j.count[0], undrawn = j.count[1], other = j.count[2], differ = j.count[3];
-    LONG* differ_mode = j.differ_mode;
-    int sample_x = j.sample < 0 ? -1 : j.sample % W, sample_y = j.sample < 0 ? -1 : j.sample / W;
+    int drawn = d3d11_gpu_classify(l, tw, th);
     D3D11_MAPPED_SUBRESOURCE m;
 
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -1905,19 +1995,32 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             memcpy((BYTE*)m.pData + y * m.RowPitch, g_d3d11.gpu_tile + y * tw, tw);
 
         ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.gpu_mask.tex, 0);
-        g_d3d11.gpu_on = ok > 0;
-        g_d3d11.gpu_all = ok == tw * th;
+        g_d3d11.gpu_on = drawn > 0;
+        g_d3d11.gpu_all = drawn == tw * th;
     }
 
-    /* which record covers each pixel, for the depth test */
-    if (g_d3d11.gpu_on && g_d3d11.ps_depth && d3d11_tex_alloc(&g_d3d11.base_tex, W, H, DXGI_FORMAT_R16_UINT, TRUE) &&
-        SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.base_tex.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
-    {
-        for (int y = 0; y < H; y++)
-            memcpy((BYTE*)m.pData + y * m.RowPitch, g_d3d11.gpu_base + y * W, (size_t)W * 2);
+#ifdef POQHD_DEV
+    /*
+     * The check: the frame redone from the records at the game's resolution
+     * (with the game's integer light) and compared with the game's frame square
+     * by square. Squares drawn from the records that come out unlike the
+     * game's frame are records missing or wrong.
+     */
+    WORD* px = g_d3d11.gpu_px;
+    short* owner = g_d3d11.gpu_owner;
+    BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
+    GPUJOB j = { f, l, lit_ok, W, H, tw, poqhd_light_grid(l->grid), { 0 }, { 0 }, -1 };
 
-        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.base_tex.tex, 0);
-    }
+    core_parallel_for(H, gpu_redo_rows, &j);
+    core_parallel_for(H, gpu_compare_rows, &j);
+
+    int ok = j.count[0], undrawn = j.count[1], other = j.count[2], differ = j.count[3];
+    LONG* differ_mode = j.differ_mode;
+    int sample_x = j.sample < 0 ? -1 : j.sample % W, sample_y = j.sample < 0 ? -1 : j.sample / W;
+    int wrong = 0;
+
+    for (int s = 0; s < tw * th; s++)
+        wrong += g_d3d11.gpu_tile[s] == 255 && g_d3d11.gpu_check[s] != 255;
 
     static DWORD last_log;
     static int last_ok = -1;
@@ -1927,6 +2030,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
         last_log = GetTickCount();
         last_ok = ok;
 
+        poqhd_log("gpu: %d of %d squares drawn from the records, %d of them unlike the game's frame\n", drawn, tw * th, wrong);
 #ifdef POQHD_DEV
         /* lit records: with their own light (kind: scene, sprite, row, fixed), and without */
         int own[5] = { 0 };
@@ -2019,6 +2123,7 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
 #endif
         }
     }
+#endif
 }
 
 /*
@@ -2211,7 +2316,10 @@ static BOOL d3d11_atlas_get(int art, POQHD_ART* a, BOOL with_alpha, ATLAS_LOC* o
     return TRUE;
 }
 
-/* which 8x8 blocks of a picture have anything to show (with its own alpha: alpha above 0) */
+/*
+ * Which 8x8 blocks of a picture have anything to show (1; with its own alpha:
+ * alpha above 0), and which are solid, nothing seen through them (2).
+ */
 static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
 {
     static LONG occ_version[POQHD_MAX_ART];
@@ -2226,9 +2334,14 @@ static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
 
     int bw = (a->w + 7) / 8, bh = (a->h + 7) / 8;
     BYTE* o = calloc((size_t)bw * bh, 1);
+    BYTE* n = calloc((size_t)bw * bh, 1);    /* pixels shown, per block */
 
-    if (!o)
+    if (!o || !n)
+    {
+        free(o);
+        free(n);
         return NULL;
+    }
 
     for (int y = 0; y < a->h; y++)
     {
@@ -2236,13 +2349,40 @@ static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
         {
             int i = y * a->w + x;
 
-            if (a->orig[i] != 0xF81F && (!with_alpha || a->alpha[i]))
-                o[(y / 8) * bw + x / 8] = 1;
+            if (a->orig[i] != 0xF81F && (!with_alpha || a->alpha[i] == 255 || (a->alpha[i] && (n[(y / 8) * bw + x / 8] |= 0x80, 1))))
+                n[(y / 8) * bw + x / 8]++;
         }
     }
 
+    for (int by = 0; by < bh; by++)
+    {
+        for (int bx = 0; bx < bw; bx++)
+        {
+            int c = n[by * bw + bx], all = (min(a->w - bx * 8, 8)) * (min(a->h - by * 8, 8));
+
+            o[by * bw + bx] = c ? 1 | ((c & 0x7F) == all && !(c & 0x80) ? 2 : 0) : 0;
+        }
+    }
+
+    free(n);
     g_d3d11.occ[art] = o;
     return o;
+}
+
+/* all of the frame rectangle x0..x1, y0..y1 inside the picture (at dx, dy) and solid there */
+static BOOL d3d11_art_solid(const BYTE* o, POQHD_ART* a, int dx, int dy, int x0, int y0, int x1, int y1)
+{
+    if (x0 - dx < 0 || y0 - dy < 0 || x1 - dx > a->w || y1 - dy > a->h)
+        return FALSE;
+
+    int bw = (a->w + 7) / 8;
+
+    for (int by = (y0 - dy) / 8; by <= (y1 - dy - 1) / 8; by++)
+        for (int bx = (x0 - dx) / 8; bx <= (x1 - dx - 1) / 8; bx++)
+            if (!(o[by * bw + bx] & 2))
+                return FALSE;
+
+    return TRUE;
 }
 
 /* anything of the picture (at dx, dy) to show in the frame rectangle x0..x1, y0..y1 */
@@ -2309,10 +2449,21 @@ static BOOL d3d11_light_factors()
     return TRUE;
 }
 
-/* the depth of the covered pixels, from the frame's cover records; FALSE: drawn without */
+static void d3d11_batch_constants(D3D11CONSTANTS* c);
+
+/*
+ * The cover depth: each record drawn without anything showing through
+ * (keyed and opaque pictures at full opacity, fills) leaves its number as the
+ * depth of its pixels, in order, so the depth left is the last such record,
+ * the one everything before it is covered by; the records then drawn with
+ * the depth test skip what is covered. Leaving one out only draws more (what
+ * is below is drawn and painted over again). FALSE: drawn without.
+ */
 static BOOL d3d11_depth_cover()
 {
-    if (!g_d3d11.ps_depth || !g_d3d11.ds_write || !g_d3d11.ds_test || !g_d3d11.ds_off || !g_d3d11.blend_none || !g_d3d11.base_tex.srv)
+    const POQHD_ART_LIST* l = &g_d3d11.hd_list;
+
+    if (!g_d3d11.ps_cover || !g_d3d11.ds_write || !g_d3d11.ds_test || !g_d3d11.ds_off || !g_d3d11.blend_none)
         return FALSE;
 
     if (g_d3d11.depth_w != g_d3d11.bb_w || g_d3d11.depth_h != g_d3d11.bb_h)
@@ -2335,7 +2486,7 @@ static BOOL d3d11_depth_cover()
             FAILED(ID3D11Device_CreateDepthStencilView(g_d3d11.device, (ID3D11Resource*)g_d3d11.depth_tex, NULL, &g_d3d11.dsv)))
         {
             SAFE_RELEASE(ID3D11Texture2D, g_d3d11.depth_tex);
-            g_d3d11.ps_depth = NULL;    /* not again */
+            g_d3d11.ps_cover = NULL;    /* not again */
             return FALSE;
         }
 
@@ -2343,22 +2494,117 @@ static BOOL d3d11_depth_cover()
         g_d3d11.depth_h = g_d3d11.bb_h;
     }
 
-    float vx = (float)g_ddraw.render.viewport.x, vy = (float)g_ddraw.render.viewport.y;
+    D3D11_MAPPED_SUBRESOURCE m;
+    int n = 0;
 
     ID3D11DeviceContext_ClearDepthStencilView(g_d3d11.ctx, g_d3d11.dsv, D3D11_CLEAR_DEPTH, 0.0f, 0);
     ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, g_d3d11.dsv);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend_none, NULL, 0xFFFFFFFF);
-    ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_write, 0);
-    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 10, 1, &g_d3d11.base_tex.srv);
-    d3d11_quad(NULL, g_d3d11.ps_depth, g_d3d11.point, vx, vy, vx + g_ddraw.render.viewport.width, vy + g_ddraw.render.viewport.height,
-        0, 0, (float)g_ddraw.width, (float)g_ddraw.height, NULL, NULL);
+    ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_write, 0);    /* in order: the last stays */
+
+    if (FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return FALSE;
+
+    d3d11_batch_constants(m.pData);
+    ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
+    ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs_rec, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(g_d3d11.ctx, g_d3d11.ps_cover, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 7, 1, &g_d3d11.atlas_srv);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    int tw = (g_ddraw.width + GPU_SQUARE - 1) / GPU_SQUARE;
+
+    for (int i = 0; i <= l->n; i++)
+    {
+        if (i < l->n)
+        {
+            const POQHD_ART_REC* r = &l->r[i];
+            int base = r->mode & ~POQHD_REC_LIT;
+            int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, g_ddraw.width), y1 = min(r->y1, g_ddraw.height);
+            POQHD_ART* a = base == POQHD_REC_FILL ? NULL : poqhd_art(r->art);
+            ATLAS_LOC loc = { 0 };
+
+            if (x1 <= x0 || y1 <= y0 || (base != POQHD_REC_FILL && base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE) ||
+                (base != POQHD_REC_FILL && (!a || !d3d11_atlas_get(r->art, a, FALSE, &loc))))
+                continue;
+
+            float rec[16] = { 0 };
+
+            if (a)
+            {
+                rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
+                rec[8] = loc.x; rec[9] = loc.y; rec[10] = 1; rec[11] = loc.page;
+            }
+
+            rec[13] = (base == POQHD_REC_FILL ? 2 : base == POQHD_REC_OPAQUE ? 1 : 0) + (a ? r->flip * 64 : 0);
+            rec[14] = (float)i;    /* its depth, as the records drawn after have it */
+
+            /* in the squares drawn from the records where it is not covered, by runs */
+            for (int sy = y0 / GPU_SQUARE; sy <= (y1 - 1) / GPU_SQUARE; sy++)
+            {
+                for (int sx = x0 / GPU_SQUARE; sx <= (x1 - 1) / GPU_SQUARE; sx++)
+                {
+#define SHOWN(c) (g_d3d11.gpu_tile[sy * tw + (c)] == 255 && i >= g_d3d11.gpu_min[sy * tw + (c)])
+                    if (!SHOWN(sx))
+                        continue;
+
+                    int ex = sx;
+
+                    while (ex + 1 <= (x1 - 1) / GPU_SQUARE && SHOWN(ex + 1))
+                        ex++;
+#undef SHOWN
+
+                    if (n == BATCH_MAX &&
+                        SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.recs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+                    {
+                        memcpy(m.pData, g_d3d11.rec_data, (size_t)n * 64);
+                        ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.recs, 0);
+                        ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 8, 1, &g_d3d11.recs_srv);
+                        ID3D11DeviceContext_Draw(g_d3d11.ctx, n * 6, 0);
+                        n = 0;
+                    }
+
+                    if (n == BATCH_MAX)
+                        break;
+
+                    float* q = g_d3d11.rec_data + n * 16;
+
+                    memcpy(q, rec, sizeof(rec));
+                    q[0] = (float)max(x0, sx * GPU_SQUARE);
+                    q[1] = (float)max(y0, sy * GPU_SQUARE);
+                    q[2] = (float)min(x1, (ex + 1) * GPU_SQUARE);
+                    q[3] = (float)min(y1, (sy + 1) * GPU_SQUARE);
+                    n++;
+                    sx = ex;
+                }
+            }
+
+            continue;
+        }
+
+        if (n &&
+            SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.recs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        {
+            memcpy(m.pData, g_d3d11.rec_data, (size_t)n * 64);
+            ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.recs, 0);
+            ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 8, 1, &g_d3d11.recs_srv);
+            ID3D11DeviceContext_Draw(g_d3d11.ctx, n * 6, 0);
+            n = 0;
+        }
+    }
+
+    ID3D11ShaderResourceView* none = NULL;
+    ID3D11DeviceContext_VSSetShaderResources(g_d3d11.ctx, 8, 1, &none);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_d3d11.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D11DeviceContext_VSSetShader(g_d3d11.ctx, g_d3d11.vs, NULL, 0);
     ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_OMSetDepthStencilState(g_d3d11.ctx, g_d3d11.ds_off, 0);    /* the records drawn alone */
     return TRUE;
 }
-
 #ifdef POQHD_DEV
 static double g_batch_area;    /* frame pixels drawn by the batch, per frame */
+static double g_cover_ms;      /* the cover depth's share of the draw calls */
+static int g_atlas_resets;
 static int g_batch_parts;
 #endif
 
@@ -2486,6 +2732,20 @@ static BOOL d3d11_batch_init()
     return TRUE;
 }
 
+/* the records' constants: frame pixels to the back buffer's */
+static void d3d11_batch_constants(D3D11CONSTANTS* c)
+{
+    memset(c, 0, sizeof(*c));
+    c->dst[0] = (float)g_ddraw.render.viewport.width / g_ddraw.width;
+    c->dst[1] = (float)g_ddraw.render.viewport.height / g_ddraw.height;
+    c->dst[2] = (float)g_ddraw.render.viewport.x;
+    c->dst[3] = (float)g_ddraw.render.viewport.y;
+    c->p0[0] = (float)g_d3d11.bb_w;
+    c->p0[1] = (float)g_d3d11.bb_h;
+    c->p2[2] = (float)g_ddraw.width;
+    c->p2[3] = (float)g_ddraw.height;
+}
+
 /* draws the records gathered so far in one draw */
 static void d3d11_batch_flush(int* n)
 {
@@ -2501,16 +2761,7 @@ static void d3d11_batch_flush(int* n)
 
         if (SUCCEEDED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
         {
-            D3D11CONSTANTS* c = m.pData;
-            memset(c, 0, sizeof(*c));
-            c->dst[0] = (float)g_ddraw.render.viewport.width / g_ddraw.width;
-            c->dst[1] = (float)g_ddraw.render.viewport.height / g_ddraw.height;
-            c->dst[2] = (float)g_ddraw.render.viewport.x;
-            c->dst[3] = (float)g_ddraw.render.viewport.y;
-            c->p0[0] = (float)g_d3d11.bb_w;
-            c->p0[1] = (float)g_d3d11.bb_h;
-            c->p2[2] = (float)g_ddraw.width;
-            c->p2[3] = (float)g_ddraw.height;
+            d3d11_batch_constants(m.pData);
             ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.cb, 0);
 
             ID3D11ShaderResourceView* none = NULL;
@@ -2622,7 +2873,16 @@ static void d3d11_draw_gpu()
         }
     }
 
+#ifdef POQHD_DEV
+    LARGE_INTEGER c0, c1, cf;
+    QueryPerformanceCounter(&c0);
+#endif
     g_d3d11.depth_on = batch && d3d11_depth_cover();
+#ifdef POQHD_DEV
+    QueryPerformanceCounter(&c1);
+    QueryPerformanceFrequency(&cf);
+    g_cover_ms += (double)(c1.QuadPart - c0.QuadPart) * 1000.0 / cf.QuadPart;
+#endif
     prof_mark(7, "cover depth");
 
     for (int i = 0; i < l->n; i++)
@@ -2658,6 +2918,9 @@ static void d3d11_draw_gpu()
                     d3d11_batch_flush(&n);
                     d3d11_atlas_reset();
                     retried = TRUE;
+#ifdef POQHD_DEV
+                    g_atlas_resets++;
+#endif
                 }
 
                 if (!d3d11_atlas_get(r->art, a, base == POQHD_REC_ALPHA, &loc))
@@ -2678,13 +2941,13 @@ static void d3d11_draw_gpu()
             {
                 rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
                 rec[8] = hl.x; rec[9] = hl.y; rec[10] = hs; rec[11] = hl.page;
-                rec[13] = lit + tint;
+                rec[13] = lit + tint + r->flip * 64;
             }
             else if (a)
             {
                 rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
                 rec[8] = loc.x; rec[9] = loc.y; rec[10] = 1; rec[11] = loc.page;
-                rec[13] = (base == POQHD_REC_OPAQUE ? 1 : 0) + 8 + lit + tint;
+                rec[13] = (base == POQHD_REC_OPAQUE ? 1 : 0) + 8 + lit + tint + r->flip * 64;
             }
             else
             {
@@ -2698,7 +2961,7 @@ static void d3d11_draw_gpu()
             rec[15] = d3d11_rec_light(r);
 
             /* the blocks of the picture with anything in them (an opaque paint shows all) */
-            const BYTE* occ = a && base != POQHD_REC_OPAQUE ? d3d11_art_occ(r->art, a, base == POQHD_REC_ALPHA) : NULL;
+            const BYTE* occ = a && base != POQHD_REC_OPAQUE && !r->flip ? d3d11_art_occ(r->art, a, base == POQHD_REC_ALPHA) : NULL;
 
             int tw = (g_ddraw.width + GPU_SQUARE - 1) / GPU_SQUARE;
             int sx0 = (int)fx0 / GPU_SQUARE, sx1 = ((int)fx1 - 1) / GPU_SQUARE;
@@ -2791,7 +3054,7 @@ static void d3d11_draw_gpu()
         }
 
         float p0[4] = { r->dx, r->dy, (float)a->w, (float)a->h };
-        float p1[4] = { u0, us, alpha, kind + tint };
+        float p1[4] = { u0, us, alpha, kind + tint + r->flip * 64 };
 
         g_d3d11.qp3[0] = d3d11_rec_light(r);
         g_d3d11.qp2[0] = (float)t->w;
@@ -3722,8 +3985,11 @@ DWORD WINAPI d3d11_render_main(void)
 
                 if (++n == 300)
                 {
-                    poqhd_log("gpu: draw calls %.2f ms a frame (%d records, %d parts, %.1f frame pixels per pixel)\n", sum / n, g_d3d11.hd_list.n,
-                        g_batch_parts / n, g_batch_area / n / (g_ddraw.width * g_ddraw.height));
+                    poqhd_log("gpu: draw calls %.2f ms a frame, waiting for the GPU included (cover depth %.2f; %d records, %d parts, %.1f frame pixels per pixel; "
+                        "the atlas started over %d times)\n", sum / n, g_cover_ms / n, g_d3d11.hd_list.n,
+                        g_batch_parts / n, g_batch_area / n / (g_ddraw.width * g_ddraw.height), g_atlas_resets);
+                    g_cover_ms = 0;
+                    g_atlas_resets = 0;
                     g_batch_parts = 0;
                     g_batch_area = 0;
                     sum = 0;

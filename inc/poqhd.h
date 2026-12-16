@@ -183,6 +183,9 @@ typedef struct
 
 #define POQHD_MAX_ART_REC 4096
 
+#define POQHD_FLIP_X 1              /* left to right */
+#define POQHD_FLIP_Y 2              /* top to bottom */
+
 typedef struct
 {
     short art;
@@ -192,7 +195,7 @@ typedef struct
     short x0, y0, x1, y1;       /* the part painted */
     WORD color;
     BYTE light;                 /* POQHD_LIGHT_*, 0: lit as the frame's light records say (or not lit) */
-    BYTE pad;
+    BYTE flip;                  /* POQHD_FLIP_*: the picture mirrored (within its own size) */
     short lv;
 } POQHD_ART_REC;
 
