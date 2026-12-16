@@ -2124,8 +2124,155 @@ VSLOT(6C, 5, self)
 VSLOT(70, 4, self)
 VSLOT(74, 7, self)
 VSLOT(78, 6, self)
-VSLOT(7C, 3, self)
-VSLOT(80, 8, self)
+/*
+ * DBUF::Flat (x, y, sx, sy, map_w, map_h, levels, clip) and Flat3232 (x, y,
+ * levels; a 32x32 map): what is in (x, y, map_w, map_h) is darkened pixel by
+ * pixel by a level 0..8 of the map (row map_w long, from sx, sy): times
+ * n / 8. That is black over it with alpha (8 - n) / 8: a picture of its
+ * own, black where the level is 0 everywhere (a fill), nothing where 8.
+ */
+static int g_flat_depth;
+
+static int hdart_art_shade(BYTE* alpha, int w, int h)
+{
+    DWORD hash = 2166136261u ^ (DWORD)(w * 31 + h) ^ 0x5AADEu;
+
+    for (int i = 0; i < w * h; i++)
+        hash = (hash ^ alpha[i]) * 16777619u;
+
+    EnterCriticalSection(&g_cs);
+
+    DWORD s = hash * 2654435761u >> 17;
+    int* free_slot = NULL;
+    int found = -1;
+
+    for (int i = 0; i < HASH_SLOTS && found < 0; i++)
+    {
+        int* e = &g_by_hash[(s + i) & (HASH_SLOTS - 1)];
+
+        if (!*e)
+        {
+            free_slot = e;
+            break;
+        }
+
+        POQHD_ART* b = &g_art[*e - 1];
+
+        if (b->hash == hash && b->w == w && b->h == h && b->alpha && b->alpha != (BYTE*)1)
+            found = *e - 1;
+    }
+
+    size_t bytes = (size_t)w * h * 3;
+    WORD* px = found < 0 ? calloc((size_t)w * h, 2) : NULL;    /* black */
+
+    if (found < 0 && px && free_slot && g_art_n < POQHD_MAX_ART && g_art_bytes + bytes <= MAX_ART_BYTES)
+    {
+        POQHD_ART* b = &g_art[g_art_n];
+
+        b->hash = hash;
+        b->w = w;
+        b->h = h;
+        b->orig = px;
+        b->alpha = alpha;
+        b->opaque = 0;
+        b->wide = 0;
+        b->state = POQHD_ART_ORIG;
+        g_art_bytes += bytes;
+        found = g_art_n;
+        *free_slot = found + 1;
+        InterlockedIncrement(&g_art_n);
+        alpha = NULL;
+        px = NULL;
+    }
+
+    LeaveCriticalSection(&g_cs);
+    free(px);
+    free(alpha);
+    return found;
+}
+
+static void hdart_flat(BYTE* self, int x, int y, int sx, int sy, int mw, int mh, const BYTE* map, const int* clip)
+{
+    int dw, dh;
+    RECT dclip;
+    POQHD_ART_LIST** to = g_gpu && !TlsGetValue(g_tls) && map ? hdart_dst(self, &dw, &dh, &dclip) : NULL;
+
+    if (!to)
+        return;
+
+    RECT r = { x, y, x + mw, y + mh };
+
+    hdart_rect_and(&r, dclip.left, dclip.top, dclip.right, dclip.bottom);
+
+    if (clip && !IsBadReadPtr(clip, 16))
+        hdart_rect_and(&r, clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
+
+    int w = r.right - r.left, h = r.bottom - r.top;
+
+    InterlockedIncrement(&g_rec_added);    /* followed (also when it changes nothing) */
+
+    if (w <= 0 || h <= 0 || w * h > 1 << 20 || IsBadReadPtr(map + (r.top - y + sy) * mw + (r.left - x + sx), 1))
+        return;
+
+    BYTE* alpha = malloc((size_t)w * h);
+    int black = 0, clear = 0;
+
+    if (!alpha)
+        return;
+
+    for (int j = 0; j < h; j++)
+    {
+        const BYTE* m = map + (r.top - y + sy + j) * mw + (r.left - x + sx);
+
+        for (int i = 0; i < w; i++)
+        {
+            int n = min(m[i], 8);
+
+            alpha[j * w + i] = (BYTE)(((8 - n) * 255 + 4) / 8);
+            black += n == 0;
+            clear += n == 8;
+        }
+    }
+
+    if (clear == w * h)
+        free(alpha);
+    else if (black == w * h)
+    {
+        free(alpha);
+        hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_FILL, 0, 0);
+    }
+    else
+    {
+        int art = hdart_art_shade(alpha, w, h);
+
+        if (art >= 0)
+            hdart_list_add(to, dw, dh, art, r.left, r.top, r, POQHD_REC_ALPHA, 0, 0);
+        else
+            hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+    }
+}
+
+static int TC hdart_v7C(BYTE* self, int x, int y, BYTE* map)
+{
+    if (!g_flat_depth)
+        hdart_flat(self, x, y, 0, 0, 32, 32, map, NULL);
+
+    g_flat_depth++;
+    int r = ((int (TC*)(BYTE*, int, int, BYTE*))hdart_vorig(self, 0x7C / 4))(self, x, y, map);
+    g_flat_depth--;
+    return r;
+}
+
+static int TC hdart_v80(BYTE* self, int x, int y, int sx, int sy, int mw, int mh, BYTE* map, int* clip)
+{
+    if (!g_flat_depth)
+        hdart_flat(self, x, y, sx, sy, mw, mh, map, clip);
+
+    g_flat_depth++;
+    int r = ((int (TC*)(BYTE*, int, int, int, int, int, int, BYTE*, int*))hdart_vorig(self, 0x80 / 4))(self, x, y, sx, sy, mw, mh, map, clip);
+    g_flat_depth--;
+    return r;
+}
 
 /* a direct call from the executable */
 #define ISLOT(id, n, dst) \
