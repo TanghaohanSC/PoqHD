@@ -79,15 +79,21 @@ int poqhd_text_take(
 void poqhd_text_retain(BYTE** owners, int n);
 void poqhd_text_render(DWORD* buf, int bw, int bh, float ox, float oy, float scale, const POQHD_GLYPH* glyphs, int n);
 
-/* a character of the vector font for a font cell cell_px pixels high: coverage w x h at ox, oy from the cell (render thread) */
+/*
+ * The game's font of a cell height, from its file: the rows the ink of its
+ * CJK characters is on (the common ones of POQHD_CJK_BODY together: the body
+ * of the script in the font) (top, bottom: past the last). The text drawn in
+ * its place has its CJK characters as large, where they are in the cell.
+ */
+#define POQHD_CJK_BODY L"国经验的一是了我人有在中大不这上们来到说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实"
 typedef struct
 {
-    int size;               /* the font's pixel size */
-    int w, h, ox, oy;
-    const BYTE* cov;
-} POQHD_VGLYPH;
+    int ink_top, ink_bottom;
+} POQHD_FONT_REF;
 
-BOOL poqhd_text_vglyph(WCHAR ch, int cell_px, POQHD_VGLYPH* out);
+BOOL poqhd_text_font_ref(int cell, POQHD_FONT_REF* out);
+/* the size of the font text is drawn in for the game's font of a cell height (game pixels), 0: none */
+float poqhd_text_em(int cell);
 
 #define POQHD_MAX_UI_LAYERS 32
 
@@ -184,6 +190,7 @@ typedef struct
 #define POQHD_REC_LEVEL 4           /* keyed, param / 16 over what is below */
 #define POQHD_REC_FILL 5            /* solid colour (color, 565), art = -1 */
 #define POQHD_REC_OTHER 6           /* a paint mode not drawn on the GPU (yet) */
+#define POQHD_REC_TEXT 7            /* a line of the game's text (art: its head in the list's text) */
 #define POQHD_REC_LIT 0x80          /* flag: lit by the scene's light (keyed, opaque, fill) */
 
 /* how a lit record is lit (POQHD_ART_REC.light) */
@@ -208,11 +215,42 @@ typedef struct
     BYTE light;                 /* POQHD_LIGHT_*, 0: lit as the frame's light records say (or not lit) */
     BYTE flip;                  /* POQHD_FLIP_*: the picture mirrored (within its own size) */
     short lv;
-    WORD ch;                    /* a glyph of the game's font: its character (the picture is its bitmap), 0: not one */
-    BYTE ink0, ink1;            /* the bitmap's ink, first and last column (from dx) */
-    BYTE cell;                  /* the font's cell height */
-    BYTE pad[3];
 } POQHD_ART_REC;
+
+/*
+ * A line of the game's text (POQHD_REC_TEXT): what the game drew it from,
+ * kept in its list (the record's art is where), drawn by the renderer as
+ * text of its own. Its head, then its characters.
+ */
+typedef struct
+{
+    WORD n;                     /* characters */
+    BYTE cell;                  /* the font's cell height (13, 16) */
+    BYTE alpha;                 /* over what is below, in 16ths (16: solid) */
+    WORD shadow;                /* the shadow's colour (565), 1 pixel right and down, if has_shadow */
+    BYTE has_shadow;
+    BYTE pad[5];
+} POQHD_TEXT_HEAD;
+
+typedef struct
+{
+    WORD ch;                    /* UTF-16 */
+    WORD fg;                    /* its colour (565) */
+    short x;                    /* where the game put it, from the record's dx (its top at dy) */
+    BYTE adv;                   /* the game's advance */
+    BYTE pad;
+    short art, shadow_art;      /* the bitmaps the game painted (the dev check), -1: none */
+} POQHD_TEXT_GLYPH;
+
+typedef union
+{
+    POQHD_TEXT_HEAD h;
+    POQHD_TEXT_GLYPH g;
+} POQHD_TEXT_CELL;
+
+#define POQHD_TEXT_POOL 4096
+#define POQHD_TEXT_PAINTED 1        /* POQHD_TEXT_GLYPH.pad: the character was painted (art: its bitmap, -1 unknown) */
+#define POQHD_TEXT_SHADOW_PAINTED 2 /* its shadow was */
 
 typedef struct POQHD_ART_LIST
 {
@@ -220,6 +258,8 @@ typedef struct POQHD_ART_LIST
     BOOL overflow;              /* records were lost: the list is not the whole picture */
     DWORD grid;                 /* the light grid its lit records use (poqhd_light_grid) */
     int prune_wait;             /* records to add before pruning a full list is tried again */
+    int text_n;                 /* text used (its records' lines), before the records: copied with them */
+    POQHD_TEXT_CELL text[POQHD_TEXT_POOL];
     POQHD_ART_REC r[POQHD_MAX_ART_REC];
 } POQHD_ART_LIST;
 void poqhd_hdart_init();
@@ -237,7 +277,15 @@ void poqhd_hdart_divert(BYTE* buf);
 struct POQHD_ART_LIST* poqhd_hdart_divert_end();    /* that list (the caller frees it), NULL: none */
 /* the records of l within (x, y, w, h), moved to start there (malloc), NULL: none */
 struct POQHD_ART_LIST* poqhd_hdart_list_part(const struct POQHD_ART_LIST* l, int x, int y, int w, int h);
-void poqhd_hdart_glyph(int ch, int cell);    /* the paints until the next call draw this character of the font (0: none) */
+/* a line of text is drawn: the characters painted until the end are one record (game thread; nests) */
+void poqhd_hdart_text_begin();
+void poqhd_hdart_text_end();
+/* a character of the game's font painted at x, y into dst (after the paint): colour, the game's advance, the cell height */
+void poqhd_hdart_text_char_start();    /* a character's paint begins */
+void poqhd_hdart_text_char(BYTE* dst, int x, int y, int ch, int fg, int adv, int cell);
+POQHD_ART* poqhd_rec_art(const POQHD_ART_REC* r);    /* a record's picture, NULL: it draws none (fill, text, other) */
+/* the k-th bitmap a text record's line was painted with (each character's shadow, then itself): FALSE: not painted */
+BOOL poqhd_text_paint(const struct POQHD_ART_LIST* l, const POQHD_ART_REC* r, int k, int* art, int* x, int* y);
 void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv);
 
 /* the scene's light grid of a frame (poqhd_light.c): level per 4x4 cell, kept for a few frames */

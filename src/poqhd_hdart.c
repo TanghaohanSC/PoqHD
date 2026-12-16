@@ -1093,8 +1093,8 @@ static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
     {
         POQHD_ART_REC* r = &l->r[i];
         int base = r->mode & ~POQHD_REC_LIT;
-        POQHD_ART* a = poqhd_art(r->art);
-        BOOL pic = a && base != POQHD_REC_FILL && base != POQHD_REC_OTHER;
+        POQHD_ART* a = poqhd_rec_art(r);
+        BOOL pic = a != NULL;
         BOOL covers = base == POQHD_REC_FILL || base == POQHD_REC_OPAQUE || base == POQHD_REC_KEYED;
         int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, w), y1 = min(r->y1, h);
         BOOL seen = FALSE;
@@ -1141,11 +1141,79 @@ static void hdart_list_prune(POQHD_ART_LIST* l, int w, int h)
 /* the light of the lit records being added (game thread): set while the light functions record */
 static int g_rec_light, g_rec_lv;
 static int g_rec_flip;      /* the next records' flip */
-static int g_rec_ch, g_rec_ink0, g_rec_ink1, g_rec_cell;    /* the next records' glyph */
-static int g_glyph_ch, g_glyph_cell;    /* CFontBuffer::Paint under way (game thread) */
+static const POQHD_TEXT_CELL* g_rec_text;    /* the next text record's line: its head and characters */
 static int g_paint_flip;    /* the paint being followed is mirrored (InversePaint) */
 static POQHD_ART_LIST** g_divert_from;  /* records for this list go to g_diverted (poqhd_hdart_divert) */
 static POQHD_ART_LIST* g_diverted;
+
+/* a list's text without what its records no longer use */
+static void hdart_text_compact(POQHD_ART_LIST* l)
+{
+    POQHD_TEXT_CELL* t = malloc(sizeof(l->text));
+    int m = 0;
+
+    if (!t)
+        return;
+
+    for (int i = 0; i < l->n; i++)
+    {
+        POQHD_ART_REC* o = &l->r[i];
+
+        if (o->mode != POQHD_REC_TEXT)
+            continue;
+
+        int cells = 1 + l->text[o->art].h.n;
+
+        memcpy(t + m, l->text + o->art, cells * sizeof(*t));
+        o->art = (short)m;
+        m += cells;
+    }
+
+    memcpy(l->text, t, m * sizeof(*t));
+    l->text_n = m;
+    free(t);
+}
+
+/* a line of text into a list's text: where it is, -1: no room */
+static int hdart_text_put(POQHD_ART_LIST* l, const POQHD_TEXT_CELL* line)
+{
+    int cells = 1 + line->h.n;
+
+    if (l->text_n + cells > POQHD_TEXT_POOL)
+        hdart_text_compact(l);
+
+    if (l->text_n + cells > POQHD_TEXT_POOL)
+        return -1;
+
+    int at = l->text_n;
+
+    memcpy(l->text + at, line, cells * sizeof(*line));
+    l->text_n += cells;
+    return at;
+}
+
+POQHD_ART* poqhd_rec_art(const POQHD_ART_REC* r)
+{
+    int base = r->mode & ~POQHD_REC_LIT;
+
+    return base == POQHD_REC_FILL || base == POQHD_REC_OTHER || base == POQHD_REC_TEXT ? NULL : poqhd_art(r->art);
+}
+
+BOOL poqhd_text_paint(const POQHD_ART_LIST* l, const POQHD_ART_REC* r, int k, int* art, int* x, int* y)
+{
+    const POQHD_TEXT_HEAD* h = &l->text[r->art].h;
+
+    if (r->mode != POQHD_REC_TEXT || k < 0 || k >= 2 * h->n)
+        return FALSE;
+
+    const POQHD_TEXT_GLYPH* g = &l->text[r->art + 1 + k / 2].g;
+    int shadow = !(k & 1);
+
+    *art = shadow ? g->shadow_art : g->art;
+    *x = r->dx + g->x + shadow;
+    *y = r->dy + shadow;
+    return (g->pad & (shadow ? POQHD_TEXT_SHADOW_PAINTED : POQHD_TEXT_PAINTED)) != 0;
+}
 
 static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color)
 {
@@ -1190,19 +1258,20 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     }
 
     POQHD_ART_LIST* l = *lp;
+
+    /* a line of text: kept in the list (where the record says) */
+    if (mode == POQHD_REC_TEXT)
+    {
+        art = g_rec_text ? hdart_text_put(l, g_rec_text) : -1;
+
+        if (art < 0)
+            mode = POQHD_REC_OTHER;
+    }
+
     POQHD_ART_REC n = { (short)art, (BYTE)mode, (BYTE)param, (short)dx, (short)dy,
         (short)r.left, (short)r.top, (short)r.right, (short)r.bottom, color };
 
     n.flip = (BYTE)g_rec_flip;
-    n.ch = (WORD)g_rec_ch;
-    n.ink0 = (BYTE)g_rec_ink0;
-    n.ink1 = (BYTE)g_rec_ink1;
-    n.cell = (BYTE)g_rec_cell;
-
-    /* the font paints every pass twice: a glyph drawn again as it is (antialiased, twice would be darker) */
-    for (int i = l->n - 1; n.ch && i >= 0 && i >= l->n - 3; i--)
-        if (!memcmp(&l->r[i], &n, sizeof(n)))
-            return;
 
     if (mode & POQHD_REC_LIT)
     {
@@ -1393,45 +1462,68 @@ static int hdart_buffer_patch(BYTE* self, const POQHD_ART_LIST* l, BOOL* whole)
     for (int i = 0; i < w * h; i++)
         redo[i] = KEY565;
 
-    /* the records redone (blended ones not: those pixels are taken as they are) */
+    /* the records redone (blended ones not: those pixels are taken as they are); a line of text by the bitmaps it was painted with */
     for (int i = 0; i < l->n; i++)
     {
         const POQHD_ART_REC* r = &l->r[i];
         int base = r->mode & ~POQHD_REC_LIT;
-        POQHD_ART* a = r->art >= 0 ? poqhd_art(r->art) : NULL;
-        int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, w), y1 = min(r->y1, h);
-        BOOL plain = base == POQHD_REC_FILL || ((base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE) && a && a->orig);
+        int pieces = base == POQHD_REC_TEXT ? 2 * l->text[r->art].h.n : 1;
 
-        for (int y = y0; y < y1; y++)
+        for (int k = 0; k < pieces; k++)
         {
-            for (int x = x0; x < x1; x++)
+            POQHD_ART* a = poqhd_rec_art(r);
+            int dx = r->dx, dy = r->dy, pbase = base;
+            int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, w), y1 = min(r->y1, h);
+
+            if (base == POQHD_REC_TEXT)
             {
-                int p = y * w + x;
+                int art;
 
-                if (!plain)
-                {
-                    unknown[p] = 1;
-                    continue;
-                }
-
-                if (base == POQHD_REC_FILL)
-                {
-                    redo[p] = r->color;
-                    unknown[p] = 0;
-                    continue;
-                }
-
-                int ox = x - r->dx, oy = y - r->dy;
-
-                if (ox < 0 || oy < 0 || ox >= a->w || oy >= a->h)
+                if (!poqhd_text_paint(l, r, k, &art, &dx, &dy))
                     continue;
 
-                WORD v = a->orig[oy * a->w + ox];
+                /* its bitmap (where it is not known: its cell) */
+                a = poqhd_art(art);
+                pbase = l->text[r->art].h.alpha == 16 ? POQHD_REC_KEYED : POQHD_REC_HALF;
+                x0 = max(x0, dx);
+                y0 = max(y0, dy);
+                x1 = min(x1, dx + (a ? a->w : l->text[r->art].h.cell));
+                y1 = min(y1, dy + (a ? a->h : l->text[r->art].h.cell));
+            }
 
-                if (v != KEY565 || base == POQHD_REC_OPAQUE)
+            BOOL plain = pbase == POQHD_REC_FILL || ((pbase == POQHD_REC_KEYED || pbase == POQHD_REC_OPAQUE) && a && a->orig);
+
+            for (int y = y0; y < y1; y++)
+            {
+                for (int x = x0; x < x1; x++)
                 {
-                    redo[p] = v;
-                    unknown[p] = 0;
+                    int p = y * w + x;
+
+                    if (!plain)
+                    {
+                        unknown[p] = 1;
+                        continue;
+                    }
+
+                    if (pbase == POQHD_REC_FILL)
+                    {
+                        redo[p] = r->color;
+                        unknown[p] = 0;
+                        continue;
+                    }
+
+                    int ox = x - dx, oy = y - dy;
+
+                    if (ox < 0 || oy < 0 || ox >= a->w || oy >= a->h)
+                        continue;
+
+                    WORD v = a->orig[oy * a->w + ox];
+
+                    if (v != KEY565 || pbase == POQHD_REC_OPAQUE)
+                    {
+                        redo[p] = v;
+                        unknown[p] = 0;
+                    }
                 }
             }
         }
@@ -1488,7 +1580,39 @@ static int hdart_buffer_patch(BYTE* self, const POQHD_ART_LIST* l, BOOL* whole)
     return s->on ? s->art - 1 : -1;
 }
 
-static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int ox, int oy, RECT part, int mode)
+/*
+ * The records of src copied with it (keyed: what was drawn in key, the copy's
+ * colour key, the source's own, stays out; plainly; lit by the scene's light)
+ */
+/* the pieces of what is left of a rectangle with another cut out of it (at most 4) */
+static int hdart_rect_minus(RECT a, const RECT* cut, RECT* out)
+{
+    int n = 0;
+
+    if (cut->left >= a.right || cut->right <= a.left || cut->top >= a.bottom || cut->bottom <= a.top)
+    {
+        out[0] = a;
+        return 1;
+    }
+
+    if (cut->top > a.top)
+        SetRect(&out[n++], a.left, a.top, a.right, cut->top);
+
+    if (cut->bottom < a.bottom)
+        SetRect(&out[n++], a.left, cut->bottom, a.right, a.bottom);
+
+    int t = max(a.top, cut->top), b = min(a.bottom, cut->bottom);
+
+    if (cut->left > a.left)
+        SetRect(&out[n++], a.left, t, cut->left, b);
+
+    if (cut->right < a.right)
+        SetRect(&out[n++], cut->right, t, a.right, b);
+
+    return n;
+}
+
+static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int ox, int oy, RECT part, int mode, WORD key)
 {
     if (mode != POQHD_REC_KEYED && mode != POQHD_REC_OPAQUE && mode != POQHD_REC_LIT)
     {
@@ -1503,6 +1627,17 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         return;
 
     *copy = *src;
+
+    /*
+     * copied keyed: a fill in the key colour is a hole through everything
+     * drawn before it (the last of them: what is cut out of those before)
+     */
+    int last_hole = -1;
+
+    if (mode == POQHD_REC_KEYED)
+        for (int i = 0; i < copy->n; i++)
+            if ((copy->r[i].mode & ~POQHD_REC_LIT) == POQHD_REC_FILL && copy->r[i].color == key)
+                last_hole = i;
 
     for (int i = 0; i < copy->n; i++)
     {
@@ -1520,16 +1655,16 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         /* copied keyed: what was drawn in the key colour stays out */
         if (mode == POQHD_REC_KEYED)
         {
-            if (base == POQHD_REC_FILL && o->color == KEY565)
+            if (base == POQHD_REC_FILL && o->color == key)
                 continue;
 
             if (base == POQHD_REC_OPAQUE)
                 m = POQHD_REC_KEYED | (m & POQHD_REC_LIT);
         }
 
-        /* lit: what is drawn plainly or blended gets the light */
+        /* lit: what is drawn plainly or blended gets the light (text is not drawn lit) */
         if (mode == POQHD_REC_LIT)
-            m = !(m & POQHD_REC_LIT) && base != POQHD_REC_OTHER ? m | POQHD_REC_LIT : POQHD_REC_OTHER;
+            m = !(m & POQHD_REC_LIT) && base != POQHD_REC_OTHER && base != POQHD_REC_TEXT ? m | POQHD_REC_LIT : POQHD_REC_OTHER;
 
 #ifdef POQHD_DEV
         if ((m & ~POQHD_REC_LIT) == POQHD_REC_OTHER)
@@ -1557,14 +1692,39 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         g_rec_light = (o->mode & POQHD_REC_LIT) ? o->light : light;
         g_rec_lv = (o->mode & POQHD_REC_LIT) ? o->lv : lv;
         g_rec_flip = o->flip;
-        g_rec_ch = o->ch;
-        g_rec_ink0 = o->ink0;
-        g_rec_ink1 = o->ink1;
-        g_rec_cell = o->cell;
-        hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
+        g_rec_text = m == POQHD_REC_TEXT ? &copy->text[o->art] : NULL;
+
+        /* what is left of it through the holes after it */
+        RECT piece[64];
+        int pieces = 1;
+
+        piece[0] = r;
+
+        for (int j = i + 1; j <= last_hole && pieces; j++)
+        {
+            const POQHD_ART_REC* q = &copy->r[j];
+
+            if ((q->mode & ~POQHD_REC_LIT) != POQHD_REC_FILL || q->color != key)
+                continue;
+
+            RECT cut = { q->x0 + ox, q->y0 + oy, q->x1 + ox, q->y1 + oy }, next[64];
+            int k = 0;
+
+            for (int p = 0; p < pieces && k <= 60; p++)
+                k += hdart_rect_minus(piece[p], &cut, next + k);
+
+            if (k > 60)
+                break;    /* cut too fine to follow: drawn as it is */
+
+            memcpy(piece, next, k * sizeof(RECT));
+            pieces = k;
+        }
+
+        for (int p = 0; p < pieces; p++)
+            hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, piece[p], m, o->param, o->color);
     }
 
-    g_rec_ch = 0;
+    g_rec_text = NULL;
 
     g_rec_light = light;
     g_rec_lv = lv;
@@ -1628,6 +1788,199 @@ static POQHD_ART_LIST** hdart_dst(BYTE* dst, int* w, int* h, RECT* clip)
     *h = *(int*)(dst + 0x10);
     SetRect(clip, *(int*)(dst + 4), *(int*)(dst + 8), *(int*)(dst + 4) + *(int*)(dst + 0xC), *(int*)(dst + 8) + *(int*)(dst + 0x10));
     return hdart_buffer_list(dst, TRUE);
+}
+
+/*
+ * A line of text being drawn (DrawLine, CTextDevice::Out, OutInt; game
+ * thread): its characters' paints (each one's shadow, then itself, every
+ * paint twice), made one record when it ends.
+ */
+#define LINE_MAX 512
+
+typedef struct
+{
+    WORD ch, fg;
+    short x, y;
+    BYTE adv;
+    BOOL painted;
+    short art;
+    RECT r;
+} LINEPAINT;
+
+static struct
+{
+    int depth;
+    BOOL in_char;               /* a character's paint under way: what it paints is the character's bitmap */
+    short char_art;
+    int char_mode, char_param;
+    RECT char_r;
+    BOOL char_painted;
+    BYTE* dst;
+    int cell, mode, param;
+    int n;
+    LINEPAINT p[LINE_MAX];
+} g_line;
+
+static void hdart_line_flush()
+{
+    int n = g_line.n;
+    LINEPAINT* p = g_line.p;
+    int dw, dh;
+    RECT dclip;
+
+    g_line.n = 0;
+
+    POQHD_ART_LIST** to = n && g_gpu ? hdart_dst(g_line.dst, &dw, &dh, &dclip) : NULL;
+
+    if (!to)
+        return;
+
+    /* a paint's shadow: the same character 1 pixel left and up, of another colour, just before it */
+    short shadow_of[LINE_MAX];
+
+    for (int i = 0; i < n; i++)
+        shadow_of[i] = -1;
+
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n && j <= i + 2 && shadow_of[i] < 0; j++)
+            if (p[j].ch == p[i].ch && p[j].x == p[i].x - 1 && p[j].y == p[i].y - 1 && p[j].fg != p[i].fg)
+                shadow_of[i] = (short)j;
+
+    /* the characters, by row (a line is one) */
+    static POQHD_TEXT_CELL cells[1 + LINE_MAX];
+    int i = 0;
+
+    while (i < n)
+    {
+        if (shadow_of[i] >= 0)
+        {
+            i++;
+            continue;
+        }
+
+        int y = p[i].y, dx = p[i].x, m = 0;
+        RECT box = { 0, 0, 0, 0 };
+        POQHD_TEXT_HEAD* h = &cells[0].h;
+
+        memset(h, 0, sizeof(*h));
+        h->cell = (BYTE)g_line.cell;
+        h->alpha = g_line.mode == POQHD_REC_HALF ? 8 : g_line.mode == POQHD_REC_LEVEL ? (BYTE)g_line.param : 16;
+
+        for (; i < n && m < LINE_MAX; i++)
+        {
+            if (shadow_of[i] >= 0)
+                continue;
+
+            if (p[i].y != y)
+                break;
+
+            POQHD_TEXT_GLYPH* g = &cells[1 + m++].g;
+
+            g->ch = p[i].ch;
+            g->fg = p[i].fg;
+            g->x = (short)(p[i].x - dx);
+            g->adv = p[i].adv;
+            g->art = p[i].art;
+            g->shadow_art = -1;
+            g->pad = p[i].painted ? POQHD_TEXT_PAINTED : 0;
+
+            if (p[i].painted)
+                UnionRect(&box, &box, &p[i].r);
+
+            /* its shadow */
+            for (int k = max(i - 2, 0); k < i; k++)
+            {
+                if (shadow_of[k] == i)
+                {
+                    g->shadow_art = p[k].art;
+                    g->pad |= p[k].painted ? POQHD_TEXT_SHADOW_PAINTED : 0;
+                    h->shadow = p[k].fg;
+                    h->has_shadow = 1;
+
+                    if (p[k].painted)
+                        UnionRect(&box, &box, &p[k].r);
+                }
+            }
+        }
+
+        h->n = (WORD)m;
+
+        if (m && box.right > box.left)
+        {
+            g_rec_text = cells;
+            hdart_list_add(to, dw, dh, 0, dx, y, box, POQHD_REC_TEXT, 0, 0);
+            g_rec_text = NULL;
+        }
+    }
+}
+
+void poqhd_hdart_text_begin()
+{
+    g_line.depth++;
+}
+
+void poqhd_hdart_text_end()
+{
+    if (--g_line.depth <= 0)
+    {
+        g_line.depth = 0;
+        hdart_line_flush();
+    }
+}
+
+void poqhd_hdart_text_char_start()
+{
+    g_line.in_char = TRUE;
+    g_line.char_painted = FALSE;
+    g_line.char_art = -1;
+    g_line.char_mode = POQHD_REC_KEYED;
+    g_line.char_param = 0;
+}
+
+void poqhd_hdart_text_char(BYTE* dst, int x, int y, int ch, int fg, int adv, int cell)
+{
+    BOOL painted = g_line.char_painted;
+
+    g_line.in_char = FALSE;
+
+    if (!g_gpu)
+        return;
+
+    if (g_line.n && (dst != g_line.dst || cell != g_line.cell || g_line.n == LINE_MAX))
+        hdart_line_flush();
+
+    /* every paint is done twice: the same again is the same paint */
+    LINEPAINT* last = g_line.n ? &g_line.p[g_line.n - 1] : NULL;
+
+    if (last && last->ch == ch && last->x == x && last->y == y && last->fg == (WORD)fg)
+    {
+        if (painted)
+        {
+            UnionRect(&last->r, &last->r, &g_line.char_r);
+            last->painted = TRUE;
+        }
+
+        return;
+    }
+
+    if (!g_line.n)
+    {
+        g_line.dst = dst;
+        g_line.cell = cell;
+        g_line.mode = g_line.char_mode;
+        g_line.param = g_line.char_param;
+    }
+
+    LINEPAINT* q = &g_line.p[g_line.n++];
+
+    q->ch = (WORD)ch;
+    q->fg = (WORD)fg;
+    q->x = (short)x;
+    q->y = (short)y;
+    q->adv = (BYTE)min(max(adv, 0), 255);
+    q->painted = painted;
+    q->art = painted ? g_line.char_art : -1;
+    q->r = painted ? g_line.char_r : (RECT){ 0, 0, 0, 0 };
 }
 
 static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, const int* clip, DWORD flags, const char* op)
@@ -1718,6 +2071,18 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
         }
     }
 
+    /* a character of the game's font: part of the line of text it is in (poqhd_hdart_text_char), not a record */
+    if (g_line.in_char)
+    {
+        InterlockedIncrement(&g_rec_added);    /* followed */
+        g_line.char_art = mode == POQHD_REC_KEYED || mode == POQHD_REC_HALF || mode == POQHD_REC_LEVEL ? art : -1;
+        g_line.char_mode = mode;
+        g_line.char_param = param;
+        g_line.char_r = r;
+        g_line.char_painted = r.right > r.left && r.bottom > r.top;
+        return;
+    }
+
     /*
      * Mirrored (InversePaint): the source's columns (rows) from its right
      * (bottom) edge, sx (sy) not used; as the whole picture mirrored, at
@@ -1741,33 +2106,6 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
         return;
     }
 
-    /* a glyph of the game's font (its bitmap painted from the font's buffer): which character, where its ink is */
-    if (art >= 0 && g_glyph_ch && mode != POQHD_REC_ALPHA)
-    {
-        POQHD_ART* a = &g_art[art];
-        int i0 = a->w, i1 = -1;
-        WORD ink = 0;
-
-        for (int j = 0; a->orig && j < a->h; j++)
-            for (int i = 0; i < a->w; i++)
-                if (a->orig[j * a->w + i] != KEY565)
-                {
-                    i0 = min(i0, i);
-                    i1 = max(i1, i);
-                    ink = a->orig[j * a->w + i];    /* one colour */
-                }
-
-        if (i1 >= 0 && a->w <= 255)
-        {
-            g_rec_ch = g_glyph_ch;
-            g_rec_ink0 = i0;
-            g_rec_ink1 = i1;
-            g_rec_cell = g_glyph_cell;
-            hdart_list_add(to, dw, dh, art, x - sx, y - sy, r, mode, param, ink);
-            g_rec_ch = 0;
-            return;
-        }
-    }
 
     if (art >= 0)
         hdart_list_add(to, dw, dh, art, x - sx, y - sy, r, mode, param, 0);
@@ -1777,7 +2115,7 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
         int patch = all ? hdart_buffer_patch(self, *from, &whole) : -1;
 
         if (!whole)
-            hdart_list_carry(to, dw, dh, *from, x - sx, y - sy, r, mode);
+            hdart_list_carry(to, dw, dh, *from, x - sx, y - sy, r, mode, KEY565);
 
         if (patch >= 0)
             hdart_list_add(to, dw, dh, patch, x - sx, y - sy, r, mode, param, 0);
@@ -1926,7 +2264,7 @@ static void hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const in
     POQHD_ART_LIST** from = s ? &s->hd : hdart_buffer_list(src, FALSE);
 
     if (from && *from && (*from)->n)
-        hdart_list_carry(to, dw, dh, *from, 0, 0, r, POQHD_REC_LIT);    /* the scene: pixel to pixel */
+        hdart_list_carry(to, dw, dh, *from, 0, 0, r, POQHD_REC_LIT, KEY565);    /* the scene: pixel to pixel */
     else
         hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
 }
@@ -2317,8 +2655,37 @@ ISLOT(2, 4, (BYTE*)a1)
 ISLOT(3, 5, (BYTE*)a1)
 ISLOT(4, 9, (BYTE*)a1)
 ISLOT(5, 10, (BYTE*)a1)
-ISLOT(6, 5, (BYTE*)a1)
-ISLOT(7, 5, (BYTE*)a1)
+/* POQ's CGfxRenderDevice::DrawLine (thiscall: rect, font, colour, shadow colour, -, GBK text, length, escapes): a line of text */
+#define RVA_GFXDEV_VTBL 0x1FF648    /* CGfxRenderDevice's vtable */
+#define RVA_DRAWLINE 0x188150
+
+typedef int (TC* DRAWLINEPROC)(BYTE* self, void* r, void* font, int* colour, int* shadow, int* unused, char* text, int len, BOOL escapes);
+static DRAWLINEPROC g_drawline;
+
+static int TC hdart_drawline(BYTE* self, void* r, void* font, int* colour, int* shadow, int* unused, char* text, int len, BOOL escapes)
+{
+    poqhd_hdart_text_begin();
+    int ret = g_drawline(self, r, font, colour, shadow, unused, text, len, escapes);
+    poqhd_hdart_text_end();
+    return ret;
+}
+
+/* CTextDevice::Out, OutInt: a line of text (within DrawLine, part of its line) */
+#define TSLOT(id) \
+    static int TC hdart_i##id(BYTE* self P5) \
+    { \
+        BOOL outer = g_line.depth == 0; \
+        LONG before = g_rec_added; \
+        poqhd_hdart_text_begin(); \
+        int r = ((int (TC*)(BYTE* P5))g_iorig[id])(self A5); \
+        poqhd_hdart_text_end(); \
+        if (outer) \
+            hdart_unknown((BYTE*)a1, before, g_inames[id]); \
+        return r; \
+    }
+
+TSLOT(6)
+TSLOT(7)
 ISLOT(8, 3, self)
 ISLOT(9, 2, self)
 ISLOT(10, 7, self)
@@ -2392,7 +2759,7 @@ static void hdart_cdd_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h,
     if (s && flags <= 1 && s->hd && s->hd->n)
     {
         how = "its records";
-        hdart_list_carry(to, dw, dh, s->hd, x - sx, y - sy, r, mode);
+        hdart_list_carry(to, dw, dh, s->hd, x - sx, y - sy, r, mode, s->has_colorkey ? (WORD)s->colorkey : KEY565);
     }
     else if (s && flags <= 1 && s->bpp == 16 && s->surface && w > 0 && h > 0 && w * h <= 65536 &&
         sx >= 0 && sy >= 0 && sx + w <= s->width && sy + h <= s->height)
@@ -2580,11 +2947,6 @@ POQHD_ART_LIST* poqhd_hdart_list_part(const POQHD_ART_LIST* l, int x, int y, int
     return c;
 }
 
-void poqhd_hdart_glyph(int ch, int cell)
-{
-    g_glyph_ch = ch;
-    g_glyph_cell = min(max(cell, 0), 255);
-}
 
 /* ---- records carried by blits ---- */
 
@@ -2609,7 +2971,7 @@ void poqhd_hdart_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s, B
     }
 
     hdart_list_carry(&dst->hd, dst->width, dst->height, src->hd, d->left - s->left, d->top - s->top, *d,
-        keyed ? POQHD_REC_KEYED : POQHD_REC_OPAQUE);
+        keyed ? POQHD_REC_KEYED : POQHD_REC_OPAQUE, (WORD)src->colorkey);
 }
 
 /* a solid fill: everything below it is gone */
@@ -2771,7 +3133,16 @@ void poqhd_hdart_init()
             imports += hdart_import_patch(exe, g_iorig[i], g_iwrap[i]) != NULL;
         }
 
-        poqhd_log("hdart: %d drawing classes, %d drawing imports followed\n", g_vorig_n, imports);
+        /* DrawLine, where it is (its slot holds it or an incremental link thunk to it) */
+        void** dev = (void**)(exe + RVA_GFXDEV_VTBL);
+        BYTE* at = !IsBadReadPtr(dev, 0x68) ? (BYTE*)dev[0x64 / 4] : NULL;
+        BYTE* to = at && !IsBadReadPtr(at, 5) && at[0] == 0xE9 ? at + 5 + *(int*)(at + 1) : at;
+
+        if (to == exe + RVA_DRAWLINE)
+            g_drawline = (DRAWLINEPROC)hdart_vtbl_patch(dev, 0x64 / 4, (void*)hdart_drawline);
+
+        poqhd_log("hdart: %d drawing classes, %d drawing imports followed, text lines %s\n", g_vorig_n, imports,
+            g_drawline ? "by DrawLine" : "by character (DrawLine not where expected)");
     }
 
     g_create_xbmp = hdart_import_patch(exe, create, (void*)hdart_create_xbmp);
