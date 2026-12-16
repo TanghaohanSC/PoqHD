@@ -173,8 +173,13 @@ static void poqhd_ui_anchor(POQHD_UI_LAYER* l, int sw, int sh)
     l->ax = cx < sw / 3.0f ? 0 : cx > sw * 2 / 3.0f ? (float)sw : sw / 2.0f;
     l->ay = cy < sh / 3.0f ? 0 : cy > sh * 2 / 3.0f ? (float)sh : sh / 2.0f;
 
+    /* the UI size, but a window larger than the screen then (the settings at 150%) as large as fits */
     float k = g_poqhd.ui_scale;
 
+    if (l->rw > 0 && l->rh > 0)
+        k = max(1.0f, min(k, min((float)sw / l->rw, (float)sh / l->rh)));
+
+    l->k = k;
     l->dw = l->rw * k;
     l->dh = l->rh * k;
 
@@ -856,8 +861,8 @@ void poqhd_ui_map_mouse(int* x, int* y)
 
         if (*x >= l->dx && *x < l->dx + l->dw && *y >= l->dy && *y < l->dy + l->dh)
         {
-            int nx = l->x + (int)((*x - l->dx) / g_poqhd.ui_scale);
-            int ny = l->y + (int)((*y - l->dy) / g_poqhd.ui_scale);
+            int nx = l->x + (int)((*x - l->dx) / l->k);
+            int ny = l->y + (int)((*y - l->dy) / l->k);
 
             *x = min(max(nx, l->x), l->x + l->rw - 1);
             *y = min(max(ny, l->y), l->y + l->rh - 1);

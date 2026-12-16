@@ -109,6 +109,7 @@ typedef struct
     int tx, ty;             /* resting position (windows slide in/out), anchors are picked from it */
     float ax, ay;           /* scale anchor */
     float dx, dy, dw, dh;   /* displayed rectangle */
+    float k;                /* its scale: the UI size, less where the window would not fit */
     WORD* pixels;           /* RGB565, w*h, 0xF81F = transparent */
     struct POQHD_ART_LIST* recs;    /* the window buffer's records (GPU drawing), NULL: none */
     BOOL interactive;       /* receives mouse input (windows, not tooltips) */
