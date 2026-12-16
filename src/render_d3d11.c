@@ -161,10 +161,6 @@ typedef struct
     BYTE* occ[POQHD_MAX_ART];       /* per picture: which 8x8 blocks have anything to show */
 
     /* the frame's light as factors (premultiplied by whether there is light), game resolution */
-    ID3D11Texture2D* lf_tex;
-    ID3D11ShaderResourceView* lf_srv;
-    ID3D11RenderTargetView* lf_rtv;
-    ID3D11PixelShader* ps_lf;
 
     /*
      * Covered pixels never shaded: per frame pixel the record that last drew
@@ -665,22 +661,6 @@ static const char SHADERS_HLSL[] =
     "    float lk = floor(w / 16384), lv = w - lk * 16384;\n"
     "    return light_k(lk > 3.5 ? lv / 256 : grid_lf(lk > 2.5 ? float2(fp.x - 0.5, lv) : fp - 0.5));\n"
     "}\n"
-    "float3 light_at(float2 fp)\n"
-    "{\n"
-    "    float2 b = floor(fp - 0.5), f = fp - 0.5 - b;\n"
-    "    float lv = 0, ws = 0;\n"
-    "    [unroll] for (int n = 0; n < 4; n++)\n"
-    "    {\n"
-    "        int2 q = clamp(int2(b) + int2(n & 1, n >> 1), 0, int2(p2.zw) - 1);\n"
-    "        uint e = t1.Load(int3(q, 0));\n"
-    "        float w = ((n & 1) ? f.x : 1 - f.x) * ((n >> 1) ? f.y : 1 - f.y) + 1e-4;\n"
-    "        if ((e >> 16) != 0xFFFF) { lv += (e >> 16) * w; ws += w; }\n"
-    "    }\n"
-    "    if (ws <= 0) return 1;\n"
-    "    lv = lv / ws / 256.0;\n"
-    "    int l = min((int)lv, 16);\n"
-    "    return lerp(K[l].rgb, K[l + 1].rgb, saturate(lv - l));\n"
-    "}\n"
     "float4 ps_rec(VO i) : SV_Target\n"
     "{\n"
     "    float2 fp = i.uv;\n"
@@ -714,7 +694,7 @@ static const char SHADERS_HLSL[] =
     "        c *= p1.z;\n"
     "    }\n"
     /* lit: its own light, or the frame's light records; the light as meant (v * K, no integer truncation) */
-    "    if (k & 32) c.rgb *= p3.x > 0.5 ? own_light(fp, p3.x) : light_at(fp);\n"
+    "    if (k & 32) c.rgb *= own_light(fp, p3.x);\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
     "    return c;\n"
     "}\n"
@@ -760,16 +740,6 @@ static const char SHADERS_HLSL[] =
     "        ta.SampleLevel(s0, float3(b, page), 0) * (w12.x * w12.y) + ta.SampleLevel(s0, float3(c.x, b.y, page), 0) * (w3.x * w12.y) +\n"
     "        ta.SampleLevel(s0, float3(b.x, c.y, page), 0) * (w12.x * w3.y)) / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);\n"
     "}\n"
-    /* the light factors of a frame pixel from its light record (t1), as light_at's */
-    "float4 ps_lf(VO i) : SV_Target\n"
-    "{\n"
-    "    uint e = t1.Load(int3(int2(i.uv), 0));\n"
-    "    if ((e >> 16) == 0xFFFF) return 0;\n"
-    "    float lv = (e >> 16) / 256.0;\n"
-    "    int l = min((int)lv, 16);\n"
-    "    return float4(lerp(K[l].rgb, K[l + 1].rgb, saturate(lv - l)), 1);\n"
-    "}\n"
-    "Texture2D tl : register(t9);\n"
     /* only the squares GPU drawing draws come here */
     "float4 ps_batch(RO i) : SV_Target\n"
     "{\n"
@@ -794,14 +764,8 @@ static const char SHADERS_HLSL[] =
     "        if ((k & 3) == 1) c = float4(c.a > 0.001 ? c.rgb / c.a : 0, 1);\n"
     "        c *= i.d.x;\n"
     "    }\n"
-    "    if (k & 32)\n"
-    "    {\n"
-    /* d.w: its light, kind * 16384 + value (a row, a level * 256); kind 0: the frame's light records */
-    "        float3 lf;\n"
-    "        if (i.d.w > 0.5) lf = own_light(fp, i.d.w);\n"
-    "        else { float4 s = tl.SampleLevel(s0, fp / p2.zw, 0); lf = s.a > 1e-4 ? s.rgb / s.a : 1; }\n"
-    "        c.rgb *= lf;\n"
-    "    }\n"
+    /* lit: its own light (d.w: kind * 16384 + value, a row, a level * 256) */
+    "    if (k & 32) c.rgb *= own_light(fp, i.d.w);\n"
     "    if (k & 16) c.rgb = lerp(c.rgb, float3(0, c.a, 0), 0.2);\n"
     "    return c;\n"
     "}\n"
@@ -958,13 +922,6 @@ static BOOL d3d11_create_shaders()
         code->lpVtbl->Release(code);
     }
 
-
-    if (ok && d3d11_compile(compile, "ps_lf", "ps_4_1", &code))
-    {
-        ID3D11Device_CreatePixelShader(g_d3d11.device,
-            code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), NULL, &g_d3d11.ps_lf);
-        code->lpVtbl->Release(code);
-    }
 
     if (ok && d3d11_compile(compile, "ps_batch", "ps_4_1", &code))
     {
@@ -1193,9 +1150,6 @@ static void d3d11_ambient_free()
 
 static void d3d11_light_free()
 {
-    SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lf_rtv);
-    SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lf_srv);
-    SAFE_RELEASE(ID3D11Texture2D, g_d3d11.lf_tex);
     d3d11_tex_free(&g_d3d11.gl);
     SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lit_rtv);
     SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lit_srv);
@@ -1423,7 +1377,6 @@ BOOL d3d11_release()
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_rec);
     SAFE_RELEASE(ID3D11VertexShader, g_d3d11.vs_rec);
     SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_batch);
-    SAFE_RELEASE(ID3D11PixelShader, g_d3d11.ps_lf);
 
     SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_write);
     SAFE_RELEASE(ID3D11DepthStencilState, g_d3d11.ds_test);
@@ -2404,51 +2357,6 @@ static BOOL d3d11_art_shows(const BYTE* o, POQHD_ART* a, int dx, int dy, int x0,
     return FALSE;
 }
 
-/* the light factors of the frame (t9), for lit records: one sample a pixel */
-static BOOL d3d11_light_factors()
-{
-    if (!g_d3d11.gl.srv || !g_d3d11.ps_lf)
-        return FALSE;
-
-    if (!g_d3d11.lf_tex)
-    {
-        D3D11_TEXTURE2D_DESC desc;
-        memset(&desc, 0, sizeof(desc));
-        desc.Width = g_ddraw.width;
-        desc.Height = g_ddraw.height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-
-        if (FAILED(ID3D11Device_CreateTexture2D(g_d3d11.device, &desc, NULL, &g_d3d11.lf_tex)) ||
-            FAILED(ID3D11Device_CreateShaderResourceView(g_d3d11.device, (ID3D11Resource*)g_d3d11.lf_tex, NULL, &g_d3d11.lf_srv)) ||
-            FAILED(ID3D11Device_CreateRenderTargetView(g_d3d11.device, (ID3D11Resource*)g_d3d11.lf_tex, NULL, &g_d3d11.lf_rtv)))
-        {
-            SAFE_RELEASE(ID3D11RenderTargetView, g_d3d11.lf_rtv);
-            SAFE_RELEASE(ID3D11ShaderResourceView, g_d3d11.lf_srv);
-            SAFE_RELEASE(ID3D11Texture2D, g_d3d11.lf_tex);
-            return FALSE;
-        }
-    }
-
-    D3D11_VIEWPORT lvp = { 0, 0, (float)g_ddraw.width, (float)g_ddraw.height, 0, 1 };
-    D3D11_VIEWPORT bb_vp = { 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h, 0, 1 };
-    ID3D11ShaderResourceView* none = NULL;
-
-    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &none);
-    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.lf_rtv, NULL);
-    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &lvp);
-    d3d11_quad(g_d3d11.gl.srv, g_d3d11.ps_lf, g_d3d11.point, 0, 0, (float)g_d3d11.bb_w, (float)g_d3d11.bb_h,
-        0, 0, (float)g_ddraw.width, (float)g_ddraw.height, NULL, NULL);
-    ID3D11DeviceContext_OMSetRenderTargets(g_d3d11.ctx, 1, &g_d3d11.rtv, NULL);
-    ID3D11DeviceContext_RSSetViewports(g_d3d11.ctx, 1, &bb_vp);
-    ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 9, 1, &g_d3d11.lf_srv);
-    return TRUE;
-}
-
 static void d3d11_batch_constants(D3D11CONSTANTS* c);
 
 /*
@@ -2852,26 +2760,6 @@ static void d3d11_draw_gpu()
 
     if (g_d3d11.grid_on)
         ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 11, 1, &g_d3d11.grid_tex.srv);
-
-    /* the light records and factors of the frame (only verified when there are), for lit records without their own light */
-    BOOL old_light = FALSE;
-
-    for (int i = 0; i < l->n && !old_light; i++)
-        old_light = (l->r[i].mode & POQHD_REC_LIT) && (!l->r[i].light || (l->r[i].light != POQHD_LIGHT_FIXED && !g_d3d11.grid_on));
-
-    if (g_d3d11.gl.srv)
-    {
-        ID3D11DeviceContext_PSSetShaderResources(g_d3d11.ctx, 1, 1, &g_d3d11.gl.srv);
-
-        if (batch && old_light)
-        {
-            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
-            prof_mark(5, "(records)");
-            d3d11_light_factors();
-            prof_mark(6, "light factors");
-            ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
-        }
-    }
 
 #ifdef POQHD_DEV
     LARGE_INTEGER c0, c1, cf;
