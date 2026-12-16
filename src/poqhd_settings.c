@@ -41,6 +41,7 @@
 #define RVA_GET_DLG_ITEM    0x180F80    /* thiscall (id) -> control */
 #define RVA_DDX_CHECK       0x184260    /* cdecl (data exchange, id, int* value) */
 #define RVA_SET_STATE       0x8A30      /* a control's state (a check box: checked), thiscall (state); a jump */
+#define RVA_GET_STATE       0x5376      /* thiscall () -> state; a jump */
 #define RVA_CHECK_BOX       0x3DF5      /* a button made a check box, thiscall (1); a jump (the panel does it for its own in its init) */
 #define SLOT_DDX            34          /* DoDataExchange (data exchange) */
 #define SLOT_INIT           55          /* OnInitDialog () */
@@ -53,6 +54,7 @@
 #define ID_DEFAULTS         448
 #define ID_CHOICE           9000        /* + 3 * chooser: value, ◀, ▶ */
 #define ID_TOGGLE           9100        /* + check box */
+#define ID_TOGGLE_LABEL     9200        /* + check box: its label */
 
 /* night lighting is not a choice: the GPU draws the frame and lights the scene (light_smooth 2) */
 enum { CH_WINDOW, CH_ASPECT, CH_UI_SIZE, CH_FILTER, CH_PACING, CH_COUNT };
@@ -88,6 +90,7 @@ typedef void* (__fastcall* GETITEMPROC)(void* dlg, void* edx, int id);
 typedef void(__cdecl* DDXCHECKPROC)(void* dx, int id, int* value);
 typedef void(__fastcall* DDXPROC)(void* dlg, void* edx, void* dx);
 typedef int(__fastcall* INITPROC)(void* dlg, void* edx);
+typedef int(__fastcall* GETSTATEPROC)(void* ctl, void* edx);
 typedef void(__fastcall* HANDLERPROC)(void* dlg, void* edx);
 typedef void(__fastcall* SETSTATEPROC)(void* ctl, void* edx, int state);
 
@@ -98,8 +101,9 @@ static INITPROC g_init;
 static HANDLERPROC g_defaults;
 static SETSTATEPROC g_set_state;
 static SETSTATEPROC g_check_box;
+static GETSTATEPROC g_get_state;
 static MESSAGE_MAP g_map;
-static MAP_ENTRY g_entries[2 * CH_COUNT + 4];
+static MAP_ENTRY g_entries[3 * CH_COUNT + TG_COUNT + 7 + 5];
 
 /* ---- the settings ---- */
 
@@ -410,6 +414,7 @@ static int __fastcall settings_init(void* dlg, void* edx)
 {
     int r = g_init(dlg, edx);
 
+
     /* the check boxes: as the panel makes its own */
     for (int i = 0; i < TG_COUNT; i++)
     {
@@ -433,6 +438,48 @@ static int __fastcall settings_init(void* dlg, void* edx)
 
 CHOOSER(0) CHOOSER(1) CHOOSER(2) CHOOSER(3) CHOOSER(4)
 
+/*
+ * Check box labels: clicking one is clicking its box. Ours are buttons with
+ * the label's text; the game's labels are in the panel's picture, so a button
+ * without text lies over each (x, y: the game's box, from DialogInfo).
+ */
+typedef struct
+{
+    int box, x, y, w;
+} GAME_LABEL;
+
+static const GAME_LABEL g_game_labels[] =
+{
+    { 431, 71, 32, 84 },        /* 透明效果 */
+    { 437, 59, 261, 84 },       /* 血腥开关 */
+    { 438, 59, 294, 84 },       /* 自动存盘 */
+    { 439, 223, 254, 84 },      /* 发现敌人 */
+    { 440, 403, 254, 84 },      /* 发现陷井 */
+    { 441, 223, 283, 104 },     /* 目标被摧毁 */
+    { 442, 403, 283, 104 },     /* 生命值过低 */
+};
+#define GAME_LABEL_COUNT 7
+#define LABEL_COUNT (TG_COUNT + GAME_LABEL_COUNT)
+
+static int settings_label_box(int i)
+{
+    return i < TG_COUNT ? ID_TOGGLE + i : g_game_labels[i - TG_COUNT].box;
+}
+
+#define TOGGLER(i) \
+    static void __fastcall settings_label_##i(void* dlg, void* edx) \
+    { \
+        void* ctl = g_get_item(dlg, NULL, settings_label_box(i)); \
+        if (ctl) \
+            g_set_state(ctl, NULL, !g_get_state(ctl, NULL)); \
+    }
+
+TOGGLER(0) TOGGLER(1) TOGGLER(2) TOGGLER(3) TOGGLER(4) TOGGLER(5) TOGGLER(6) TOGGLER(7)
+TOGGLER(8) TOGGLER(9) TOGGLER(10) TOGGLER(11) TOGGLER(12) TOGGLER(13) TOGGLER(14)
+
+static void* const g_label[LABEL_COUNT] = { settings_label_0, settings_label_1, settings_label_2, settings_label_3,
+    settings_label_4, settings_label_5, settings_label_6, settings_label_7, settings_label_8, settings_label_9,
+    settings_label_10, settings_label_11, settings_label_12, settings_label_13, settings_label_14 };
 static void* const g_prev[CH_COUNT] = { settings_prev_0, settings_prev_1, settings_prev_2, settings_prev_3, settings_prev_4 };
 static void* const g_next[CH_COUNT] = { settings_next_0, settings_next_1, settings_next_2, settings_next_3, settings_next_4 };
 
@@ -533,12 +580,21 @@ int poqhd_settings_lines(const char* section, char* buf, int size)
 
         n = settings_put(buf, size, n, "m_pPoqCheck%d=2,%d,%d,0,0,4105,%d,,4440,0,0,0,0,0,Control,宋体,0,0,0\n",
             i, x + 2, y + 3, ID_TOGGLE + i);
-        n = settings_put(buf, size, n, "m_pPoqCheckLabel%d=10,%d,%d,96,16,25166105,0,,0,0,0,0,0,0,%s,宋体,1,dfe1d0,0\n",
-            i, x + 26, y + 4, g_toggle_label[i]);
+        n = settings_put(buf, size, n, "m_pPoqCheckLabel%d=2,%d,%d,96,18,25182233,%d,,4451,0,0,0,0,0,%s,宋体,1,dfe1d0,0\n",
+            i, x + 26, y + 2, ID_TOGGLE_LABEL + i, g_toggle_label[i]);
+    }
+
+    for (int i = 0; i < GAME_LABEL_COUNT; i++)
+    {
+        const GAME_LABEL* l = &g_game_labels[i];
+
+        n = settings_put(buf, size, n, "m_pPoqGameLabel%d=2,%d,%d,%d,20,25182233,%d,,4451,0,0,0,0,0,,宋体,1,0,0\n",
+            i, l->x + 24, l->y + 1, l->w, ID_TOGGLE_LABEL + TG_COUNT + i);
     }
 
     return n < size ? n : 0;
 }
+
 
 /* ---- hooks ---- */
 
@@ -559,6 +615,7 @@ void poqhd_settings_init()
     const MESSAGE_MAP* game_map = (const MESSAGE_MAP*)(base + RVA_PANEL_MAP);
     void* map_fn = (BYTE*)base + 0x147450;      /* the panel's GetMessageMap: mov eax, <its map>; ret */
 
+
     /* the panel's class as expected: its GetMessageMap returns its map */
     if (*(BYTE*)map_fn != 0xB8 || *(void**)((BYTE*)map_fn + 1) != (void*)game_map)
     {
@@ -569,6 +626,7 @@ void poqhd_settings_init()
     g_get_item = (GETITEMPROC)(base + RVA_GET_DLG_ITEM);
     g_ddx_check = (DDXCHECKPROC)(base + RVA_DDX_CHECK);
     g_set_state = (SETSTATEPROC)(base + RVA_SET_STATE);
+    g_get_state = (GETSTATEPROC)(base + RVA_GET_STATE);
     g_check_box = (SETSTATEPROC)(base + RVA_CHECK_BOX);
 
     /* 默认设置: the game's handler first */
@@ -584,10 +642,17 @@ void poqhd_settings_init()
     {
         g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_CHOICE + 3 * i + 1, ID_CHOICE + 3 * i + 1, 1, g_prev[i] };
         g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_CHOICE + 3 * i + 2, ID_CHOICE + 3 * i + 2, 1, g_next[i] };
+
+        /* the value: the next one, as the game's 光影效果 value does */
+        g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_CHOICE + 3 * i, ID_CHOICE + 3 * i, 1, g_next[i] };
     }
 
     g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_RESOLUTION_PREV, ID_RESOLUTION_PREV, 1, settings_height_prev };
     g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_RESOLUTION_NEXT, ID_RESOLUTION_NEXT, 1, settings_height_next };
+    g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_RESOLUTION, ID_RESOLUTION, 1, settings_height_next };
+
+    for (int i = 0; i < LABEL_COUNT; i++)
+        g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_TOGGLE_LABEL + i, ID_TOGGLE_LABEL + i, 1, g_label[i] };
     g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_DEFAULTS, ID_DEFAULTS, 1, settings_on_defaults };
     g_entries[k] = (MAP_ENTRY){ 0 };
     g_map.base = game_map;
