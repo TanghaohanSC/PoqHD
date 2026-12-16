@@ -14,8 +14,9 @@
  * - The renderer draws the redrawn picture over the upscaled frame, per screen
  *   pixel only where the frame still shows the original picture's pixel: what
  *   the game drew over it (text, highlights, other pictures) stays as it is.
- * - <hash>_page.png: a menu page's background laid out for 16:9 (the page is
- *   1280x720, poqhd_menus.c): the game's 800x600 picture is replaced by it.
+ * - <hash>_page.png: a dialog's background laid out again (poqhd_menus.c), at
+ *   three times its new size: a menu page at 16:9 (1280x720), a panel made
+ *   larger. The game's picture is replaced by it.
  *
  * GPU drawing (gpu_draw=1, the menus for now): every picture is remembered,
  * and every paint, fill and copy is recorded with how it is drawn (keyed,
@@ -58,7 +59,7 @@ static DWORD g_tls = TLS_OUT_OF_INDEXES;     /* set while a picture is copied fo
 typedef struct
 {
     DWORD hash;
-    BYTE page;          /* <hash>_page.png: the background of a page laid out for 16:9 */
+    BYTE page;          /* <hash>_page.png: a dialog background laid out again */
 } AVAIL;
 
 static AVAIL* g_avail;
@@ -929,21 +930,50 @@ static int hdart_paper_art_make(BYTE* p)
     return art;
 }
 
+/* the size of a PNG file's picture, from its header */
+static BOOL hdart_png_size(const char* path, unsigned* w, unsigned* h)
+{
+    BYTE head[24];
+    FILE* f = fopen(path, "rb");
+    BOOL ok = f && fread(head, 1, sizeof(head), f) == sizeof(head) && memcmp(head + 12, "IHDR", 4) == 0;
+
+    if (f)
+        fclose(f);
+
+    if (ok)
+    {
+        *w = (unsigned)head[16] << 24 | head[17] << 16 | head[18] << 8 | head[19];
+        *h = (unsigned)head[20] << 24 | head[21] << 16 | head[22] << 8 | head[23];
+    }
+
+    return ok;
+}
+
 /*
- * A menu page's background (an 800x600 picture that has a version laid out
- * for the 16:9 page, <hash>_page.png, poqhd_menus.c): the game gets it scaled
- * down to the page, the GPU draws it. NULL: not one.
+ * A dialog's background laid out again (poqhd_menus.c): <hash>_page.png, three
+ * times the size the dialog gets (a menu page: 1280x720; a panel made larger).
+ * The game sizes the dialog from its background, gets this scaled down, the
+ * GPU draws it. NULL: not one, or the layout is not in use.
  */
 static BYTE* hdart_page_background(WORD* px, int w, int h)
 {
-    int pw, ph;
-    poqhd_menus_size(&pw, &ph);
-
     DWORD hash = poqhd_art_hash(px, w, h);
     int avail = hdart_find_avail(hash);
+    char path[MAX_PATH];
+    unsigned hw = 0, hh = 0;
 
-    if (w != 800 || h != 600 || (pw == 800 && ph == 600) || avail < 0 || !g_avail[avail].page)
+    if (avail < 0 || !g_avail[avail].page || !poqhd_menus_laid_out())
         return NULL;
+
+    _snprintf(path, sizeof(path), "%s\\%08X_page.png", g_dir, (unsigned)hash);
+
+    if (!hdart_png_size(path, &hw, &hh) || hw < 3 || hh < 3)
+    {
+        poqhd_log("hdart: %s can not be read\n", path);
+        return NULL;
+    }
+
+    int pw = (int)hw / 3, ph = (int)hh / 3;
 
     /* made before: the same entry */
     DWORD s = hash * 2654435761u >> 17;
@@ -973,14 +1003,10 @@ static BYTE* hdart_page_background(WORD* px, int w, int h)
 
     WORD* page = NULL;
     BYTE* hd = NULL;
-    unsigned hw = 0, hh = 0;
     BOOL opaque = TRUE;
 
     if (art < 0)
     {
-        char path[MAX_PATH];
-        _snprintf(path, sizeof(path), "%s\\%08X_page.png", g_dir, (unsigned)hash);
-
         if (lodepng_decode32_file(&hd, &hw, &hh, path) != 0 || !hd || !hw || !hh)
         {
             free(hd);
@@ -1105,7 +1131,7 @@ static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 
 #ifdef POQHD_DEV
     if (w == 800 && h == 600)
-        poqhd_log("hdart: page background %08X\n", (unsigned)poqhd_art_hash(px, w, h));
+        poqhd_log("hdart: page picture %08X\n", (unsigned)poqhd_art_hash(px, w, h));
 #endif
     BYTE* page = hdart_page_background(px, w, h);
 

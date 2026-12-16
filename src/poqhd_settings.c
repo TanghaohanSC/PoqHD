@@ -1,0 +1,609 @@
+/*
+ * PoqHD's settings in the game's own settings panel (游戏设置, JM31).
+ *
+ * The panel gets a section of its own below its boxes ("画面与增强"): its
+ * picture is made taller (hdart/settings_panel.py, DBF1DEC0_page.png), the
+ * buttons under it move down (poqhd_menus.c lays the panel out), and its
+ * controls are the game's own kinds, added to the panel's lines in
+ * DialogInfo.ini: text labels, ◀ value ▶ choosers like 光影效果, check boxes
+ * like 血腥开关. The game's 分辨率 chooser shows PoqHD's sizes.
+ *
+ * The panel works as the game's own settings do: ◀ ▶ and the check boxes
+ * change what the panel shows, 确定 applies it all, 取消 forgets it,
+ * 默认设置 sets the defaults. The panel's class is the game's: its data
+ * exchange, init and message map (MFC-like) are extended through its vtable.
+ */
+#include <windows.h>
+#include <stdio.h>
+#include "core.h"
+#include "poqhd.h"
+
+/* the section's geometry in the panel (568x373; the section: POQHD_SETTINGS_Y0, POQHD_SETTINGS_ADD rows); hdart/settings_panel.py reads it */
+#define SETTINGS_TITLE_Y        344     /* the title strip, 14 rows */
+#define SETTINGS_CHOICE_X       40      /* choosers: label, then the value box below it */
+#define SETTINGS_CHOICE_Y       366
+#define SETTINGS_CHOICE_DX      262
+#define SETTINGS_CHOICE_DY      56
+#define SETTINGS_CHOICE_COLS    2
+#define SETTINGS_CHOICE_ROWS    3
+#define SETTINGS_BOX_DX         26      /* the value box (164x36, the 光影效果 one) from the chooser's place */
+#define SETTINGS_BOX_DY         18
+#define SETTINGS_TOGGLE_X       44      /* check boxes: the emblem (22x22, the 血腥开关 one), its label right of it */
+#define SETTINGS_TOGGLE_Y       542
+#define SETTINGS_TOGGLE_DX      126
+#define SETTINGS_TOGGLE_DY      30
+#define SETTINGS_TOGGLE_COLS    4
+#define SETTINGS_TOGGLE_ROWS    2
+
+/* the game's settings panel class and what it uses */
+#define RVA_PANEL_VTABLE    0x1FA10C
+#define RVA_PANEL_MAP       0x1FA0B0    /* its message map: { base map, entries } */
+#define RVA_GET_DLG_ITEM    0x180F80    /* thiscall (id) -> control */
+#define RVA_DDX_CHECK       0x184260    /* cdecl (data exchange, id, int* value) */
+#define RVA_SET_STATE       0x8A30      /* a control's state (a check box: checked), thiscall (state); a jump */
+#define RVA_CHECK_BOX       0x3DF5      /* a button made a check box, thiscall (1); a jump (the panel does it for its own in its init) */
+#define SLOT_DDX            34          /* DoDataExchange (data exchange) */
+#define SLOT_INIT           55          /* OnInitDialog () */
+#define SLOT_MAP            51          /* GetMessageMap () */
+#define SLOT_SET_TEXT       5           /* a control's text (const char*, GBK) */
+
+#define ID_RESOLUTION       433         /* the game's 分辨率 chooser: its value, ◀, ▶ */
+#define ID_RESOLUTION_PREV  445
+#define ID_RESOLUTION_NEXT  446
+#define ID_DEFAULTS         448
+#define ID_CHOICE           9000        /* + 3 * chooser: value, ◀, ▶ */
+#define ID_TOGGLE           9100        /* + check box */
+
+enum { CH_WINDOW, CH_FILTER, CH_PACING, CH_LIGHT, CH_ASPECT, CH_UI_SIZE, CH_COUNT };
+enum { TG_WEATHER, TG_GLOW, TG_MUSIC_LOOP, TG_DEBAND, TG_FPS, TG_HRTF, TG_SKIP_INTRO, TG_HDTEXT, TG_COUNT };
+
+static const char* g_choice_label[CH_COUNT] = { "显示方式", "画面放大", "帧同步", "夜间光照", "画面比例", "界面大小" };
+static const char* g_toggle_label[TG_COUNT] = { "高清雨雪", "特效发光", "音乐无缝循环", "暗部去色带", "显示帧率", "耳机3D音效", "跳过片头", "高清文字" };
+
+static const int UI_SIZES[] = { 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
+#define UI_SIZE_COUNT 10
+static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200 };
+#define HEIGHT_COUNT 5
+
+/* what the panel shows */
+static int g_choice[CH_COUNT];      /* CH_ASPECT: POQHD_ASPECT_*, CH_UI_SIZE: percent, the others an index */
+static int g_height;                /* 0: automatic */
+static int g_toggle[TG_COUNT];
+
+typedef struct
+{
+    DWORD msg, code, id, last, sig;
+    void* fn;
+} MAP_ENTRY;
+
+typedef struct
+{
+    const void* base;
+    const MAP_ENTRY* entries;
+} MESSAGE_MAP;
+
+typedef void* (__fastcall* GETITEMPROC)(void* dlg, void* edx, int id);
+typedef void(__cdecl* DDXCHECKPROC)(void* dx, int id, int* value);
+typedef void(__fastcall* DDXPROC)(void* dlg, void* edx, void* dx);
+typedef int(__fastcall* INITPROC)(void* dlg, void* edx);
+typedef void(__fastcall* HANDLERPROC)(void* dlg, void* edx);
+typedef void(__fastcall* SETSTATEPROC)(void* ctl, void* edx, int state);
+
+static GETITEMPROC g_get_item;
+static DDXCHECKPROC g_ddx_check;
+static DDXPROC g_ddx;
+static INITPROC g_init;
+static HANDLERPROC g_defaults;
+static SETSTATEPROC g_set_state;
+static SETSTATEPROC g_check_box;
+static MESSAGE_MAP g_map;
+static MAP_ENTRY g_entries[2 * CH_COUNT + 4];
+
+/* ---- the settings ---- */
+
+static void settings_ini(const char* key, int value)
+{
+    char buf[16];
+    _snprintf(buf, sizeof(buf), "%d", value);
+    WritePrivateProfileStringA("PoqHD", key, buf, g_config.ini_path);
+}
+
+static int settings_ini_get(const char* key, int def)
+{
+    return GetPrivateProfileIntA("PoqHD", key, def, g_config.ini_path);
+}
+
+/* headphone 3D sound: OpenAL Soft (DSOAL) reads alsoft.ini from the game folder; -1: DSOAL not there */
+static int settings_hrtf()
+{
+    char path[MAX_PATH], buf[64];
+    _snprintf(path, sizeof(path) - 1, "%sdsound.dll", g_config.game_path);
+
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+        return -1;
+
+    _snprintf(path, sizeof(path) - 1, "%salsoft.ini", g_config.game_path);
+    GetPrivateProfileStringA("general", "stereo-encoding", "", buf, sizeof(buf), path);
+    return _stricmp(buf, "hrtf") == 0;
+}
+
+static void settings_hrtf_set(BOOL on)
+{
+    char path[MAX_PATH];
+    _snprintf(path, sizeof(path) - 1, "%salsoft.ini", g_config.game_path);
+
+    WritePrivateProfileStringA("general", "channels", "stereo", path);
+    WritePrivateProfileStringA("general", "stereo-mode", on ? "headphones" : "speakers", path);
+    WritePrivateProfileStringA("general", "stereo-encoding", on ? "hrtf" : "panpot", path);
+}
+
+/* the settings as they are (the size ones as saved: they apply on loading) */
+static void settings_load()
+{
+    g_choice[CH_WINDOW] = g_config.windowed ? 1 : 0;
+    g_choice[CH_FILTER] = g_config.filter >= 0 && g_config.filter <= 3 ? g_config.filter : 2;
+    g_choice[CH_PACING] = g_poqhd.frame_pacing;
+    g_choice[CH_LIGHT] = g_poqhd.light_smooth;
+    g_choice[CH_ASPECT] = settings_ini_get("aspect", POQHD_ASPECT_CUSTOM);
+    g_choice[CH_UI_SIZE] = settings_ini_get("ui_size", g_poqhd.ui_size);
+    g_height = settings_ini_get("height", 0);
+
+    g_toggle[TG_WEATHER] = g_poqhd.weather_hd;
+    g_toggle[TG_GLOW] = g_poqhd.effect_glow;
+    g_toggle[TG_MUSIC_LOOP] = g_poqhd.music_loop;
+    g_toggle[TG_DEBAND] = g_poqhd.deband > 0;
+    g_toggle[TG_FPS] = g_poqhd.fps;
+    g_toggle[TG_HRTF] = settings_hrtf() == 1;
+    g_toggle[TG_SKIP_INTRO] = settings_ini_get("skip_intro", g_poqhd.skip_intro);
+    g_toggle[TG_HDTEXT] = g_poqhd.hdtext;
+}
+
+static void settings_defaults()
+{
+    g_choice[CH_WINDOW] = 0;
+    g_choice[CH_FILTER] = 3;
+    g_choice[CH_PACING] = 0;
+    g_choice[CH_LIGHT] = 2;
+    g_choice[CH_ASPECT] = POQHD_ASPECT_DISPLAY;
+    g_choice[CH_UI_SIZE] = 100;
+    g_height = 0;
+
+    g_toggle[TG_WEATHER] = 1;
+    g_toggle[TG_GLOW] = 1;
+    g_toggle[TG_MUSIC_LOOP] = 0;
+    g_toggle[TG_DEBAND] = 1;
+    g_toggle[TG_FPS] = 0;
+    g_toggle[TG_HRTF] = settings_hrtf() == 1;
+    g_toggle[TG_SKIP_INTRO] = 0;
+    g_toggle[TG_HDTEXT] = 1;
+}
+
+/* the sizes the panel offers for a shape: automatic, then the heights whose picture the game handles */
+static int settings_height_count(int aspect)
+{
+    int count = 1;
+
+    while (count < HEIGHT_COUNT && poqhd_aspect_width(aspect, HEIGHTS[count]) <= POQHD_MENU_MAX_WIDTH)
+        count++;
+
+    return count;
+}
+
+static int settings_shape()
+{
+    return g_choice[CH_ASPECT] < 0 ? POQHD_ASPECT_DISPLAY : g_choice[CH_ASPECT];
+}
+
+static void settings_step(int item, int dir)
+{
+    static const int counts[CH_COUNT] = { 2, 4, 3, 3, POQHD_ASPECT_COUNT, 0 };
+
+    if (item == CH_UI_SIZE)
+    {
+        int i = 0;
+
+        while (i < UI_SIZE_COUNT - 1 && UI_SIZES[i] < g_choice[item])
+            i++;
+
+        if (UI_SIZES[i] == g_choice[item])
+            i = (i + dir + UI_SIZE_COUNT) % UI_SIZE_COUNT;
+
+        g_choice[item] = UI_SIZES[i];
+        return;
+    }
+
+    /* a custom shape (ddraw.ini by hand) steps into the common ones */
+    g_choice[item] = g_choice[item] < 0 ? 0 : (g_choice[item] + dir + counts[item]) % counts[item];
+
+    /* a wider shape: the largest size it offers */
+    if (item == CH_ASPECT)
+    {
+        int count = settings_height_count(settings_shape());
+
+        if (g_height > HEIGHTS[count - 1])
+            g_height = HEIGHTS[count - 1];
+    }
+}
+
+static void settings_step_height(int dir)
+{
+    int count = settings_height_count(settings_shape());
+    int i = 0;
+
+    while (i < count - 1 && HEIGHTS[i] < g_height)
+        i++;
+
+    /* from a custom size the first step lands on the nearest one */
+    if (HEIGHTS[i] == g_height)
+        i = (i + dir + count) % count;
+
+    if (g_choice[CH_ASPECT] < 0)
+        g_choice[CH_ASPECT] = POQHD_ASPECT_DISPLAY;
+
+    g_height = HEIGHTS[i];
+}
+
+static void settings_text(int item, WCHAR* s, int n)
+{
+    static const WCHAR* filters[] = { L"最近邻", L"双线性", L"双三次", L"Lanczos" };
+    static const WCHAR* pacing[] = { L"标准", L"可变刷新率", L"锁定刷新率" };
+    static const WCHAR* light[] = { L"原版色块", L"平滑", L"高精度" };
+    int v = g_choice[item];
+
+    switch (item)
+    {
+    case CH_WINDOW:
+        wcsncpy(s, v ? L"窗口" : L"无边框全屏", n);
+        break;
+    case CH_FILTER:
+        wcsncpy(s, filters[v], n);
+        break;
+    case CH_PACING:
+        wcsncpy(s, pacing[v], n);
+        break;
+    case CH_LIGHT:
+        wcsncpy(s, light[v], n);
+        break;
+    case CH_ASPECT:
+        if (v == POQHD_ASPECT_DISPLAY)
+        {
+            float a = poqhd_display_aspect();
+            _snwprintf(s, n, L"自动 %s", a > 1.7f ? L"16:9" : a > 1.5f ? L"16:10" : L"4:3");
+        }
+        else
+            wcsncpy(s, v == POQHD_ASPECT_16_9 ? L"16:9" : v == POQHD_ASPECT_16_10 ? L"16:10" : L"自定义", n);
+        break;
+    case CH_UI_SIZE:
+        _snwprintf(s, n, L"%d%%", v);
+        break;
+    }
+
+    s[n - 1] = 0;
+}
+
+static void settings_height_text(WCHAR* s, int n)
+{
+    int w, h;
+
+    if (g_height > 0)
+        _snwprintf(s, n, L"%d×%d", poqhd_aspect_width(settings_shape(), g_height), g_height);
+    else
+    {
+        poqhd_auto_size(settings_shape(), &w, &h);
+        _snwprintf(s, n, L"自动 %d×%d", w, h);
+    }
+
+    s[n - 1] = 0;
+}
+
+/* 确定: what the panel shows becomes the settings */
+static void settings_apply()
+{
+    int aspect = settings_ini_get("aspect", POQHD_ASPECT_CUSTOM);
+    int height = settings_ini_get("height", 0);
+    int ui_size = settings_ini_get("ui_size", g_poqhd.ui_size);
+
+    if (g_choice[CH_FILTER] != g_config.filter)
+    {
+        g_config.filter = g_choice[CH_FILTER];
+        settings_ini("filter", g_config.filter);
+    }
+
+    if (g_choice[CH_PACING] != g_poqhd.frame_pacing)
+    {
+        g_poqhd.frame_pacing = g_choice[CH_PACING];
+        settings_ini("frame_pacing", g_poqhd.frame_pacing);
+    }
+
+    if (g_choice[CH_LIGHT] != g_poqhd.light_smooth)
+    {
+        g_poqhd.light_smooth = g_choice[CH_LIGHT];
+        settings_ini("light_smooth", g_poqhd.light_smooth);
+    }
+
+    /* the size: on loading */
+    if (g_choice[CH_ASPECT] != aspect || g_height != height || g_choice[CH_UI_SIZE] != ui_size)
+    {
+        int w, h, shape = settings_shape();
+
+        if (g_height > 0)
+            w = poqhd_aspect_width(shape, g_height);
+        else
+            poqhd_auto_size(shape, &w, &h);
+
+        settings_ini("aspect", g_choice[CH_ASPECT]);
+        settings_ini("height", g_height);
+        settings_ini("width", w);
+        settings_ini("ui_size", g_choice[CH_UI_SIZE]);
+        WritePrivateProfileStringA("PoqHD", "ui_scale", NULL, g_config.ini_path);   /* replaced by ui_size */
+        poqhd_set_size(g_choice[CH_ASPECT], g_height, g_choice[CH_UI_SIZE]);
+    }
+
+    if (g_toggle[TG_WEATHER] != g_poqhd.weather_hd)
+        settings_ini("weather_hd", g_poqhd.weather_hd = g_toggle[TG_WEATHER]);
+
+    if (g_toggle[TG_GLOW] != g_poqhd.effect_glow)
+        settings_ini("effect_glow", g_poqhd.effect_glow = g_toggle[TG_GLOW]);
+
+    if (g_toggle[TG_MUSIC_LOOP] != g_poqhd.music_loop)
+        settings_ini("music_loop", g_poqhd.music_loop = g_toggle[TG_MUSIC_LOOP]);
+
+    if (g_toggle[TG_DEBAND] != (g_poqhd.deband > 0))
+        settings_ini("deband", g_poqhd.deband = g_toggle[TG_DEBAND] ? 8 : 0);
+
+    if (g_toggle[TG_FPS] != g_poqhd.fps)
+        settings_ini("fps", g_poqhd.fps = g_toggle[TG_FPS]);
+
+    if (settings_hrtf() >= 0 && g_toggle[TG_HRTF] != settings_hrtf())
+        settings_hrtf_set(g_toggle[TG_HRTF]);
+
+    /* on the next start */
+    settings_ini("skip_intro", g_toggle[TG_SKIP_INTRO]);
+
+    if (g_toggle[TG_HDTEXT] != g_poqhd.hdtext)
+        settings_ini("hdtext", g_poqhd.hdtext = g_toggle[TG_HDTEXT]);
+
+    /* last: it restarts the renderer */
+    if (g_choice[CH_WINDOW] != (g_config.windowed ? 1 : 0))
+        core_set_windowed(g_choice[CH_WINDOW]);
+
+    poqhd_log("settings: applied from the game's panel\n");
+}
+
+/* ---- the panel ---- */
+
+static void settings_set_text(void* dlg, int id, const WCHAR* text)
+{
+    void* ctl = g_get_item(dlg, NULL, id);
+    char gbk[128];
+
+    if (!ctl || WideCharToMultiByte(936, 0, text, -1, gbk, sizeof(gbk), NULL, NULL) <= 0)
+        return;
+
+    ((void(__fastcall*)(void*, void*, const char*))(*(void***)ctl)[SLOT_SET_TEXT])(ctl, NULL, gbk);
+}
+
+static void settings_show(void* dlg)
+{
+    WCHAR s[64];
+
+    for (int i = 0; i < CH_COUNT; i++)
+    {
+        settings_text(i, s, 64);
+        settings_set_text(dlg, ID_CHOICE + 3 * i, s);
+    }
+
+    settings_height_text(s, 64);
+    settings_set_text(dlg, ID_RESOLUTION, s);
+}
+
+static void __fastcall settings_ddx(void* dlg, void* edx, void* dx)
+{
+    g_ddx(dlg, edx, dx);
+
+    BOOL save = ((int*)dx)[1] != 0;
+#ifdef POQHD_DEV
+    poqhd_log("settings: data exchange %s, check box %p\n", save ? "from the panel" : "to the panel", g_get_item(dlg, NULL, ID_TOGGLE));
+#endif
+
+    if (!save)
+        settings_load();
+
+    for (int i = 0; i < TG_COUNT; i++)
+        g_ddx_check(dx, ID_TOGGLE + i, &g_toggle[i]);
+
+    if (save)
+        settings_apply();
+}
+
+static int __fastcall settings_init(void* dlg, void* edx)
+{
+    int r = g_init(dlg, edx);
+
+    /* the check boxes: as the panel makes its own */
+    for (int i = 0; i < TG_COUNT; i++)
+    {
+        void* ctl = g_get_item(dlg, NULL, ID_TOGGLE + i);
+
+        if (ctl)
+        {
+            g_check_box(ctl, NULL, 1);
+            g_set_state(ctl, NULL, g_toggle[i]);
+        }
+    }
+
+    settings_show(dlg);
+    return r;
+}
+
+/* the ◀ ▶ handlers: one function per button (the map calls them with the dialog only) */
+#define CHOOSER(i) \
+    static void __fastcall settings_prev_##i(void* dlg, void* edx) { settings_step(i, -1); settings_show(dlg); } \
+    static void __fastcall settings_next_##i(void* dlg, void* edx) { settings_step(i, 1); settings_show(dlg); }
+
+CHOOSER(0) CHOOSER(1) CHOOSER(2) CHOOSER(3) CHOOSER(4) CHOOSER(5)
+
+static void* const g_prev[CH_COUNT] = { settings_prev_0, settings_prev_1, settings_prev_2, settings_prev_3, settings_prev_4, settings_prev_5 };
+static void* const g_next[CH_COUNT] = { settings_next_0, settings_next_1, settings_next_2, settings_next_3, settings_next_4, settings_next_5 };
+
+static void __fastcall settings_height_prev(void* dlg, void* edx)
+{
+    settings_step_height(-1);
+    settings_show(dlg);
+}
+
+static void __fastcall settings_height_next(void* dlg, void* edx)
+{
+    settings_step_height(1);
+    settings_show(dlg);
+}
+
+static void __fastcall settings_on_defaults(void* dlg, void* edx)
+{
+    if (g_defaults)
+        g_defaults(dlg, edx);
+
+    settings_defaults();
+
+    /* the check boxes show the defaults */
+    for (int i = 0; i < TG_COUNT; i++)
+    {
+        void* ctl = g_get_item(dlg, NULL, ID_TOGGLE + i);
+
+        if (ctl)
+            g_set_state(ctl, NULL, g_toggle[i]);
+    }
+
+    settings_show(dlg);
+}
+
+static const void* __fastcall settings_map(void* dlg, void* edx)
+{
+    return &g_map;
+}
+
+/* ---- the panel's lines in DialogInfo.ini ---- */
+
+static int settings_put(char* buf, int size, int n, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int k = n < size ? _vsnprintf(buf + n, size - n, fmt, ap) : -1;
+    va_end(ap);
+    return k < 0 ? size : n + k;
+}
+
+/*
+ * A control of the game's replaced (UTF-8), NULL: as it is. The 分辨率
+ * chooser shows its three sizes as pictures, one per state: it becomes a text
+ * value like 光影效果's, for PoqHD's sizes; its state stays as it was, so the
+ * game changes nothing on 确定.
+ */
+const char* poqhd_settings_replace(const char* section, const char* key, int key_n)
+{
+    if (strncmp(section, "JM31_", 5) == 0 && key_n == 13 && strncmp(key, "m_pResolution", 13) == 0)
+        return "m_pResolution=2,134,140,125,18,58740761,433,,4451,0,0,0,0,0,分辨率,宋体,1,0,0";
+
+    return NULL;
+}
+
+/* the controls added to a dialog (UTF-8, one per line); 0: none */
+int poqhd_settings_lines(const char* section, char* buf, int size)
+{
+    int n = 0;
+
+    if (strncmp(section, "JM31_", 5) != 0)
+        return 0;
+
+    n = settings_put(buf, size, n, "m_pPoqTitle=10,%d,%d,%d,14,25166105,0,,0,0,0,0,0,0,画 面 与 增 强,宋体,1,dfe1d0,0\n",
+        34, SETTINGS_TITLE_Y, 568 - 2 * 34);
+
+    for (int i = 0; i < CH_COUNT; i++)
+    {
+        int x = SETTINGS_CHOICE_X + (i % SETTINGS_CHOICE_COLS) * SETTINGS_CHOICE_DX;
+        int y = SETTINGS_CHOICE_Y + (i / SETTINGS_CHOICE_COLS) * SETTINGS_CHOICE_DY;
+        int bx = x + SETTINGS_BOX_DX, by = y + SETTINGS_BOX_DY;
+
+        n = settings_put(buf, size, n, "m_pPoqLabel%d=10,%d,%d,140,16,25166105,0,,0,0,0,0,0,0,%s,宋体,1,dfe1d0,0\n",
+            i, x + 14, y, g_choice_label[i]);
+        n = settings_put(buf, size, n, "m_pPoqPrev%d=2,%d,%d,0,0,9,%d,,4426,0,0,0,0,0,Control,宋体,0,0,0\n",
+            i, bx - 9, by + 10, ID_CHOICE + 3 * i + 1);
+        n = settings_put(buf, size, n, "m_pPoqValue%d=2,%d,%d,125,18,58740761,%d,,4451,0,0,0,0,0,Control,宋体,1,0,0\n",
+            i, bx + 19, by + 7, ID_CHOICE + 3 * i);
+        n = settings_put(buf, size, n, "m_pPoqNext%d=2,%d,%d,0,0,9,%d,,4430,0,0,0,0,0,Control,宋体,0,0,0\n",
+            i, bx + 165, by + 9, ID_CHOICE + 3 * i + 2);
+    }
+
+    for (int i = 0; i < TG_COUNT; i++)
+    {
+        int x = SETTINGS_TOGGLE_X + (i % SETTINGS_TOGGLE_COLS) * SETTINGS_TOGGLE_DX;
+        int y = SETTINGS_TOGGLE_Y + (i / SETTINGS_TOGGLE_COLS) * SETTINGS_TOGGLE_DY;
+
+        n = settings_put(buf, size, n, "m_pPoqCheck%d=2,%d,%d,0,0,4105,%d,,4440,0,0,0,0,0,Control,宋体,0,0,0\n",
+            i, x + 2, y + 3, ID_TOGGLE + i);
+        n = settings_put(buf, size, n, "m_pPoqCheckLabel%d=10,%d,%d,96,16,25166105,0,,0,0,0,0,0,0,%s,宋体,1,dfe1d0,0\n",
+            i, x + 26, y + 4, g_toggle_label[i]);
+    }
+
+    return n < size ? n : 0;
+}
+
+/* ---- hooks ---- */
+
+static void settings_patch_slot(void** vtable, int slot, void* fn, void** orig)
+{
+    DWORD old_protect;
+
+    *orig = vtable[slot];
+    VirtualProtect(&vtable[slot], 4, PAGE_READWRITE, &old_protect);
+    vtable[slot] = fn;
+    VirtualProtect(&vtable[slot], 4, old_protect, &old_protect);
+}
+
+void poqhd_settings_init()
+{
+    BYTE* base = (BYTE*)GetModuleHandleA(NULL);
+    void** vtable = (void**)(base + RVA_PANEL_VTABLE);
+    const MESSAGE_MAP* game_map = (const MESSAGE_MAP*)(base + RVA_PANEL_MAP);
+    void* map_fn = (BYTE*)base + 0x147450;      /* the panel's GetMessageMap: mov eax, <its map>; ret */
+
+    /* the panel's class as expected: its GetMessageMap returns its map */
+    if (*(BYTE*)map_fn != 0xB8 || *(void**)((BYTE*)map_fn + 1) != (void*)game_map)
+    {
+        poqhd_log("settings: the game's settings panel is not as expected, PoqHD's settings not added\n");
+        return;
+    }
+
+    g_get_item = (GETITEMPROC)(base + RVA_GET_DLG_ITEM);
+    g_ddx_check = (DDXCHECKPROC)(base + RVA_DDX_CHECK);
+    g_set_state = (SETSTATEPROC)(base + RVA_SET_STATE);
+    g_check_box = (SETSTATEPROC)(base + RVA_CHECK_BOX);
+
+    /* 默认设置: the game's handler first */
+    for (const MAP_ENTRY* e = game_map->entries; e->fn || e->msg; e++)
+    {
+        if (e->id == ID_DEFAULTS)
+            g_defaults = (HANDLERPROC)e->fn;
+    }
+
+    int k = 0;
+
+    for (int i = 0; i < CH_COUNT; i++)
+    {
+        g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_CHOICE + 3 * i + 1, ID_CHOICE + 3 * i + 1, 1, g_prev[i] };
+        g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_CHOICE + 3 * i + 2, ID_CHOICE + 3 * i + 2, 1, g_next[i] };
+    }
+
+    g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_RESOLUTION_PREV, ID_RESOLUTION_PREV, 1, settings_height_prev };
+    g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_RESOLUTION_NEXT, ID_RESOLUTION_NEXT, 1, settings_height_next };
+    g_entries[k++] = (MAP_ENTRY){ 0x101, 0x200, ID_DEFAULTS, ID_DEFAULTS, 1, settings_on_defaults };
+    g_entries[k] = (MAP_ENTRY){ 0 };
+    g_map.base = game_map;
+    g_map.entries = g_entries;
+
+    void* orig;
+    settings_patch_slot(vtable, SLOT_DDX, (void*)settings_ddx, (void**)&g_ddx);
+    settings_patch_slot(vtable, SLOT_INIT, (void*)settings_init, (void**)&g_init);
+    settings_patch_slot(vtable, SLOT_MAP, (void*)settings_map, &orig);
+    poqhd_log("settings: PoqHD's settings in the game's settings panel\n");
+}

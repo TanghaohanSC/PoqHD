@@ -4,7 +4,7 @@
  * The game believes it runs in an exclusive full screen mode of its own
  * resolution (1920x1080 in game, 800x600 in the menus). The window really
  * is a borderless window covering the monitor at its native resolution, or a
- * normal resizable window (Alt+Enter, F11); the game picture is scaled into
+ * normal resizable window (Alt+Enter, or 显示方式 in the game's settings); the game picture is scaled into
  * the "viewport" and everything the game learns about the mouse and window
  * geometry is translated into its coordinates.
  */
@@ -308,10 +308,10 @@ static HWND WINAPI fake_WindowFromPoint(POINT pt)
     return ClientToScreen(g_ddraw.hwnd, &pt) ? WindowFromPoint(pt) : NULL;
 }
 
-/* keys only count while the game is in front and the settings overlay is closed */
+/* keys only count while the game is in front */
 static SHORT WINAPI fake_GetAsyncKeyState(int key)
 {
-    if (core_active() && (GetForegroundWindow() != g_ddraw.hwnd || poqhd_menu_is_open()))
+    if (core_active() && GetForegroundWindow() != g_ddraw.hwnd)
         return 0;
 
     /* the game polls Print Screen for its own screenshot (a 6 MB BMP written on the game thread); ours is the PNG */
@@ -823,29 +823,14 @@ void core_set_windowed(BOOL windowed)
     core_ini_int("window_mode", windowed);
     g_placed = FALSE;
     core_layout();
-    poqhd_menu_refresh();
 }
 static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    /* the PoqHD settings overlay takes keyboard and mouse buttons while it is open */
-    if (poqhd_menu_is_open() &&
-        (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || (msg >= WM_LBUTTONDOWN && msg <= WM_MOUSELAST)))
-    {
-        if (msg == WM_KEYDOWN)
-            poqhd_menu_key(wp);
-
-        /* screenshots work with the overlay open (it is in the picture) */
-        if (msg == WM_KEYUP && wp == (WPARAM)g_config.screenshot_key && g_ddraw.render.thread)
-            d3d11_screenshot();
-
-        return 0;
-    }
-
 
     switch (msg)
     {
     case WM_KEYDOWN:
-        if (poqhd_video_key(wp) || poqhd_menu_key(wp))
+        if (poqhd_video_key(wp))
             return 0;
 
         break;

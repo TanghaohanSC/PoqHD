@@ -912,7 +912,7 @@ static void* ui_patch_import(void* fn, void* hook)
 
 void poqhd_ui_init()
 {
-    /* installed even at scale 1: the F11 menu may raise it later (poqhd_ui_active checks) */
+    /* installed even at scale 1: the settings panel may raise it later (poqhd_ui_active checks) */
     g_base = (BYTE*)GetModuleHandleA(NULL);
     InitializeCriticalSection(&g_cs);
 

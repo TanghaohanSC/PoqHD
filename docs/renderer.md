@@ -103,4 +103,12 @@ fallback and a reference.
   moved to, bands lengthened at their best seam, the space between painted with FLUX.1 Fill (things
   that must not repeat, like holes and gems, hidden from it), or left black where the original is black.
 * Popups (settings, help, difficulty) stay at their size, centred on the page.
+* PoqHD's settings are in the game's own settings panel (JM31, `poqhd_settings.c`): the panel is made
+  taller (a PANEL layout: rows from `POQHD_SETTINGS_Y0` down move by `POQHD_SETTINGS_ADD`), our
+  controls are added to its section (type 10 labels, type 2 choosers and check boxes), and its class
+  is extended through its vtable: DoDataExchange (our check boxes, apply on 确定), OnInitDialog
+  (check box mode, chooser texts) and GetMessageMap (a map of our handlers whose base is the game's).
+  The game's 分辨率 chooser (pictures of 800x600 / 1024x768 / 1280x1024) becomes a text value for
+  PoqHD's sizes. `hdart/settings_panel.py` makes the taller panel picture from the 4x upscale.
+  There is no separate overlay (the F11 menu is gone).
 * Ground tiles must stay seamless: they are upscaled as assembled ground, not one by one.

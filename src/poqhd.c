@@ -197,7 +197,7 @@ void poqhd_auto_size(int aspect, int* w, int* h)
 }
 
 /*
- * The F11 menu and the automatic size go up to 1920x1080 / 1920x1200; larger
+ * The settings panel and the automatic size go up to 1920x1080 / 1920x1200; larger
  * sizes only by hand in ddraw.ini, up to 3200 wide (at 3840 the camera can no
  * longer pan left): a wider one keeps its shape at 3200.
  */
@@ -227,7 +227,7 @@ float poqhd_ui_scale_for(int percent, int height)
 }
 
 /*
- * Size changes from the F11 menu: the game takes the in-game size from the
+ * Size changes from the settings panel: the game takes the in-game size from the
  * patched instructions every time it enters a game, so new values are written
  * there at once and take over (with the UI scale) at the next mode switch to
  * that size, i.e. when a save is loaded. No restart.

@@ -42,6 +42,7 @@ static MODEPROC g_mode_tramp[2];
 static FOPENPROC g_fopen;
 static char g_layout_path[MAX_PATH];
 static BOOL g_layout_tried;
+static BOOL g_laid_out;
 
 void poqhd_menus_size(int* w, int* h)
 {
@@ -186,6 +187,7 @@ typedef struct
     const char* page;
     const BLOCK* blocks;
     int n;
+    BOOL panel;             /* a panel made larger (its size from its background), not a page */
 } PAGE_LAYOUT;
 
 /*
@@ -221,7 +223,15 @@ static const BLOCK g_scene_blocks[] =
     {    0, 538, 800, 600,   0, 120, BLOCK_BAND },
 };
 
-#define LAYOUT(page, blocks) { page, blocks, sizeof(blocks) / sizeof(blocks[0]) }
+/* the settings panel (JM31, 568x373): PoqHD's section added above its bottom band with the buttons (poqhd_settings.c) */
+static const BLOCK g_settings_blocks[] =
+{
+    {    0,   0, 568, POQHD_SETTINGS_Y0, 0, 0, BLOCK_PICTURE },
+    {    0, POQHD_SETTINGS_Y0, 568, 373, 0, POQHD_SETTINGS_ADD, BLOCK_PICTURE },
+};
+
+#define LAYOUT(page, blocks) { page, blocks, sizeof(blocks) / sizeof(blocks[0]), FALSE }
+#define PANEL(page, blocks) { page, blocks, sizeof(blocks) / sizeof(blocks[0]), TRUE }
 
 static const PAGE_LAYOUT g_layouts[] =
 {
@@ -230,17 +240,18 @@ static const PAGE_LAYOUT g_layouts[] =
     LAYOUT("JM30_", g_frame_blocks),    /* options: phoenixes */
     LAYOUT("JM011_", g_logo_blocks),    /* title page */
     LAYOUT("JM33_", g_scene_blocks),    /* credits */
+    PANEL("JM31_", g_settings_blocks),  /* settings panel */
 };
 
-static BOOL menus_is_page(const char* section)
+static const PAGE_LAYOUT* menus_layout(const char* section)
 {
     for (int i = 0; i < (int)(sizeof(g_layouts) / sizeof(g_layouts[0])); i++)
     {
         if (strncmp(section, g_layouts[i].page, strlen(g_layouts[i].page)) == 0)
-            return TRUE;
+            return &g_layouts[i];
     }
 
-    return FALSE;
+    return NULL;
 }
 
 /* the block a point of a page is in, NULL: the page has no layout or the point is in none */
@@ -333,11 +344,16 @@ static void menus_line(OUTBUF* o, const char* section, const char* line, size_t 
 
     int key_n = (int)(eq - line);
     int x = f[1], y = f[2], w = f[3], h = f[4];
+    const PAGE_LAYOUT* l = menus_layout(section);
 
     if (key_n == 6 && strncmp(line, "Dialog", 6) == 0)
     {
-        w = g_menu_w;
-        h = g_menu_h;
+        /* a page: the page's size; a panel's size is its background's */
+        if (!l->panel)
+        {
+            w = g_menu_w;
+            h = g_menu_h;
+        }
     }
     else if (f[0] == 1 && x == 0 && y == 0 && key_n == 13 && strncmp(line, "m_pBackGround", 13) == 0)
     {
@@ -352,7 +368,7 @@ static void menus_line(OUTBUF* o, const char* section, const char* line, size_t 
             x += b->dx;
             y += b->dy;
         }
-        else
+        else if (!l->panel)
         {
             /* in no block: where the game would have put it, the page centred */
             x += (g_menu_w - 800) / 2;
@@ -370,6 +386,39 @@ static void menus_line(OUTBUF* o, const char* section, const char* line, size_t 
     out_put(o, line + pos[5], n - pos[5]);
 }
 
+/* a line written in UTF-8, given to the game in GBK */
+static void out_line(OUTBUF* o, const char* utf8)
+{
+    WCHAR wide[512];
+    char gbk[512];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide, 512);
+    int gn = wn > 0 ? WideCharToMultiByte(936, 0, wide, -1, gbk, sizeof(gbk), NULL, NULL) : 0;
+
+    if (gn > 1)
+    {
+        out_put(o, gbk, gn - 1);
+        out_put(o, "\r\n", 2);
+    }
+}
+
+/* controls of our own added to a dialog (poqhd_settings.c) */
+static void menus_extra(OUTBUF* o, const char* section)
+{
+    static char lines[16384];
+    int n = poqhd_settings_lines(section, lines, sizeof(lines));
+
+    for (char* s = lines; s < lines + n;)
+    {
+        char* e = memchr(s, '\n', lines + n - s);
+
+        if (!e)
+            break;
+
+        *e = 0;
+        out_line(o, s);
+        s = e + 1;
+    }
+}
 /* the file the game reads, laid out for the pages; FALSE: the original is read */
 static BOOL menus_make_layout(const char* orig)
 {
@@ -437,7 +486,7 @@ static BOOL menus_make_layout(const char* orig)
             int type = strtol(s, &s, 10), x = strtol(s + 1, &s, 10), y = strtol(s + 1, &s, 10);
             int w = strtol(s + 1, &s, 10), h = strtol(s + 1, &s, 10);
 
-            page = menus_is_page(section) && type == 0 && x == 0 && y == 0 && w == 800 && h == 600;
+            page = menus_layout(section) && type == 0 && x == 0 && y == 0 && w == 800 && h == 600;
             pages += page;
 
             if (page)
@@ -446,9 +495,31 @@ static BOOL menus_make_layout(const char* orig)
                 out_put(&o, line, n);
         }
         else if (page)
-            menus_line(&o, section, line, n);
+        {
+            /* a control of the game's replaced (poqhd_settings.c), placed as the others */
+            const char* eq = memchr(line, '=', n);
+            const char* repl = eq ? poqhd_settings_replace(section, line, (int)(eq - line)) : NULL;
+
+            if (repl)
+            {
+                OUTBUF r = { 0 };
+                out_line(&r, repl);
+
+                if (r.p)
+                {
+                    menus_line(&o, section, r.p, r.n);
+                    free(r.p);
+                }
+            }
+            else
+                menus_line(&o, section, line, n);
+        }
         else
             out_put(&o, line, n);
+
+        /* our own controls, after the section's background */
+        if (n > 14 && strncmp(line, "m_pBackGround=", 14) == 0)
+            menus_extra(&o, section);
 
         i = j;
     }
@@ -486,30 +557,6 @@ static BOOL menus_make_layout(const char* orig)
     return ok;
 }
 
-static FILE* __cdecl menus_fopen(const char* name, const char* mode)
-{
-    size_t n = name ? strlen(name) : 0;
-
-    if (n >= 14 && _stricmp(name + n - 14, "DialogInfo.ini") == 0 && mode && mode[0] == 'r')
-    {
-        if (!g_layout_tried)
-        {
-            g_layout_tried = TRUE;
-            menus_make_layout(name);
-        }
-
-        if (g_layout_path[0])
-        {
-            FILE* f = g_fopen(g_layout_path, mode);
-
-            if (f)
-                return f;
-        }
-    }
-
-    return g_fopen(name, mode);
-}
-
 /*
  * The credits (JM33) scroll their text in a rectangle of the page's own
  * coordinates (POQ.exe data, used only by the credits): over the room's right
@@ -534,6 +581,44 @@ static void menus_move_credits(BYTE* base)
     VirtualProtect(r, sizeof(*r), old_protect, &old_protect);
 }
 
+static FILE* __cdecl menus_fopen(const char* name, const char* mode)
+{
+    size_t n = name ? strlen(name) : 0;
+
+    if (n >= 14 && _stricmp(name + n - 14, "DialogInfo.ini") == 0 && mode && mode[0] == 'r')
+    {
+        if (!g_layout_tried)
+        {
+            g_layout_tried = TRUE;
+            menus_make_layout(name);
+        }
+
+        if (g_layout_path[0])
+        {
+            FILE* f = g_fopen(g_layout_path, mode);
+
+            if (f)
+            {
+                if (!g_laid_out)
+                {
+                    g_laid_out = TRUE;
+                    menus_move_credits((BYTE*)GetModuleHandleA(NULL));
+                }
+
+                return f;
+            }
+        }
+    }
+
+    return g_fopen(name, mode);
+}
+
+/* the game reads our layout (the pages' and panels' backgrounds laid out again go with it) */
+BOOL poqhd_menus_laid_out()
+{
+    return g_laid_out;
+}
+
 void poqhd_menus_init()
 {
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
@@ -547,6 +632,7 @@ void poqhd_menus_init()
 #ifdef POQHD_DEV
     g_dialog_create = (DIALOGCREATEPROC)menus_hook(base + RVA_DIALOG_CREATE, (void*)menus_dialog_create);
 #endif
+    poqhd_settings_init();
 
     if (!menus_patch_size(base))
     {
@@ -558,8 +644,6 @@ void poqhd_menus_init()
 
     g_fopen = (FOPENPROC)poqhd_patch_import((HMODULE)base, "api-ms-win-crt-stdio-l1-1-0.dll", "fopen", (void*)menus_fopen);
 
-    if (g_fopen)
-        menus_move_credits(base);
 
     poqhd_log("menus: %dx%d, mode followed %s, layout %s\n", g_menu_w, g_menu_h,
         g_mode_tramp[0] && g_mode_tramp[1] ? "yes" : "NO", g_fopen ? "made at start" : "fopen import not found, original");

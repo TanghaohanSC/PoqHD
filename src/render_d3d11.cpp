@@ -129,8 +129,6 @@ struct D3D11RENDERER
 
     D3D11TEX fps;                   /* frame rate counter */
     DWORD fps_serial;
-    D3D11TEX menu;                  /* settings overlay */
-    DWORD menu_serial;
     D3D11TEX video;                 /* Media Foundation video frame, dynamic */
     DWORD video_serial;
 
@@ -3694,15 +3692,8 @@ DWORD WINAPI d3d11_render_main(void)
         }
 
         float k = g_d3d11.bb_h / 1080.0f;
-        POQHD_IMAGE* menu = poqhd_menu_image(k);
 
         d3d11_draw_image(&g_d3d11.fps, &g_d3d11.fps_serial, poqhd_fps_image(game_frame, k), 16 * k, 16 * k);
-
-        if (menu)
-        {
-            d3d11_draw_image(&g_d3d11.menu, &g_d3d11.menu_serial, menu,
-                (float)((g_d3d11.bb_w - menu->w) / 2), (float)((g_d3d11.bb_h - menu->h) / 2));
-        }
 
         if (InterlockedExchange(&g_d3d11.screenshot, FALSE))
             d3d11_capture();

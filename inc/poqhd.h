@@ -9,7 +9,7 @@ extern "C" {
 
 /* in-game picture shape */
 #define POQHD_MAX_WIDTH 3200          /* widest in-game picture the game handles (by hand in ddraw.ini) */
-#define POQHD_MENU_MAX_WIDTH 1920     /* F11 menu and automatic: up to 1920x1080 / 1920x1200 */
+#define POQHD_MENU_MAX_WIDTH 1920     /* the settings panel and automatic: up to 1920x1080 / 1920x1200 */
 #define POQHD_MENU_MAX_HEIGHT 1200
 #define POQHD_ASPECT_CUSTOM     -1  /* width and height as written in ddraw.ini */
 #define POQHD_ASPECT_DISPLAY    0   /* the monitor's */
@@ -62,6 +62,14 @@ float poqhd_ui_scale_for(int percent, int height);
 
 void poqhd_menus_init();
 void poqhd_menus_size(int* w, int* h);
+BOOL poqhd_menus_laid_out();
+
+/* PoqHD's settings in the game's settings panel (poqhd_settings.c): a section added from row Y0 of the panel (568x373), ADD rows; hdart/settings_panel.py reads these */
+#define POQHD_SETTINGS_Y0 338
+#define POQHD_SETTINGS_ADD 286
+void poqhd_settings_init();
+int poqhd_settings_lines(const char* section, char* buf, int size);
+const char* poqhd_settings_replace(const char* section, const char* key, int key_n);
 void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* hook);
 
 /* Gfx3D.dll, the engine's 2D graphics library */
@@ -305,7 +313,6 @@ typedef struct
 extern const POQHD_LOCALE_HOOK g_locale_hooks[];
 BOOL poqhd_locale_active();
 BOOL poqhd_pacing_locked();
-void poqhd_pacing_describe(WCHAR* value, int n);
 BOOL poqhd_light_factors(float k[18][4]);
 BOOL poqhd_video_key(WPARAM key);
 
@@ -345,10 +352,6 @@ typedef struct
     DWORD serial;
 } POQHD_IMAGE;
 
-BOOL poqhd_menu_key(WPARAM vk);
-BOOL poqhd_menu_is_open();
-void poqhd_menu_refresh();
-POQHD_IMAGE* poqhd_menu_image(float scale);
 POQHD_IMAGE* poqhd_fps_image(BOOL game_frame, float scale);
 
 #ifdef __cplusplus
