@@ -341,6 +341,7 @@ BOOL poqhd_mf_frame(DWORD** pixels, int* w, int* h, DWORD* serial);
 void poqhd_mf_frame_lock();
 void poqhd_mf_frame_unlock();
 BOOL poqhd_ui_layered();
+float poqhd_ui_scale_now();
 void poqhd_ui_lock();
 void poqhd_ui_unlock();
 int poqhd_ui_layers(POQHD_UI_LAYER** layers);

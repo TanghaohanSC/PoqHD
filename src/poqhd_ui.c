@@ -93,6 +93,23 @@ static int g_device_count;
 static POQHD_UI_CURSOR g_cursor;
 
 /*
+ * The mouse over a scaled window, as last mapped: where it really is, where
+ * the game is told it is, and the window's scale. The game puts a hover
+ * tooltip next to the point it is told; the tooltip is shown next to the real
+ * one instead, at the window's scale.
+ */
+static struct
+{
+    BOOL on;
+    float rx, ry;       /* real (world scale) */
+    int mx, my;         /* mapped */
+    float k;
+} g_hover;
+
+/* how near the mapped point a tooltip is taken as the hover's */
+#define HOVER_NEAR      48
+
+/*
  * Translucent window backgrounds: the window manager darkens the screen
  * under a window with DBUF::DeclineByPixelShade at the window's own (unscaled)
  * rectangle. While the windows are painted those calls are caught, attached
@@ -125,15 +142,24 @@ static void* g_mgr_dst;
 static SCRATCH g_scratch[8];
 static int g_scratch_n;
 
-/* UI layering only applies in a game, at the patched in-game resolution */
+/*
+ * The UI windows' scale: in a game the UI size's at the patched in-game
+ * resolution; in the menus (a 1280x720 page) the same rule at the page's
+ * height, so a popup (load, settings, help) is as large on the screen as the
+ * in-game windows.
+ */
+float poqhd_ui_scale_now()
+{
+    return g_poqhd.menu ? poqhd_ui_scale_for(g_poqhd.ui_size, (int)g_ddraw.height) : g_poqhd.ui_scale;
+}
+
+/* UI layering applies in a game at the patched in-game resolution, and in the menus */
 static BOOL poqhd_ui_active()
 {
     return
         g_enabled &&
-        !g_poqhd.menu &&
-        g_poqhd.ui_scale > 1.0f &&
-        (int)g_ddraw.width == g_poqhd.width &&
-        (int)g_ddraw.height == g_poqhd.height;
+        poqhd_ui_scale_now() > 1.0f &&
+        (g_poqhd.menu || ((int)g_ddraw.width == g_poqhd.width && (int)g_ddraw.height == g_poqhd.height));
 }
 
 BOOL poqhd_ui_layered()
@@ -174,7 +200,7 @@ static void poqhd_ui_anchor(POQHD_UI_LAYER* l, int sw, int sh)
     l->ay = cy < sh / 3.0f ? 0 : cy > sh * 2 / 3.0f ? (float)sh : sh / 2.0f;
 
     /* the UI size, but a window larger than the screen then (the settings at 150%) as large as fits */
-    float k = g_poqhd.ui_scale;
+    float k = poqhd_ui_scale_now();
 
     if (l->rw > 0 && l->rh > 0)
         k = max(1.0f, min(k, min((float)sw / l->rw, (float)sh / l->rh)));
@@ -669,6 +695,18 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
         }
 
         poqhd_ui_anchor(l, sw, sh);
+
+        /* a hover tooltip of a scaled window: next to the real mouse, at the window's scale */
+        if (g_hover.on && g_hover.mx >= l->x - HOVER_NEAR && g_hover.mx < l->x + l->w + HOVER_NEAR &&
+            g_hover.my >= l->y - HOVER_NEAR && g_hover.my < l->y + l->h + HOVER_NEAR)
+        {
+            l->k = g_hover.k;
+            l->dw = l->w * l->k;
+            l->dh = l->h * l->k;
+            l->dx = min(max(g_hover.rx + (l->x - g_hover.mx) * l->k, 0.0f), sw - l->dw);
+            l->dy = min(max(g_hover.ry + (l->y - g_hover.my) * l->k, 0.0f), sh - l->dh);
+        }
+
         l->recs = poqhd_hdart_list_part(tip_recs, l->x, l->y, l->w, l->h);
 
         poqhd_layer_finish(l);
@@ -847,6 +885,8 @@ POQHD_UI_CURSOR* poqhd_ui_cursor()
 /* maps a logical (world scale) point over a scaled window back into the window's original rectangle */
 void poqhd_ui_map_mouse(int* x, int* y)
 {
+    g_hover.on = FALSE;
+
     if (!poqhd_ui_active())
         return;
 
@@ -864,8 +904,14 @@ void poqhd_ui_map_mouse(int* x, int* y)
             int nx = l->x + (int)((*x - l->dx) / l->k);
             int ny = l->y + (int)((*y - l->dy) / l->k);
 
+            g_hover.rx = (float)*x;
+            g_hover.ry = (float)*y;
             *x = min(max(nx, l->x), l->x + l->rw - 1);
             *y = min(max(ny, l->y), l->y + l->rh - 1);
+            g_hover.mx = *x;
+            g_hover.my = *y;
+            g_hover.k = l->k;
+            g_hover.on = l->k != 1.0f;
             break;
         }
     }
@@ -972,5 +1018,5 @@ void poqhd_ui_init()
         gfx ? (void*)GetProcAddress(gfx, "?DeclineByPixelShade@DBUF@@QAEXHHHH@Z") : NULL, (void*)poqhd_decline);
 
     g_enabled = TRUE;
-    poqhd_log("ui: layered UI enabled, scale %.2f%s\n", g_poqhd.ui_scale, g_decline_orig ? ", window backgrounds" : "");
+    poqhd_log("ui: layered UI enabled, scale %.2f in game%s\n", g_poqhd.ui_scale, g_decline_orig ? ", window backgrounds" : "");
 }

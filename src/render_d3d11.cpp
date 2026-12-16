@@ -3432,7 +3432,7 @@ static void d3d11_draw_ui()
 
         if (real_GetCursorPos(&pt) && real_ScreenToClient(g_ddraw.hwnd, &pt))
         {
-            float k = sx * g_poqhd.ui_scale;
+            float k = sx * poqhd_ui_scale_now();
             float x0 = pt.x + c->ox * k, y0 = pt.y + c->oy * k;
             float x1 = x0 + c->w * k, y1 = y0 + c->h * k;
 

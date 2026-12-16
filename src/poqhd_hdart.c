@@ -183,8 +183,8 @@ static DWORD WINAPI hdart_load(LPVOID param)
 }
 
 /*
- * Redrawn pictures in packs, PoqHD\hdart\world.pak (the world's) and ui.pak
- * (the UI's): "PQHD", version, count, then per picture hash, original width
+ * Redrawn pictures in packs, PoqHD\hdart\world.pak (the world's), ui.pak
+ * (the UI's) and sprite.pak (animation frames: characters, monsters): "PQHD", version, count, then per picture hash, original width
  * and height, offset in 16 byte units and size of its PNG, sorted by hash. A
  * picture is read when the renderer wants it, by a few threads, and let go
  * once it is on the GPU. The world's are not used where the game draws a
@@ -205,8 +205,8 @@ typedef struct
     int first, n;               /* its entries in g_pak */
 } PAK;
 
-static PAK g_paks[] = { { "world.pak", FALSE }, { "ui.pak", TRUE } };
-#define PAKS 2
+static PAK g_paks[] = { { "world.pak", FALSE }, { "ui.pak", TRUE }, { "sprite.pak", FALSE } };
+#define PAKS ((int)(sizeof(g_paks) / sizeof(g_paks[0])))
 
 static PAK_ENTRY* g_pak;        /* every pack's entries, each pack's sorted by hash */
 static BYTE* g_pak_of;          /* the pack of each */
@@ -3776,7 +3776,8 @@ void poqhd_hdart_init()
     g_create_xbmp = hdart_import_patch(exe, create, (void*)hdart_create_xbmp);
     g_on = g_create_xbmp != NULL;
     g_gpu = g_on && g_poqhd.gpu_draw;
-    poqhd_log("hdart: %d redrawn pictures, %d in packs (world %d, UI %d), %s%s\n", g_avail_n, g_pak_n, g_paks[0].n, g_paks[1].n, g_on ? "on" : "CreateXBmp import not found, off",
+    poqhd_log("hdart: %d redrawn pictures, %d in packs (world %d, UI %d, sprites %d), %s%s\n", g_avail_n, g_pak_n, g_paks[0].n, g_paks[1].n,
+        g_paks[2].n, g_on ? "on" : "CreateXBmp import not found, off",
         g_gpu ? ", GPU drawing (test)" : "");
 }
 
