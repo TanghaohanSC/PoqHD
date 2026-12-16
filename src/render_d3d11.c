@@ -1812,6 +1812,73 @@ static void gpu_redo_rows(void* ctx, int b, int e)
     }
 }
 
+#ifdef POQHD_DEV
+/*
+ * A frame where the records were found to differ: around the first
+ * difference, the frame as the game drew it and as the records redo it,
+ * side by side (poqhd_diff_<n>.bmp in the game folder, the first few)
+ */
+static void gpu_dump_difference(const FRAMESRC* f, const WORD* px, const BYTE* st, int W, int H, int sx, int sy)
+{
+    static int dumped;
+    enum { DW = 160, DH = 100 };
+
+    if (dumped >= 4)
+        return;
+
+    int x0 = min(max(sx - DW / 2, 0), max(W - DW, 0)), y0 = min(max(sy - DH / 2, 0), max(H - DH, 0));
+    int w = min(DW, W), h = min(DH, H), ow = w * 2 + 4, stride = (ow * 3 + 3) & ~3;
+    BYTE* img = calloc((size_t)stride, h);
+    char path[MAX_PATH];
+
+    if (!img)
+        return;
+
+    for (int y = 0; y < h; y++)
+    {
+        BYTE* o = img + (size_t)(h - 1 - y) * stride;    /* bottom-up */
+
+        for (int x = 0; x < w; x++)
+        {
+            DWORD d = *(const DWORD*)(f->bits + (y0 + y) * f->pitch + (x0 + x) * 4);
+            int p = (y0 + y) * W + x0 + x;
+            WORD v = px[p];
+            BOOL known = (st[p] & 15) == 1;
+
+            o[x * 3] = (BYTE)d;
+            o[x * 3 + 1] = (BYTE)(d >> 8);
+            o[x * 3 + 2] = (BYTE)(d >> 16);
+
+            BYTE* q = o + (w + 4 + x) * 3;
+
+            q[0] = known ? (BYTE)((v & 31) << 3) : 255;
+            q[1] = known ? (BYTE)(((v >> 5) & 63) << 2) : 0;
+            q[2] = known ? (BYTE)((v >> 11) << 3) : 255;
+        }
+    }
+
+    _snprintf(path, sizeof(path) - 1, "%spoqhd_diff_%d.bmp", g_config.game_path, dumped++);
+    path[sizeof(path) - 1] = 0;
+
+    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        BITMAPFILEHEADER fh = { 0x4D42, sizeof(fh) + sizeof(BITMAPINFOHEADER) + (DWORD)stride * h, 0, 0, sizeof(fh) + sizeof(BITMAPINFOHEADER) };
+        BITMAPINFOHEADER ih = { sizeof(ih), ow, h, 1, 24, BI_RGB };
+        DWORD n;
+
+        WriteFile(file, &fh, sizeof(fh), &n, NULL);
+        WriteFile(file, &ih, sizeof(ih), &n, NULL);
+        WriteFile(file, img, (DWORD)stride * h, &n, NULL);
+        CloseHandle(file);
+        poqhd_log("gpu: difference %d saved (%d,%d-%d,%d: the frame | the records redone, magenta where not redone)\n", dumped - 1, x0, y0, x0 + w, y0 + h);
+    }
+
+    free(img);
+}
+#endif
+
 static void gpu_compare_rows(void* ctx, int b, int e)
 {
     GPUJOB* j = ctx;
@@ -2150,6 +2217,9 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             POQHD_ART* a = poqhd_rec_art(r);
             DWORD d = *(const DWORD*)(f->bits + sample_y * f->pitch + sample_x * 4);
 
+#ifdef POQHD_DEV
+            gpu_dump_difference(f, px, g_d3d11.gpu_st, W, H, sample_x, sample_y);
+#endif
             poqhd_log("gpu: first difference at %d,%d: frame %06X, redone %04X by record %d (picture %08X mode %d at %d,%d)\n",
                 sample_x, sample_y, (unsigned)(d & 0xFFFFFF), px[sample_y * W + sample_x], (int)owner[sample_y * W + sample_x],
                 a ? (unsigned)a->hash : 0, r->mode, r->dx, r->dy);
