@@ -1089,6 +1089,7 @@ static HRESULT WINAPI dds_Lock(SURFACE* This, LPRECT rect, LPDDSURFACEDESC2 desc
 
 static HRESULT WINAPI dds_Unlock(SURFACE* This, LPRECT rect)
 {
+    POQHD_TRACE("dd.Unlock", NULL, This, 0, 0, 0, 0, 0);
     dd_gl_invalidate(This, NULL);
 
     if (This->primary)

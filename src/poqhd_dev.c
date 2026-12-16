@@ -383,6 +383,7 @@ typedef struct
     int x, y, w, h;
     DWORD flags;
     int frame;
+    int watch;                  /* the watched pixel of the scene's surface before the operation, -1 none */
 } TRACE_OP;
 
 static void trace_name(char* out, size_t size, const void* p, BOOL hash);
@@ -395,6 +396,10 @@ static int g_trace_frame;              /* frame number being recorded */
 static void* g_vt_sbmp;
 static void* g_vt_rtbmp;
 static void* g_vt_cdd;
+static int g_watch_x = -1, g_watch_y;  /* trace file: frames [x y] */
+static SURFACE* g_watch_s;              /* the light scene's destination */
+static int g_watch_bw, g_watch_bh;      /* or: the game buffer of this size (trace file: frames x y w h) */
+static BYTE* g_watch_b;
 
 void poqhd_trace(const char* op, const void* src, const void* dst, int x, int y, int w, int h, DWORD flags)
 {
@@ -414,6 +419,24 @@ void poqhd_trace(const char* op, const void* src, const void* dst, int x, int y,
         o->x = x; o->y = y; o->w = w; o->h = h;
         o->flags = flags;
         o->frame = g_trace_frame;
+
+        if (!strncmp(op, "light.scene", 11) && dst)
+            g_watch_s = dd_is_surface((void*)dst) ? (SURFACE*)dst : dd_is_surface(*(void**)((BYTE*)dst + 0x74)) ? *(SURFACE**)((BYTE*)dst + 0x74) : NULL;
+
+        if (g_watch_bw)
+        {
+            const BYTE* c[2] = { src, dst };
+
+            for (int k = 0; k < 2; k++)
+                if (c[k] && !dd_is_surface((void*)c[k]) && !IsBadReadPtr(c[k], 0x70) && *(int*)(c[k] + 0xC) == g_watch_bw && *(int*)(c[k] + 0x10) == g_watch_bh)
+                    g_watch_b = (BYTE*)c[k];
+
+            BYTE* px = g_watch_b ? *(BYTE**)(g_watch_b + 0x68) : NULL;
+            o->watch = px ? ((WORD*)(px + g_watch_y * *(int*)(g_watch_b + 0x5C)))[g_watch_x] : -1;
+        }
+        else
+        o->watch = g_watch_s && g_watch_x >= 0 && g_watch_x < (int)g_watch_s->width && g_watch_y < (int)g_watch_s->height && g_watch_s->surface ?
+            ((WORD*)(g_watch_s->surface + g_watch_y * g_watch_s->pitch))[g_watch_x] : -1;
     }
 }
 
@@ -534,12 +557,13 @@ static void trace_write()
     if (!f)
         return;
 
-    fprintf(f, "frame %ux%u, %d operations\n", (unsigned)g_ddraw.width, (unsigned)g_ddraw.height, (int)g_trace_n);
+    fprintf(f, "frame %ux%u, %d operations, watch %d,%d on %p (%p)\n", (unsigned)g_ddraw.width, (unsigned)g_ddraw.height, (int)g_trace_n, g_watch_x, g_watch_y, (void*)g_watch_s, g_watch_s ? (void*)g_watch_s->surface : NULL);
 
     for (LONG i = 0; i < count; i++)
     {
         TRACE_OP* o = &g_trace[i];
-        fprintf(f, "%3d %5d %-16s %-28s -> %-22s at %5d,%5d %4dx%-4d flags %X\n", o->frame, (int)i, o->op, o->src, o->dst, o->x, o->y, o->w, o->h, (unsigned)o->flags);
+        fprintf(f, "%3d %5d %-16s %-28s -> %-22s at %5d,%5d %4dx%-4d flags %X", o->frame, (int)i, o->op, o->src, o->dst, o->x, o->y, o->w, o->h, (unsigned)o->flags);
+        fprintf(f, o->watch >= 0 ? "  [%04X]\n" : "\n", o->watch);
     }
 
     fclose(f);
@@ -581,6 +605,14 @@ static void trace_frame()
         {
             if (fscanf(tf, "%d", &g_trace_frames) != 1 || g_trace_frames < 1)
                 g_trace_frames = 1;
+
+            if (fscanf(tf, "%d %d", &g_watch_x, &g_watch_y) != 2 || g_watch_y < 0)
+                g_watch_x = -1;
+
+            if (fscanf(tf, "%d %d", &g_watch_bw, &g_watch_bh) != 2)
+                g_watch_bw = g_watch_bh = 0;
+
+            g_watch_b = NULL;
 
             fclose(tf);
         }

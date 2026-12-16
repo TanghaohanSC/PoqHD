@@ -211,6 +211,7 @@ static BOOL g_prof_pending[PROF_RING];
 static int g_prof_slot;
 static double g_prof_sum[PROF_MARKS];
 static int g_prof_frames;
+static LONG g_prof_hd, g_prof_pak;    /* records drawn redrawn from the pack / with a pack picture */
 
 static void prof_collect(int s)
 {
@@ -259,7 +260,9 @@ static void prof_collect(int s)
             }
         }
 
-        poqhd_log("gpu time (ms, %dx%d):%s; total %.2f\n", g_d3d11.bb_w, g_d3d11.bb_h, line, total);
+        poqhd_log("gpu time (ms, %dx%d):%s; total %.2f; redrawn %d of %d pack records\n", g_d3d11.bb_w, g_d3d11.bb_h, line, total,
+            (int)(g_prof_hd / max(g_prof_frames, 1)), (int)(g_prof_pak / max(g_prof_frames, 1)));
+        g_prof_hd = g_prof_pak = 0;
         memset(g_prof_sum, 0, sizeof(g_prof_sum));
         g_prof_frames = 0;
     }
@@ -327,7 +330,7 @@ static void prof_end()
  */
 #define ATLAS_SIZE 4096
 #define BATCH_MAX 16384             /* records (parts of them) in one draw */
-#define ATLAS_PAGES 2
+#define ATLAS_PAGES 4
 #define ATLAS_PAD 2
 #define ATLAS_SHELVES 256
 
@@ -339,6 +342,7 @@ typedef struct
 typedef struct
 {
     DWORD gen;                      /* valid when it is the atlas's */
+    LONG version;                   /* and the picture's */
     short page, x, y;               /* the picture's top left (inside its padding) */
 } ATLAS_LOC;
 
@@ -349,6 +353,7 @@ static struct
     int shelves[ATLAS_PAGES];
     int bottom[ATLAS_PAGES];
     ATLAS_LOC loc[POQHD_MAX_ART];
+    ATLAS_LOC loc_hd[POQHD_MAX_ART];    /* the redrawn version (pack pictures) */
 } g_atlas;
 
 static void d3d11_atlas_reset()
@@ -751,7 +756,9 @@ static const char SHADERS_HLSL[] =
     "    {\n"
     "        float2 tp = i.c.xy + (fp - i.b.xy) * i.c.z;\n"
     "        int2 lo = int2(i.c.xy), hi = int2(i.c.xy + i.b.zw * i.c.z) - 1;\n"
-    "        c.rgb = cubic_atlas(tp, i.c.w).rgb;\n"
+    /* an original (8): cubic; a redrawn one (more texels a pixel): bilinear. The outline is the original's either way */
+    "        float2 asz; float an; ta.GetDimensions(asz.x, asz.y, an);\n"
+    "        c.rgb = (k & 8) ? cubic_atlas(tp, i.c.w).rgb : ta.SampleLevel(s0, float3(tp / asz, i.c.w), 0).rgb;\n"
     "        c.a = ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a;\n"
     "        c.rgb *= c.a;\n"
     "        c = saturate(c);\n"
@@ -1530,6 +1537,7 @@ static WORD gpu_half(WORD a, WORD b)
         (((a & 31) + (b & 31)) >> 1));
 }
 
+
 /* a over b with alpha k / 256, per channel */
 static WORD gpu_alpha(WORD a, WORD b, int k)
 {
@@ -1894,6 +1902,8 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
 
                 wl += _snprintf(what + wl, sizeof(what) - wl, " #%d %02X %04X/%d", i, q->mode, v & 0xFFFF, n);
 
+                wl += _snprintf(what + wl, sizeof(what) - wl, "(%d,%d-%d,%d %dx%d)", q->x0, q->y0, q->x1, q->y1, qa ? qa->w : 0, qa ? qa->h : 0);
+
                 if (n >= 0)
                 {
                     for (int dx = -64; dx <= 64; dx += 16)
@@ -2059,8 +2069,9 @@ static BOOL d3d11_atlas_room(int w, int h, int* page, int* x, int* y)
 static BOOL d3d11_atlas_get(int art, POQHD_ART* a, BOOL with_alpha, ATLAS_LOC* out)
 {
     ATLAS_LOC* l = &g_atlas.loc[art];
+    LONG version = a->version;
 
-    if (l->gen == g_atlas.gen)
+    if (l->gen == g_atlas.gen && l->version == version)
     {
         *out = *l;
         return TRUE;
@@ -2095,6 +2106,7 @@ static BOOL d3d11_atlas_get(int art, POQHD_ART* a, BOOL with_alpha, ATLAS_LOC* o
     free(padded);
 
     l->gen = g_atlas.gen;
+    l->version = version;
     l->page = (short)page;
     l->x = (short)(x + ATLAS_PAD);
     l->y = (short)(y + ATLAS_PAD);
@@ -2105,8 +2117,15 @@ static BOOL d3d11_atlas_get(int art, POQHD_ART* a, BOOL with_alpha, ATLAS_LOC* o
 /* which 8x8 blocks of a picture have anything to show (with its own alpha: alpha above 0) */
 static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
 {
-    if (g_d3d11.occ[art])
+    static LONG occ_version[POQHD_MAX_ART];
+    LONG version = a->version;
+
+    if (g_d3d11.occ[art] && occ_version[art] == version)
         return g_d3d11.occ[art];
+
+    free(g_d3d11.occ[art]);
+    g_d3d11.occ[art] = NULL;
+    occ_version[art] = version;
 
     int bw = (a->w + 7) / 8, bh = (a->h + 7) / 8;
     BYTE* o = calloc((size_t)bw * bh, 1);
@@ -2245,6 +2264,68 @@ static BOOL d3d11_depth_cover()
 static double g_batch_area;    /* frame pixels drawn by the batch, per frame */
 static int g_batch_parts;
 #endif
+
+/*
+ * A pack picture's redrawn version in the atlas, put in when it has been
+ * read (its pixels are let go then); its outline is the original's (each
+ * redrawn texel transparent where its original pixel is), so it covers
+ * exactly what the original does: pictures meet as they did, and the depth
+ * test of what it covers holds. FALSE while it is not there (it is asked for).
+ */
+static BOOL d3d11_atlas_get_hd(int art, POQHD_ART* a, ATLAS_LOC* out, float* scale)
+{
+    ATLAS_LOC* l = &g_atlas.loc_hd[art];
+
+    if (l->gen == g_atlas.gen && a->hd_w)
+    {
+        *out = *l;
+        *scale = (float)a->hd_w / a->w;
+        return TRUE;
+    }
+
+    if (a->state != POQHD_ART_DECODED)
+    {
+        if (a->state == POQHD_ART_STREAM)
+            poqhd_art_hd_want(art);
+
+        return FALSE;
+    }
+
+    int s = a->hd_w / a->w, page, x, y;
+    int pw = a->hd_w + 2 * ATLAS_PAD, ph = a->hd_h + 2 * ATLAS_PAD;
+    DWORD* padded;
+
+    if (s < 1 || !d3d11_atlas_room(a->hd_w, a->hd_h, &page, &x, &y) || !(padded = malloc((size_t)pw * ph * 4)))
+        return FALSE;
+
+    const DWORD* hd = (const DWORD*)a->hd;
+
+    for (int j = 0; j < ph; j++)
+    {
+        int sy = min(max(j - ATLAS_PAD, 0), a->hd_h - 1);
+
+        for (int i = 0; i < pw; i++)
+        {
+            int sx = min(max(i - ATLAS_PAD, 0), a->hd_w - 1);
+            BOOL seen = a->orig[(sy / s) * a->w + sx / s] != 0xF81F;
+
+            padded[j * pw + i] = (hd[sy * a->hd_w + sx] & 0x00FFFFFF) | (seen ? 0xFF000000 : 0);
+        }
+    }
+
+    D3D11_BOX box = { (UINT)x, (UINT)y, 0, (UINT)(x + pw), (UINT)(y + ph), 1 };
+    ID3D11DeviceContext_UpdateSubresource(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.atlas, (UINT)page, &box, padded, pw * 4, 0);
+    free(padded);
+
+    l->gen = g_atlas.gen;
+    l->page = (short)page;
+    l->x = (short)(x + ATLAS_PAD);
+    l->y = (short)(y + ATLAS_PAD);
+    *out = *l;
+    *scale = (float)s;
+    poqhd_art_hd_drop(art);
+    return TRUE;
+}
 
 static BOOL d3d11_batch_init()
 {
@@ -2417,7 +2498,8 @@ static void d3d11_draw_gpu()
             base != POQHD_REC_LEVEL && base != POQHD_REC_ALPHA)))
             continue;
 
-        BOOL hd = a && a->state == POQHD_ART_DECODED && base != POQHD_REC_ALPHA;
+        /* a redrawn picture of its own file (the menus) is drawn alone; the pack's go into the atlas */
+        BOOL hd = a && !a->pak && a->state == POQHD_ART_DECODED && base != POQHD_REC_ALPHA;
         float alpha = base == POQHD_REC_HALF ? 0.5f : base == POQHD_REC_LEVEL ? r->param / 16.0f : 1.0f;
 
         /* into the batch: in the squares drawn by the GPU where it is not covered, row by row */
@@ -2440,8 +2522,22 @@ static void d3d11_draw_gpu()
             }
 
             float rec[16];
+            ATLAS_LOC hl;
+            float hs = 1;
+            BOOL redrawn = a && a->pak && base != POQHD_REC_ALPHA && base != POQHD_REC_OPAQUE && d3d11_atlas_get_hd(r->art, a, &hl, &hs);
 
-            if (a)
+#ifdef POQHD_DEV
+            g_prof_hd += redrawn;
+            g_prof_pak += a && a->pak;
+#endif
+
+            if (redrawn)
+            {
+                rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
+                rec[8] = hl.x; rec[9] = hl.y; rec[10] = hs; rec[11] = hl.page;
+                rec[13] = lit + tint;
+            }
+            else if (a)
             {
                 rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
                 rec[8] = loc.x; rec[9] = loc.y; rec[10] = 1; rec[11] = loc.page;

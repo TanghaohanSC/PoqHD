@@ -387,6 +387,10 @@ static LONG WINAPI fake_SetWindowLongA(HWND hwnd, int index, LONG value)
         return old;
     }
 
+    /* the game window's frame is ours (windowed or borderless): the game's own style changes would take its title bar */
+    if (hwnd == g_ddraw.hwnd && core_active() && (index == GWL_STYLE || index == GWL_EXSTYLE))
+        return GetWindowLongA(hwnd, index);
+
     return SetWindowLongA(hwnd, index, value);
 }
 
@@ -634,6 +638,12 @@ static void core_place_borderless()
         mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 }
 
+/* the game picture's shape: the window's client area keeps it */
+static float core_aspect()
+{
+    return g_poqhd.width > 0 && g_poqhd.height > 0 ? (float)g_poqhd.width / g_poqhd.height : 16.0f / 9.0f;
+}
+
 static void core_place_windowed()
 {
     MONITORINFO mi = { sizeof(mi) };
@@ -652,21 +662,20 @@ static void core_place_windowed()
 
     int work_w = mi.rcWork.right - mi.rcWork.left, work_h = mi.rcWork.bottom - mi.rcWork.top;
     int cw = g_config.window.right, ch = g_config.window.bottom;
+    float aspect = core_aspect();
 
-    /* first time: the game picture's shape at three quarters of the work area */
+    /* first time: three quarters of the work area */
     if (cw < WINDOW_MIN_W || ch < WINDOW_MIN_H)
     {
-        float aspect = g_poqhd.width > 0 && g_poqhd.height > 0 ? (float)g_poqhd.width / g_poqhd.height : 16.0f / 9.0f;
-
         ch = work_h * 3 / 4;
         cw = (int)roundf(ch * aspect);
 
         if (cw > work_w * 3 / 4)
-        {
             cw = work_w * 3 / 4;
-            ch = (int)roundf(cw / aspect);
-        }
     }
+
+    /* always the picture's shape (the saved width kept) */
+    ch = (int)roundf(cw / aspect);
 
     RECT rc = { 0, 0, cw, ch };
     core_frame_rect(&rc, style, exstyle);
@@ -680,7 +689,14 @@ static void core_place_windowed()
         int fw = w - cw, fh = h - ch;
 
         cw = (int)(cw * k) - fw;
-        ch = (int)(ch * k) - fh;
+        ch = (int)roundf(cw / aspect);
+
+        if (ch + fh > work_h)
+        {
+            ch = work_h - fh;
+            cw = (int)(ch * aspect);
+        }
+
         w = cw + fw;
         h = ch + fh;
     }
@@ -692,6 +708,12 @@ static void core_place_windowed()
     {
         x = mi.rcWork.left + (work_w - w) / 2;
         y = mi.rcWork.top + max(0, (work_h - h) / 2);
+    }
+    else
+    {
+        /* all of it on the work area: the title bar reachable */
+        x = max((int)mi.rcWork.left, min(x, (int)mi.rcWork.right - w));
+        y = max((int)mi.rcWork.top, min(y, (int)mi.rcWork.bottom - h));
     }
 
     SetWindowPos(g_ddraw.hwnd, HWND_NOTOPMOST, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
@@ -947,6 +969,39 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         return 0;
+
+    case WM_SIZING:
+        /* the frame dragged: the client area keeps the picture's shape */
+        if (core_active() && g_config.windowed)
+        {
+            RECT* r = (RECT*)lp;
+            RECT fr = { 0, 0, 100, 100 };
+            core_frame_rect(&fr, GetWindowLongA(hwnd, GWL_STYLE), GetWindowLongA(hwnd, GWL_EXSTYLE));
+
+            int fw = fr.right - fr.left - 100, fh = fr.bottom - fr.top - 100;
+            int cw = r->right - r->left - fw, ch = r->bottom - r->top - fh;
+            float aspect = core_aspect();
+
+            /* the side dragged decides; a corner: the width */
+            if (wp == WMSZ_TOP || wp == WMSZ_BOTTOM)
+                cw = (int)roundf(ch * aspect);
+            else
+                ch = (int)roundf(cw / aspect);
+
+            if (wp == WMSZ_TOP || wp == WMSZ_TOPLEFT || wp == WMSZ_TOPRIGHT)
+                r->top = r->bottom - ch - fh;
+            else
+                r->bottom = r->top + ch + fh;
+
+            if (wp == WMSZ_LEFT || wp == WMSZ_TOPLEFT || wp == WMSZ_BOTTOMLEFT)
+                r->left = r->right - cw - fw;
+            else
+                r->right = r->left + cw + fw;
+
+            return TRUE;
+        }
+
+        break;
 
     case WM_GETMINMAXINFO:
         if (core_active() && g_config.windowed)

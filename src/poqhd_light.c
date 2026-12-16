@@ -910,12 +910,12 @@ static BOOL rect_intersect(GRECT* out, const GRECT* a, const GRECT* b)
     return TRUE;
 }
 
-/* average of two 565 colours, rounded */
+/* average of two 565 colours, as Gfx3D's 50% blend (truncated): the unlit colours of a blend are those of a blend before the light */
 static inline WORD avg565(WORD a, WORD b)
 {
-    int r = ((a >> 11) + (b >> 11) + 1) >> 1;
-    int g = (((a >> 5) & 63) + ((b >> 5) & 63) + 1) >> 1;
-    int bl = ((a & 31) + (b & 31) + 1) >> 1;
+    int r = ((a >> 11) + (b >> 11)) >> 1;
+    int g = (((a >> 5) & 63) + ((b >> 5) & 63)) >> 1;
+    int bl = ((a & 31) + (b & 31)) >> 1;
     return (WORD)((r << 11) | (g << 5) | bl);
 }
 
@@ -945,9 +945,12 @@ static void sprite_run(WORD* d, const WORD* s, int n, int x, int y, const SPRITE
                 l->lt->lt_unlit[o + i] = s[i];
                 *lv = (WORD)level;
             }
-            else if (*lv == (WORD)level && under == l->lt->lt_expect[o + i])
+            else if (*lv != LIGHT_NONE && under == l->lt->lt_expect[o + i] && (*lv == (WORD)level || s[i] == 0))
             {
-                /* over our own pixel at the same light: the blend of the unlit colours, lit later */
+                /*
+                 * over our own pixel at the same light: the blend of the unlit colours, lit later;
+                 * black (shadows) is black at any light: the pixel keeps the light below
+                 */
                 l->lt->lt_unlit[o + i] = avg565(s[i], l->lt->lt_unlit[o + i]);
             }
             else

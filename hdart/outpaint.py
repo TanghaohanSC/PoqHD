@@ -41,6 +41,23 @@ PROMPT = ("Ancient Chinese Qin dynasty game menu background, the same artwork co
           "the same decorative border bands continue horizontally, same lighting and colours, highly detailed, "
           "no text, no new objects")
 
+# per picture: its own description, and how much of its left and right edge (in 800 x 600 pixels) is a frame
+# that belongs at the screen's edges, painted again with the sides
+PICTURES = {
+    "723954C2": ("Ancient Chinese Qin dynasty game main menu background, one single large dark bronze relief plate "
+                 "filling the whole width edge to edge: engraved gold inlaid scroll lines, cloud spirals, tigers, deer and birds "
+                 "in Warring States style, green patina, worn stone patches, the same plate continues seamlessly to the left "
+                 "and right, no frame, no border, no vertical lines, no pillars, same lighting and colours, highly detailed, no text", 6),
+    "3BC55AFA": ("Ancient Chinese Qin dynasty game screen background, a wide dark green patinated stone slab with subtle "
+                 "mottled texture filling the whole width, a thin carved border only at the far left and far right edges "
+                 "of the image, the horizontal key pattern bands at top and bottom continue straight across, "
+                 "same lighting and colours, highly detailed, no text, no new objects", 22),
+    "C694CA72": ("Ancient Chinese Qin dynasty game screen background, a wide dark green patinated stone slab with subtle "
+                 "mottled texture filling the whole width, a thin carved border only at the far left and far right edges "
+                 "of the image, the horizontal key pattern bands at top and bottom continue straight across, "
+                 "same lighting and colours, highly detailed, no text, no new objects", 22),
+}
+
 H = 816                 # working height (multiple of 16)
 CW = H * 4 // 3         # the picture: 1088
 W = 1456                # 16:9, multiple of 16
@@ -68,14 +85,15 @@ def esrgan(src, dst):
 def main():
     h = sys.argv[1].upper()
     seeds = [int(s) for s in sys.argv[2].split(",")] if len(sys.argv) > 2 else [1]
-    prompt = sys.argv[3] if len(sys.argv) > 3 else PROMPT
+    prompt, edge = PICTURES.get(h, (PROMPT, 0))
+    prompt = sys.argv[3] if len(sys.argv) > 3 else prompt
     os.makedirs(WORK, exist_ok=True)
     pipe = load_pipe()
     for seed in seeds:
-        run(pipe, h, seed, prompt)
+        run(pipe, h, seed, prompt, edge)
 
 
-def run(pipe, h, seed, prompt):
+def run(pipe, h, seed, prompt, edge=0):
 
     orig = Image.open(os.path.join(ORIG, h + "_800x600.png")).convert("RGB")
     hd = Image.open(os.path.join(OUT, h + ".png")).convert("RGBA")
@@ -88,8 +106,9 @@ def run(pipe, h, seed, prompt):
     canvas.paste(mid, (SIDE, 0))
     mask = Image.new("L", (W, H), 0)
     m = np.array(mask)
-    m[:, :SIDE + 8] = 255
-    m[:, SIDE + CW - 8:] = 255
+    e = 8 + edge * CW // 800
+    m[:, :SIDE + e] = 255
+    m[:, SIDE + CW - e:] = 255
     mask = Image.fromarray(m)
 
     out = pipe(prompt=prompt, image=canvas, mask_image=mask, height=H, width=W, guidance_scale=30.0,
@@ -111,9 +130,11 @@ def run(pipe, h, seed, prompt):
     wide = np.array(up).astype(np.float32)
     centre = np.array(hd)[..., :3].astype(np.float32)
     blend = 24
-    a = np.ones(hd.width, np.float32)
-    a[:blend] = np.linspace(0, 1, blend)
-    a[-blend:] = np.linspace(1, 0, blend)
+    k = edge * hd.width // 800     # the frame columns: the outpainting's (moved to the screen's edges)
+    a = np.zeros(hd.width, np.float32)
+    a[k:hd.width - k] = 1
+    a[k:k + blend] = np.linspace(0, 1, blend)
+    a[hd.width - k - blend:hd.width - k] = np.linspace(1, 0, blend)
     region = wide[:, x0:x0 + hd.width]
     wide[:, x0:x0 + hd.width] = region * (1 - a[None, :, None]) + centre * a[None, :, None]
     # see-through parts of the picture (holes for the animated buttons) stay see-through
