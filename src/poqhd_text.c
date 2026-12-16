@@ -12,7 +12,8 @@
  *    so the game lays out, aligns and boxes the real text;
  *  - the size: the font's CJK characters as large as the game font's,
  *    measured from its files (font\*.fnt).
- * Without GPU drawing the game's text is the game's own.
+ * Without GPU drawing, or with hdtext off (it switches at once, from any
+ * settings that change it), the game's text is its own bitmap font.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -173,7 +174,7 @@ static int __fastcall poqhd_font_cx(void* self, void* edx, int ch, int font)
     static BYTE* adv[64];    /* by cell height: advance + 1, 0 not known yet */
     int fi = font == -1 ? *(int*)((BYTE*)self + 0x870) : font;
     int cell = fi >= 0 && fi < 4 ? *(WORD*)((BYTE*)self + fi * 0xB4 + 0x8A) : 0;
-    float em = poqhd_gpu_draw() && ch > 0 && ch < 0x10000 ? poqhd_text_em(cell) : 0;
+    float em = poqhd_gpu_draw() && g_poqhd.hdtext && ch > 0 && ch < 0x10000 ? poqhd_text_em(cell) : 0;
 
     if (em <= 0)
         return g_font_cx_orig(self, edx, ch, font);
@@ -201,7 +202,7 @@ static int __fastcall poqhd_font_cx(void* self, void* edx, int ch, int font)
 static int __fastcall poqhd_font_paint(
     void* self, void* edx, BYTE* dst, int x, int y, int ch, int fg, int edge, int mode, int* clip, int font)
 {
-    if (!poqhd_gpu_draw())
+    if (!poqhd_gpu_draw() || !g_poqhd.hdtext)
         return g_font_paint_orig(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
 
     int fi = font == -1 ? *(int*)((BYTE*)self + 0x870) : font;
@@ -236,9 +237,6 @@ static void* poqhd_redirect_thunk(BYTE* thunk, void* hook)
 
 void poqhd_text_init()
 {
-    if (!g_poqhd.hdtext)
-        return;
-
     HMODULE gfx = poqhd_gfx_module();
     BYTE* paint = gfx ? (BYTE*)GetProcAddress(gfx, "?Paint@CFontBuffer@@QAEHPAVDBUF@@HHHHHKPBVGRECT@@H@Z") : NULL;
 

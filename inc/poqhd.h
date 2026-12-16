@@ -25,7 +25,7 @@ typedef struct
     int height_auto;        /* size from the monitor (poqhd_auto_size) */
     int ui_size;            /* UI size in percent of the screen it covers, 100 = default, 120 = like the 800x600 original */
     int ambient;            /* blurred fill behind letterbox bars */
-    int hdtext;             /* re-render bitmap font text as vector text */
+    int hdtext;             /* GPU drawing: the game's text drawn from a font (0: its bitmap font); switched at once */
     int hdart;              /* redrawn menu pictures (PoqHD\hdart) */
     int gpu_draw;           /* the GPU draws the frame from the recorded drawing (test) */
     WCHAR text_font[64];

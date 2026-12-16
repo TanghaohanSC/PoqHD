@@ -52,7 +52,6 @@ static BOOL g_dirty = TRUE;
 /* settings that only apply on the next start */
 static int g_ui_size_next;
 static int g_aspect_next;
-static int g_hdtext_next;
 static int g_skip_intro_next;
 static int g_width_next, g_height_next;
 
@@ -71,7 +70,6 @@ static void poqhd_menu_lock()
         g_cs_ready = TRUE;
         g_ui_size_next = g_poqhd.ui_size;
         g_aspect_next = g_poqhd.aspect;
-        g_hdtext_next = g_poqhd.hdtext;
         g_skip_intro_next = g_poqhd.skip_intro;
         g_width_next = g_poqhd.width;
         g_height_next = g_poqhd.height_auto ? 0 : g_poqhd.height;
@@ -244,9 +242,11 @@ static void poqhd_menu_label(int item, WCHAR* label, WCHAR* value, int n)
         wcscpy(label, L"界面大小");
         _snwprintf(value, n, L"%d%%%s%s", g_ui_size_next, g_ui_size_next == 120 ? L"（同 800×600 原版）" : L"",
             g_ui_size_next != g_poqhd.ui_size ? reload : L"");
-        break;    case IT_HDTEXT:
+        break;
+    case IT_HDTEXT:
+        /* on: the game's text drawn from a font at the screen's resolution; off: the game's own bitmap font */
         wcscpy(label, L"高清文字");
-        _snwprintf(value, n, L"%s%s", g_hdtext_next ? L"开" : L"关", g_hdtext_next != g_poqhd.hdtext ? restart : L"");
+        wcscpy(value, g_poqhd.hdtext ? L"开" : L"关（原版位图字）");
         break;
     }
 }
@@ -362,9 +362,11 @@ static void poqhd_menu_change(int item, int dir)
         WritePrivateProfileStringA("PoqHD", "ui_scale", NULL, g_config.ini_path);
         poqhd_set_size(g_aspect_next, g_height_next, g_ui_size_next);
         break;
-    }    case IT_HDTEXT:
-        g_hdtext_next = !g_hdtext_next;
-        poqhd_ini_int("PoqHD", "hdtext", g_hdtext_next);
+    }
+    case IT_HDTEXT:
+        /* at once: each line of text the game draws from now on (poqhd_text.c) */
+        g_poqhd.hdtext = !g_poqhd.hdtext;
+        poqhd_ini_int("PoqHD", "hdtext", g_poqhd.hdtext);
         break;
     }
 }
