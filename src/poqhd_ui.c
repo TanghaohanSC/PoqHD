@@ -53,7 +53,6 @@
 
 #define MAX_LAYERS      POQHD_MAX_UI_LAYERS
 #define MAX_TIPS        8
-#define MAX_GLYPHS      2048
 #define CURSOR_BOX      256
 #define TIP_CELL        16
 
@@ -86,20 +85,12 @@ static int g_layer_count;
 static POQHD_UI_LAYER g_tips[MAX_TIPS];
 static int g_tip_count;
 
-/* blits done by tooltips into the screen: their own buffer and its offset on screen */
-typedef struct { BYTE* dbuf; int tx, ty; } TIPBLIT;
-static TIPBLIT g_tip_blits[16];
-static int g_tip_blit_count;
-static BOOL g_in_tips;
-static BYTE* g_tip_owners[16];
-static int g_tip_owner_count;
 
 /* devices whose blit to the screen is suppressed this frame */
 static void* g_devices[MAX_LAYERS];
 static int g_device_count;
 
 static POQHD_UI_CURSOR g_cursor;
-static POQHD_GLYPH g_glyph_buf[MAX_GLYPHS];
 
 /*
  * Translucent window backgrounds: the window manager darkens the screen
@@ -200,27 +191,16 @@ static void poqhd_ui_anchor(POQHD_UI_LAYER* l, int sw, int sh)
 static void poqhd_layer_free(POQHD_UI_LAYER* l)
 {
     free(l->pixels);
-    free(l->glyphs);
     free(l->recs);
     l->pixels = NULL;
-    l->glyphs = NULL;
     l->recs = NULL;
 }
 
-/* copies glyphs and hashes pixels + glyphs into the layer's serial */
-static void poqhd_layer_finish(POQHD_UI_LAYER* l, int glyph_count)
+/* the layer's serial: its pixels and size hashed */
+static void poqhd_layer_finish(POQHD_UI_LAYER* l)
 {
-    l->glyph_count = glyph_count;
-    l->glyphs = glyph_count ? malloc(sizeof(POQHD_GLYPH) * glyph_count) : NULL;
-
-    if (l->glyphs)
-        memcpy(l->glyphs, g_glyph_buf, sizeof(POQHD_GLYPH) * glyph_count);
-    else
-        l->glyph_count = 0;
-
     DWORD h = 2166136261u;
     h = poqhd_fnv(h, l->pixels, (size_t)l->w * l->h * 2);
-    h = poqhd_fnv(h, g_glyph_buf, sizeof(POQHD_GLYPH) * l->glyph_count);
     h = poqhd_fnv(h, &l->w, sizeof(int) * 2);
     l->serial = h | 1;
 }
@@ -296,16 +276,7 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
         return ret;
 
     POQHD_UI_LAYER next[MAX_LAYERS];
-    BYTE* owners[MAX_LAYERS + 16];
     int count = 0;
-
-    for (int i = 0; i < n; i++)
-        owners[i] = *(BYTE**)(*(BYTE**)(dlgs[i] + DLG_DEVICE) + DEV_DBUF);
-
-    for (int i = 0; i < g_tip_owner_count; i++)
-        owners[n + i] = g_tip_owners[i];
-
-    poqhd_text_retain(owners, n + g_tip_owner_count);
 
     for (int i = 0; i < n; i++)
     {
@@ -358,13 +329,12 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
         if (poqhd_gpu_draw())
             l->recs = poqhd_hdart_buffer_records(dbuf);
 
-        int glyphs = poqhd_text_take(dbuf, 0, 0, l->w, l->h, l->pixels, l->w, 0, g_glyph_buf, MAX_GLYPHS);
 
         l->dim_count = g_dim_counts[i];
         memcpy(l->dims, g_dims[i], sizeof(l->dims));
         memcpy(l->dim_rgb, g_dim_rgb[i], sizeof(l->dim_rgb));
 
-        poqhd_layer_finish(l, glyphs);
+        poqhd_layer_finish(l);
         count++;
     }
 
@@ -531,18 +501,6 @@ static int __fastcall poqhd_dev_paint(
         }
     }
 
-    if (g_in_tips && g_tip_blit_count < 16 && self)
-    {
-        BYTE* src = *(BYTE**)((BYTE*)self + DEV_DBUF);
-
-        if (src && src[0x40] == 16)
-        {
-            TIPBLIT* b = &g_tip_blits[g_tip_blit_count++];
-            b->dbuf = src;
-            b->tx = x - sx;
-            b->ty = y - sy;
-        }
-    }
 
     return g_dev_paint_orig(self, edx, dst, x, y, w, h, sx, sy, flags, clip);
 }
@@ -612,10 +570,6 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
     for (int y = 0; y < h; y++)
         memcpy(before + y * w, pixels + (y0 + y) * pitch + x0 * 2, (size_t)w * 2);
 
-    DWORD seq = poqhd_text_seq();
-
-    g_tip_blit_count = 0;
-    g_in_tips = TRUE;
 
     /* GPU drawing: what the tooltips draw is their records, not the screen's */
     if (poqhd_gpu_draw())
@@ -623,14 +577,6 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
 
     int ret = g_tips_paint_orig(self, edx, dst, pass);
     POQHD_ART_LIST* tip_recs = poqhd_gpu_draw() ? poqhd_hdart_divert_end() : NULL;
-
-    g_in_tips = FALSE;
-
-    g_tip_owner_count = 0;
-
-    for (int i = 0; i < g_tip_blit_count; i++)
-        g_tip_owners[g_tip_owner_count++] = g_tip_blits[i].dbuf;
-
 
 
     /* changed cells */
@@ -717,29 +663,7 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
         poqhd_ui_anchor(l, sw, sh);
         l->recs = poqhd_hdart_list_part(tip_recs, l->x, l->y, l->w, l->h);
 
-        int glyphs = poqhd_text_take(
-            dbuf, l->x, l->y, l->w, l->h, l->pixels, l->w, seq ? seq : 1, g_glyph_buf, MAX_GLYPHS);
-
-        /* text the tooltip painted into its own buffer, persistent, mapped through the blit offset */
-        for (int b = 0; b < g_tip_blit_count; b++)
-        {
-            TIPBLIT* tb = &g_tip_blits[b];
-
-            /* the screen buffer was taken above, and each buffer only once: a second pass would see the erased glyphs and drop them */
-            BOOL seen = tb->dbuf == dbuf;
-
-            for (int p = 0; p < b && !seen; p++)
-                seen = g_tip_blits[p].dbuf == tb->dbuf && g_tip_blits[p].tx == tb->tx && g_tip_blits[p].ty == tb->ty;
-
-            if (seen)
-                continue;
-
-            glyphs += poqhd_text_take(
-                tb->dbuf, l->x - tb->tx, l->y - tb->ty, l->w, l->h, l->pixels, l->w, seq ? seq : 1,
-                g_glyph_buf + glyphs, MAX_GLYPHS - glyphs);
-        }
-
-        poqhd_layer_finish(l, glyphs);
+        poqhd_layer_finish(l);
         g_tip_count++;
     }
 

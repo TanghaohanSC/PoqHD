@@ -109,17 +109,13 @@ typedef struct
     int amb_w, amb_h;
 
     DXGI_FORMAT frame_fmt;
-    BOOL frame_565;                 /* the GPU samples B5G6R5 directly */
-    WORD* frame_cpu;                /* 16 bit copy when it can not */
+    BOOL frame_565;                 /* the GPU samples B5G6R5 directly (else converted to BGRA) */
     int frame_bpp;
 
-    D3D11TEX text;                  /* screen text overlay, backbuffer size */
 
     D3D11TEX ui[MAX_LAYERS];
     void* ui_key[MAX_LAYERS];
     DWORD ui_serial[MAX_LAYERS];
-    D3D11TEX ui_text[MAX_LAYERS];
-    DWORD ui_text_serial[MAX_LAYERS];
 
     D3D11TEX cursor;
     DWORD cursor_serial;
@@ -1269,24 +1265,6 @@ static BOOL d3d11_resize()
     if (g_ddraw.bpp == 32)
         d3d11_light_alloc(g_ddraw.width, g_ddraw.height);
 
-    free(g_d3d11.frame_cpu);
-    g_d3d11.frame_cpu = NULL;
-
-    if (g_ddraw.bpp == 16 && !g_d3d11.frame_565)
-    {
-        g_d3d11.frame_cpu = malloc((size_t)g_ddraw.width * g_ddraw.height * 2);
-
-        if (!g_d3d11.frame_cpu)
-            return FALSE;
-    }
-
-    d3d11_tex_free(&g_d3d11.text);
-
-    if (g_poqhd.hdtext)
-        d3d11_tex_alloc(&g_d3d11.text, g_ddraw.render.width, g_ddraw.render.height, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE);
-
-    /* force a rebuild for the new size */
-    poqhd_text_frame(NULL, 0, NULL, 0);
 
     InterlockedExchange(&g_ddraw.render.surface_updated, TRUE);
 
@@ -1353,7 +1331,6 @@ BOOL d3d11_release()
         ID3D11DeviceContext_ClearState(g_d3d11.ctx);
 
     d3d11_tex_free(&g_d3d11.frame);
-    d3d11_tex_free(&g_d3d11.text);
     d3d11_tex_free(&g_d3d11.cursor);
     d3d11_light_free();
     d3d11_ambient_free();
@@ -1388,7 +1365,6 @@ BOOL d3d11_release()
     for (int i = 0; i < MAX_LAYERS; i++)
     {
         d3d11_tex_free(&g_d3d11.ui[i]);
-        d3d11_tex_free(&g_d3d11.ui_text[i]);
         g_d3d11.ui_key[i] = NULL;
     }
 
@@ -1448,8 +1424,6 @@ BOOL d3d11_release()
 
     SAFE_RELEASE(ID3D11Device, g_d3d11.device);
 
-    free(g_d3d11.frame_cpu);
-    g_d3d11.frame_cpu = NULL;
     g_d3d11.bb_w = g_d3d11.bb_h = 0;
     g_d3d11.hwnd = NULL;
 
@@ -3571,27 +3545,19 @@ static int d3d11_draw_ui_records(int slot, POQHD_UI_LAYER* l, float x0, float y0
     return d3d11_draw_view_records(slot, l->key, l->recs, l->w, l->h, x0, y0, x1, y1);
 }
 
-/* copies the primary surface into the frame texture, returns TRUE if the text overlay changed */
-static BOOL d3d11_upload_frame(const FRAMESRC* f)
+/* copies the primary surface into the frame texture */
+static void d3d11_upload_frame(const FRAMESRC* f)
 {
     D3D11_MAPPED_SUBRESOURCE m;
-    BOOL text_changed = FALSE;
 
     if (FAILED(ID3D11DeviceContext_Map(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
-        return FALSE;
+        return;
 
-    if (g_d3d11.frame_cpu)
+    if (f->bpp == 16 && !g_d3d11.frame_565)
     {
-        /* no B5G6R5 support: the text pass works on a 16 bit copy, then convert */
-        int pitch = g_ddraw.width * 2;
-
-        blt_clean((BYTE*)g_d3d11.frame_cpu, 0, 0, g_ddraw.width, g_ddraw.height, pitch,
-            f->bits, 0, 0, f->pitch, 16);
-
-        text_changed = poqhd_text_frame(g_d3d11.frame_cpu, pitch, f->bits, f->pitch);
-
+        /* no B5G6R5 support: converted */
         blt_rgb565_to_rgba8888(m.pData, 0, 0, g_ddraw.width, g_ddraw.height, m.RowPitch,
-            g_d3d11.frame_cpu, 0, 0, pitch);
+            f->bits, 0, 0, f->pitch);
 
         /* the converters write RGBA, the texture is BGRA */
         for (int y = 0; y < g_ddraw.height; y++)
@@ -3606,8 +3572,6 @@ static BOOL d3d11_upload_frame(const FRAMESRC* f)
     {
         blt_clean(m.pData, 0, 0, g_ddraw.width, g_ddraw.height, m.RowPitch,
             f->bits, 0, 0, f->pitch, f->bpp);
-
-        text_changed = poqhd_text_frame(m.pData, m.RowPitch, f->bits, f->pitch);
     }
 
     ID3D11DeviceContext_Unmap(g_d3d11.ctx, (ID3D11Resource*)g_d3d11.frame.tex, 0);
@@ -3660,8 +3624,6 @@ static BOOL d3d11_upload_frame(const FRAMESRC* f)
             last_log = GetTickCount();
         }
     }
-
-    return text_changed;
 }
 
 /* the light factors of the levels (cb_k) for the frame's light pass and the lit records; FALSE if there are none */
@@ -4012,19 +3974,6 @@ static BOOL d3d11_draw_video(BOOL* new_frame)
     return TRUE;
 }
 
-static void d3d11_draw_text()
-{
-    if (!g_d3d11.text.srv)
-        return;
-
-    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, g_d3d11.blend, NULL, 0xFFFFFFFF);
-
-    d3d11_quad(g_d3d11.text.srv, g_d3d11.ps_copy, g_d3d11.point,
-        0, 0, (float)g_d3d11.text.w, (float)g_d3d11.text.h, 0, 0, 1, 1, NULL, NULL);
-
-    ID3D11DeviceContext_OMSetBlendState(g_d3d11.ctx, NULL, NULL, 0xFFFFFFFF);
-}
-
 static void d3d11_upload_ui_layer(int slot, POQHD_UI_LAYER* l)
 {
     D3D11TEX* t = &g_d3d11.ui[slot];
@@ -4064,36 +4013,6 @@ static void d3d11_upload_ui_layer(int slot, POQHD_UI_LAYER* l)
     g_d3d11.ui_serial[slot] = l->serial;
 }
 
-/* renders a UI window's vector text at display resolution into its text texture */
-static BOOL d3d11_upload_ui_text(int slot, POQHD_UI_LAYER* l, float scale)
-{
-    int w = (int)(l->w * scale + 0.5f), h = (int)(l->h * scale + 0.5f);
-    D3D11TEX* t = &g_d3d11.ui_text[slot];
-
-    if (w <= 0 || h <= 0)
-        return FALSE;
-
-    if (t->w != w || t->h != h)
-        g_d3d11.ui_text_serial[slot] = 0;
-
-    if (!d3d11_tex_alloc(t, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
-        return FALSE;
-
-    if (g_d3d11.ui_text_serial[slot] != l->serial)
-    {
-        DWORD* buf = d3d11_scratch((size_t)w * h);
-
-        if (!buf)
-            return FALSE;
-
-        memset(buf, 0, (size_t)w * h * 4);
-        poqhd_text_render(buf, w, h, 0, 0, scale, l->glyphs, l->glyph_count);
-        d3d11_upload(t, buf, w * 4);
-        g_d3d11.ui_text_serial[slot] = l->serial;
-    }
-
-    return TRUE;
-}
 
 static void d3d11_draw_ui()
 {
@@ -4153,12 +4072,7 @@ static void d3d11_draw_ui()
         float size[4] = { (float)l->w, (float)l->h, 0, 0 };
 
         if (recs < 2)
-        {
             d3d11_quad(g_d3d11.ui[i].srv, ps, g_d3d11.linear, x0, y0, x1, y1, 0, 0, 1, 1, NULL, size);
-
-            if (l->glyph_count > 0 && d3d11_upload_ui_text(i, l, l->dw * sx / l->w))
-                d3d11_quad(g_d3d11.ui_text[i].srv, ps, g_d3d11.point, x0, y0, x1, y1, 0, 0, 1, 1, NULL, size);
-        }
     }
 
     ID3D11ShaderResourceView* no_mask = NULL;
@@ -4347,8 +4261,7 @@ DWORD WINAPI d3d11_render_main(void)
         WaitForSingleObject(g_ddraw.render.sem, INFINITE) != WAIT_FAILED &&
         g_ddraw.render.run)
     {
-        BOOL text_changed = FALSE;
-        BOOL game_frame = FALSE;
+            BOOL game_frame = FALSE;
 
         if (!g_d3d11.swapchain || !g_d3d11.rtv)
         {
@@ -4389,7 +4302,7 @@ DWORD WINAPI d3d11_render_main(void)
                     FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width, p->slot_hd[p->slot_latest] };
                     LeaveCriticalSection(&g_ddraw.cs);
 
-                    text_changed = d3d11_upload_frame(&f);
+                    d3d11_upload_frame(&f);
 
                     /*
                      * Also when the primary was released meanwhile: its Release
@@ -4401,7 +4314,7 @@ DWORD WINAPI d3d11_render_main(void)
                 else
                 {
                     FRAMESRC f = { p->surface, p->pitch, p->bpp, p->gl, p->gl_valid, p->width, p->hd };
-                    text_changed = d3d11_upload_frame(&f);
+                    d3d11_upload_frame(&f);
                 }
 
                 game_frame = TRUE;
@@ -4423,13 +4336,6 @@ DWORD WINAPI d3d11_render_main(void)
         else if (poqhd_pacing_locked() && GetTickCount() - last_game_frame < 100)
             continue;
 
-        if (text_changed && g_d3d11.text.tex)
-        {
-            DWORD* overlay = poqhd_text_overlay(g_d3d11.text.w, g_d3d11.text.h);
-
-            if (overlay)
-                d3d11_upload(&g_d3d11.text, overlay, g_d3d11.text.w * 4);
-        }
 
 
         prof_begin();
@@ -4508,8 +4414,7 @@ DWORD WINAPI d3d11_render_main(void)
             prof_mark(8, "records");
             d3d11_draw_hdart();
             d3d11_draw_weather();
-            d3d11_draw_text();
-            d3d11_draw_ui();
+                d3d11_draw_ui();
             prof_mark(9, "ui");
         }
 

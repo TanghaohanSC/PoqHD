@@ -56,28 +56,7 @@ float poqhd_ui_scale_for(int percent, int height);
 HMODULE poqhd_gfx_module();
 void poqhd_log(const char* fmt, ...);
 
-/* a glyph to draw as vector text, logical coordinates */
-typedef struct
-{
-    short x, y;
-    WCHAR ch;
-    WORD fg;
-    WORD shadow;
-    BYTE has_shadow;
-    BYTE cell_h;
-    short ink_cx2;          /* horizontal centre of the bitmap glyph's ink relative to x, in half pixels */
-    BYTE has_ink;
-    BYTE ink_w;             /* bitmap glyph ink width (main glyph, without shadow) */
-} POQHD_GLYPH;
-
 void poqhd_text_init();
-BOOL poqhd_text_frame(void* tex_bits, int tex_pitch, void* primary_bits, int primary_pitch);
-DWORD* poqhd_text_overlay(int width, int height);
-DWORD poqhd_text_seq();
-int poqhd_text_take(
-    BYTE* owner, int ox, int oy, int w, int h, WORD* pixels, int pitch, DWORD min_seq, POQHD_GLYPH* out, int max);
-void poqhd_text_retain(BYTE** owners, int n);
-void poqhd_text_render(DWORD* buf, int bw, int bh, float ox, float oy, float scale, const POQHD_GLYPH* glyphs, int n);
 
 /*
  * The game's font of a cell height, from its file: the rows the ink of its
@@ -106,10 +85,8 @@ typedef struct
     int tx, ty;             /* resting position (windows slide in/out), anchors are picked from it */
     float ax, ay;           /* scale anchor */
     float dx, dy, dw, dh;   /* displayed rectangle */
-    WORD* pixels;
-    struct POQHD_ART_LIST* recs;    /* the window buffer's records (GPU drawing), NULL: none */           /* RGB565, w*h, 0xF81F = transparent, bitmap text removed */
-    POQHD_GLYPH* glyphs;    /* its text, layer coordinates */
-    int glyph_count;
+    WORD* pixels;           /* RGB565, w*h, 0xF81F = transparent */
+    struct POQHD_ART_LIST* recs;    /* the window buffer's records (GPU drawing), NULL: none */
     BOOL interactive;       /* receives mouse input (windows, not tooltips) */
     DWORD serial;           /* changes whenever pixels or text change */
     int dim_count;          /* translucent backgrounds: the screen under these rects (layer pixels) is darkened */
