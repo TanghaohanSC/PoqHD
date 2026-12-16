@@ -189,6 +189,9 @@ static DWORD WINAPI hdart_load(LPVOID param)
  * picture is read when the renderer wants it, by a few threads, and let go
  * once it is on the GPU. The world's are not used where the game draws a
  * picture whole (opaque): its ground tiles are redrawn as assembled ground.
+ * The world's and the UI's are drawn within their original's outline (they
+ * meet other pictures as they did); the sprites stand alone, with the redrawn
+ * outline (its alpha) instead of the original's stairs of pixels.
  */
 typedef struct
 {
@@ -201,11 +204,12 @@ typedef struct
 {
     const char* name;
     BOOL opaque;                /* its pictures also where drawn whole */
+    BOOL outline;               /* its pictures with their own outline */
     HANDLE file;
     int first, n;               /* its entries in g_pak */
 } PAK;
 
-static PAK g_paks[] = { { "world.pak", FALSE }, { "ui.pak", TRUE }, { "sprite.pak", FALSE } };
+static PAK g_paks[] = { { "world.pak", FALSE, FALSE }, { "ui.pak", TRUE, FALSE }, { "sprite.pak", FALSE, TRUE } };
 #define PAKS ((int)(sizeof(g_paks) / sizeof(g_paks[0])))
 
 static PAK_ENTRY* g_pak;        /* every pack's entries, each pack's sorted by hash */
@@ -568,6 +572,7 @@ static int hdart_art_for(WORD* px, int w, int h, BOOL all)
     a->opaque = (BYTE)opaque;
     a->pak = pak + 1;
     a->pak_opaque = pak >= 0 && g_paks[g_pak_of[pak]].opaque;
+    a->pak_outline = pak >= 0 && g_paks[g_pak_of[pak]].outline;
     a->state = avail >= 0 ? POQHD_ART_LOADING : pak >= 0 ? POQHD_ART_STREAM : POQHD_ART_ORIG;
     *free_slot = art + 1;
     hdart_art_taken(art);
@@ -1191,6 +1196,7 @@ static BYTE* hdart_page_background(WORD* px, int w, int h)
         a->opaque = (BYTE)opaque;
         a->pak = 0;
         a->pak_opaque = 0;
+        a->pak_outline = 0;
         a->hd = hd;
         a->hd_w = (int)hw;
         a->hd_h = (int)hh;

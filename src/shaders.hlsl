@@ -297,7 +297,8 @@ float4 ps_rec(VO i) : SV_Target
  * a = the part drawn (frame pixels), b = the picture's top left in the
  * frame and its size, c = its place in the atlas (t7: texel x, y, texels
  * per frame pixel, page; a fill: its colour), d = opacity, kind (as
- * ps_rec). dst.xy = frame -> backbuffer scale, dst.zw = offset, p0.xy =
+ * ps_rec; 64/128 mirrored, 256 a glyph, 512 a redrawn picture with its own
+ * outline: its alpha filtered). dst.xy = frame -> backbuffer scale, dst.zw = offset, p0.xy =
  * backbuffer size, p2.zw = frame size.
  */
 Texture2DArray ta : register(t7);
@@ -360,10 +361,14 @@ float4 ps_batch(RO i) : SV_Target
         if (k & 128) ip.y = i.b.w - ip.y;
         float2 tp = i.c.xy + ip * i.c.z;
         int2 lo = int2(i.c.xy), hi = int2(i.c.xy + i.b.zw * i.c.z) - 1;
-        /* an original (8): cubic; a redrawn one (more texels a pixel): bilinear. The outline is the original's either way */
+        /*
+         * an original (8): cubic; a redrawn one (more texels a pixel): bilinear. The outline is the original's
+         * (texel by texel), or the redrawn picture's own (512): bilinear too
+         */
         float2 asz; float an; ta.GetDimensions(asz.x, asz.y, an);
-        c.rgb = (k & 8) ? cubic_atlas(tp, i.c.w).rgb : ta.SampleLevel(s0, float3(tp / asz, i.c.w), 0).rgb;
-        c.a = ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a;
+        float4 t = ta.SampleLevel(s0, float3(tp / asz, i.c.w), 0);
+        c.rgb = (k & 8) ? cubic_atlas(tp, i.c.w).rgb : t.rgb;
+        c.a = (k & 512) ? t.a : ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a;
         c.rgb *= c.a;
         c = saturate(c);
         c.rgb = min(c.rgb, c.a);

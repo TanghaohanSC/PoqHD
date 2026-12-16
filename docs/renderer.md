@@ -96,8 +96,15 @@ fallback and a reference.
     world's may not (a world picture drawn opaque is a buffer of the game's).
   * `world_upscale.py --src DIR --dst DIR --scale N` upscales (resumable),
     `world_pak.py --src DIR --up DIR out.pak` packs.
-  * Animation frames (`xbmgroup` entries, characters and monsters) are exported to
-    `hdart/sprites/<Lib>` by the development build's Lib walk.
+  * `sprite.pak`: animation frames (`xbmgroup` entries: characters, monsters, effects; about
+    400,000), exported to `hdart/sprites/<Lib>` by the development build's Lib walk. A character
+    is painted as a dozen parts, each through the light functions (`poqhd_light.c`), and each
+    found by its pixels as the world's pictures are.
+  * The world's and the UI's are drawn within the original's outline, texel by texel (they meet
+    other pictures as they did). The sprites stand alone: they keep the redrawn outline (its
+    alpha, filtered: kind 512 in `ps_batch`), solid where the original is solid with all eight
+    around (`d3d11_art_inside`), the only blocks counted solid; they write no cover depth (their
+    edge is seen through where the original's pixel is not).
 * Not exported: `EditRes.dll`'s pictures (the map editor's; the game does not load it) and
   `Res\cursor.ani` (a Windows cursor the game sets, hidden by PoqHD: the game draws its own).
 * Pictures are given back: an entry not drawn for `g_art_age` frames and held by no buffer's

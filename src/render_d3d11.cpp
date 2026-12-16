@@ -1366,6 +1366,7 @@ static void gpu_compare_rows(void* ctx, int b, int e)
 #endif
 
 static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha);
+static BOOL d3d11_art_inside(const POQHD_ART* a, int x, int y);
 static BOOL d3d11_art_solid(const BYTE* o, POQHD_ART* a, int dx, int dy, int x0, int y0, int x1, int y1);
 
 /*
@@ -1900,8 +1901,24 @@ static BOOL d3d11_atlas_get(int art, POQHD_ART* a, BOOL with_alpha, ATLAS_LOC* o
 }
 
 /*
+ * A pixel the original shows with all eight around it shown (the picture's
+ * edge counts as shown: what is beyond it is not drawn): a picture with its
+ * own outline is solid there.
+ */
+static BOOL d3d11_art_inside(const POQHD_ART* a, int x, int y)
+{
+    for (int j = max(y - 1, 0); j <= min(y + 1, a->h - 1); j++)
+        for (int i = max(x - 1, 0); i <= min(x + 1, a->w - 1); i++)
+            if (a->orig[j * a->w + i] == 0xF81F)
+                return FALSE;
+
+    return TRUE;
+}
+
+/*
  * Which 8x8 blocks of a picture have anything to show (1; with its own alpha:
- * alpha above 0), and which are solid, nothing seen through them (2).
+ * alpha above 0), and which are solid, nothing seen through them (2; with its
+ * own outline, d3d11_art_inside: its redrawn edge may be seen through).
  */
 static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
 {
@@ -1927,7 +1944,12 @@ static const BYTE* d3d11_art_occ(int art, POQHD_ART* a, BOOL with_alpha)
             int i = y * a->w + x;
 
             if (a->orig[i] != 0xF81F && (!with_alpha || a->alpha[i] == 255 || (a->alpha[i] && (n[(y / 8) * bw + x / 8] |= 0x80, 1))))
+            {
                 n[(y / 8) * bw + x / 8]++;
+
+                if (a->pak_outline && !d3d11_art_inside(a, x, y))
+                    n[(y / 8) * bw + x / 8] |= 0x80;
+            }
         }
     }
 
@@ -2056,8 +2078,9 @@ static BOOL d3d11_depth_cover()
             POQHD_ART* a = poqhd_rec_art(r);
             ATLAS_LOC loc = { 0 };
 
+            /* (a picture with its own outline: its edge is seen through, which the original's pixels do not say) */
             if (x1 <= x0 || y1 <= y0 || (base != POQHD_REC_FILL && base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE) ||
-                (base != POQHD_REC_FILL && (!a || !d3d11_atlas_get(r->art, a, FALSE, &loc))))
+                (a && a->pak_outline) || (base != POQHD_REC_FILL && (!a || !d3d11_atlas_get(r->art, a, FALSE, &loc))))
                 continue;
 
             float rec[16] = { 0 };
@@ -2139,7 +2162,10 @@ static int g_batch_parts;
  * read (its pixels are let go then); its outline is the original's (each
  * redrawn texel transparent where its original pixel is), so it covers
  * exactly what the original does: pictures meet as they did, and the depth
- * test of what it covers holds. FALSE while it is not there (it is asked for).
+ * test of what it covers holds. The sprites' (pak_outline) have their own,
+ * solid where the original is solid around (d3d11_art_inside), so what their
+ * solid blocks cover is still covered. FALSE while it is not there (it is
+ * asked for).
  */
 static BOOL d3d11_atlas_get_hd(int art, POQHD_ART* a, ATLAS_LOC* out, float* scale)
 {
@@ -2176,9 +2202,15 @@ static BOOL d3d11_atlas_get_hd(int art, POQHD_ART* a, ATLAS_LOC* out, float* sca
         for (int i = 0; i < pw; i++)
         {
             int sx = min(max(i - ATLAS_PAD, 0), a->hd_w - 1);
-            BOOL seen = a->orig[(sy / s) * a->w + sx / s] != 0xF81F;
+            DWORD alpha;
 
-            padded[j * pw + i] = (hd[sy * a->hd_w + sx] & 0x00FFFFFF) | (seen ? 0xFF000000 : 0);
+            /* its own outline: the redrawn alpha, solid inside the original's (d3d11_art_occ's solid blocks) */
+            if (a->pak_outline)
+                alpha = d3d11_art_inside(a, sx / s, sy / s) ? 0xFF000000 : hd[sy * a->hd_w + sx] & 0xFF000000;
+            else
+                alpha = a->orig[(sy / s) * a->w + sx / s] != 0xF81F ? 0xFF000000 : 0;
+
+            padded[j * pw + i] = (hd[sy * a->hd_w + sx] & 0x00FFFFFF) | alpha;
         }
     }
 
@@ -2772,7 +2804,7 @@ static void d3d11_draw_records()
             {
                 rec[4] = r->dx; rec[5] = r->dy; rec[6] = (float)a->w; rec[7] = (float)a->h;
                 rec[8] = hl.x; rec[9] = hl.y; rec[10] = hs; rec[11] = hl.page;
-                rec[13] = lit + tint + r->flip * 64;
+                rec[13] = lit + tint + r->flip * 64 + (a->pak_outline ? 512 : 0);
             }
             else if (a)
             {

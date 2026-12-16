@@ -182,6 +182,7 @@ typedef struct
     float u0, us;               /* the original's part of the redrawn one: u0 .. u0 + us */
     int pak;                    /* its redrawn version's entry in the packs + 1, 0 = none */
     BYTE pak_opaque;            /* that entry also where the picture is drawn whole (the UI's pack) */
+    BYTE pak_outline;           /* that entry with its own outline (the sprites' pack: they stand alone) */
     volatile LONG version;      /* a picture the game changes: its pixels (orig) replaced, counted */
     WORD serial;                /* the entry given to another picture: counted (a record says whose it is) */
     volatile LONG used;         /* the frame it was last drawn or painted (poqhd_art_dying counts them) */
