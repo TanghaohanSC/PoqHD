@@ -1584,34 +1584,114 @@ static int hdart_buffer_patch(BYTE* self, const POQHD_ART_LIST* l, BOOL* whole)
  * The records of src copied with it (keyed: what was drawn in key, the copy's
  * colour key, the source's own, stays out; plainly; lit by the scene's light)
  */
-/* the pieces of what is left of a rectangle with another cut out of it (at most 4) */
-static int hdart_rect_minus(RECT a, const RECT* cut, RECT* out)
-{
-    int n = 0;
+static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, int dy, RECT r, int mode, int param, WORD color);
 
-    if (cut->left >= a.right || cut->right <= a.left || cut->top >= a.bottom || cut->bottom <= a.top)
+/*
+ * A record copied keyed with holes after it (fills in the key colour, from
+ * first + 1 to last): what is left of it where it is copied (r), as the
+ * rectangles of its rows; too cut up: its place drawn as it is (OTHER)
+ */
+static void hdart_carry_holed(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int first, int last, WORD key,
+    int ox, int oy, RECT r, int m)
+{
+    const POQHD_ART_REC* o = &src->r[first];
+    int rw = r.right - r.left, rh = r.bottom - r.top;
+    BYTE* left = malloc((size_t)rw * rh);
+    BOOL cut = FALSE;
+
+    if (!left)
     {
-        out[0] = a;
-        return 1;
+        hdart_list_add(dst, w, h, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+        return;
     }
 
-    if (cut->top > a.top)
-        SetRect(&out[n++], a.left, a.top, a.right, cut->top);
+    memset(left, 1, (size_t)rw * rh);
 
-    if (cut->bottom < a.bottom)
-        SetRect(&out[n++], a.left, cut->bottom, a.right, a.bottom);
+    for (int j = first + 1; j <= last; j++)
+    {
+        const POQHD_ART_REC* q = &src->r[j];
 
-    int t = max(a.top, cut->top), b = min(a.bottom, cut->bottom);
+        if ((q->mode & ~POQHD_REC_LIT) != POQHD_REC_FILL || q->color != key)
+            continue;
 
-    if (cut->left > a.left)
-        SetRect(&out[n++], a.left, t, cut->left, b);
+        int x0 = max(q->x0 + ox, r.left) - r.left, x1 = min(q->x1 + ox, r.right) - r.left;
+        int y0 = max(q->y0 + oy, r.top) - r.top, y1 = min(q->y1 + oy, r.bottom) - r.top;
 
-    if (cut->right < a.right)
-        SetRect(&out[n++], cut->right, t, a.right, b);
+        for (int y = y0; y < y1 && x0 < x1; y++)
+            memset(left + (size_t)y * rw + x0, 0, x1 - x0);
 
-    return n;
+        cut |= x0 < x1 && y0 < y1;
+    }
+
+    if (!cut)
+    {
+        free(left);
+        hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);
+        return;
+    }
+
+    /* the rows' runs: rows with the same runs one after another make one rectangle each */
+    enum { MAX_RUNS = 32, MAX_RECTS = 256 };
+    RECT out[MAX_RECTS];
+    int runs[MAX_RUNS][2], run_n = 0, start = 0, n = 0;
+    BOOL ok = TRUE;
+
+    for (int y = 0; y <= rh && ok; y++)
+    {
+        int now[MAX_RUNS][2], now_n = 0;
+
+        for (int x = 0; y < rh && x < rw && ok;)
+        {
+            const BYTE* row = left + (size_t)y * rw;
+
+            while (x < rw && !row[x])
+                x++;
+
+            if (x == rw)
+                break;
+
+            int x0 = x;
+
+            while (x < rw && row[x])
+                x++;
+
+            if (now_n == MAX_RUNS)
+                ok = FALSE;
+            else
+            {
+                now[now_n][0] = x0;
+                now[now_n++][1] = x;
+            }
+        }
+
+        if (now_n == run_n && !memcmp(now, runs, sizeof(runs[0]) * now_n))
+            continue;
+
+        /* the runs change: the rectangles of those before end here */
+        for (int k = 0; k < run_n && ok; k++)
+        {
+            if (n == MAX_RECTS)
+                ok = FALSE;
+            else
+                SetRect(&out[n++], r.left + runs[k][0], r.top + start, r.left + runs[k][1], r.top + y);
+        }
+
+        memcpy(runs, now, sizeof(runs[0]) * now_n);
+        run_n = now_n;
+        start = y;
+    }
+
+    free(left);
+
+    if (!ok)
+    {
+        hdart_list_add(dst, w, h, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
+        return;
+    }
+
+    for (int k = 0; k < n; k++)
+        hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, out[k], m, o->param, o->color);
 }
-
 static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART_LIST* src, int ox, int oy, RECT part, int mode, WORD key)
 {
     if (mode != POQHD_REC_KEYED && mode != POQHD_REC_OPAQUE && mode != POQHD_REC_LIT)
@@ -1659,7 +1739,43 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
                 continue;
 
             if (base == POQHD_REC_OPAQUE)
+            {
                 m = POQHD_REC_KEYED | (m & POQHD_REC_LIT);
+
+#ifdef POQHD_DEV
+                /*
+                 * Its key-coloured pixels are holes through what was drawn
+                 * before it too, which the records do not show: whether that
+                 * happens (each place once)
+                 */
+                RECT in = { r.left - ox - o->dx, r.top - oy - o->dy, r.right - ox - o->dx, r.bottom - oy - o->dy };
+
+                if (o->art >= 0 && !hdart_art_opaque(o->art, in.left, in.top, in.right, in.bottom))
+                    for (int j = 0; j < i; j++)
+                    {
+                        const POQHD_ART_REC* q = &copy->r[j];
+
+                        if (q->x0 + ox < r.right && q->x1 + ox > r.left && q->y0 + oy < r.bottom && q->y1 + oy > r.top)
+                        {
+                            static int seen[16], seen_n;
+                            int k = 0;
+
+                            while (k < seen_n && seen[k] != o->art)
+                                k++;
+
+                            if (k == seen_n && seen_n < 16)
+                            {
+                                seen[seen_n++] = o->art;
+                                poqhd_log("hdart: keyed copy through a picture drawn plainly with key pixels over record %d (mode %02X): "
+                                    "picture %d (%d,%d-%d,%d) into %dx%d\n", j, q->mode, o->art, (int)r.left, (int)r.top, (int)r.right,
+                                    (int)r.bottom, w, h);
+                            }
+
+                            break;
+                        }
+                    }
+#endif
+            }
         }
 
         /* lit: what is drawn plainly or blended gets the light (text is not drawn lit) */
@@ -1694,35 +1810,10 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
         g_rec_flip = o->flip;
         g_rec_text = m == POQHD_REC_TEXT ? &copy->text[o->art] : NULL;
 
-        /* what is left of it through the holes after it */
-        RECT piece[64];
-        int pieces = 1;
-
-        piece[0] = r;
-
-        for (int j = i + 1; j <= last_hole && pieces; j++)
-        {
-            const POQHD_ART_REC* q = &copy->r[j];
-
-            if ((q->mode & ~POQHD_REC_LIT) != POQHD_REC_FILL || q->color != key)
-                continue;
-
-            RECT cut = { q->x0 + ox, q->y0 + oy, q->x1 + ox, q->y1 + oy }, next[64];
-            int k = 0;
-
-            for (int p = 0; p < pieces && k <= 60; p++)
-                k += hdart_rect_minus(piece[p], &cut, next + k);
-
-            if (k > 60)
-                break;    /* cut too fine to follow: drawn as it is */
-
-            memcpy(piece, next, k * sizeof(RECT));
-            pieces = k;
-        }
-
-        for (int p = 0; p < pieces; p++)
-            hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, piece[p], m, o->param, o->color);
-    }
+        if (i < last_hole)
+            hdart_carry_holed(dst, w, h, copy, i, last_hole, key, ox, oy, r, m);
+        else
+            hdart_list_add(dst, w, h, o->art, o->dx + ox, o->dy + oy, r, m, o->param, o->color);    }
 
     g_rec_text = NULL;
 
