@@ -1390,9 +1390,9 @@ static BOOL d3d11_own_outline(const POQHD_ART_REC* r, const POQHD_ART* a)
  * The squares drawn from the records (255): all, but where a record shows
  * that the GPU can not draw as the game did (a way of drawing not known, a
  * picture not known or not all of it, a light not known); there the game's
- * frame is shown. A list that lost records draws none. And per square the
- * last record covering all of it (gpu_min): what is before it is not drawn
- * there, and does not count. Returns how many squares are drawn.
+ * frame is shown. And per square the last record covering all of it
+ * (gpu_min): what is before it is not drawn there, and does not count.
+ * Returns how many squares are drawn.
  */
 static BOOL d3d11_text_ready();
 
@@ -1406,12 +1406,12 @@ static int d3d11_gpu_classify()
     BOOL grid = g_view.grid != NULL;
     int W = g_view.W, H = g_view.H;
 
-    memset(t, l->overflow ? 0 : 255, (size_t)tw * th);
+    memset(t, 255, (size_t)tw * th);
 
     for (int s = 0; s < tw * th; s++)
         low[s] = -1;
 
-    for (int i = l->n - 1; i >= 0 && !l->overflow; i--)
+    for (int i = l->n - 1; i >= 0; i--)
     {
         const POQHD_ART_REC* r = &l->r[i];
         int base = r->mode & ~POQHD_REC_LIT;
@@ -1628,9 +1628,9 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
         poqhd_log("gpu: lit records %d scene, %d sprite, %d row, %d fixed, %d without their light; grid %s\n",
             own[1], own[2], own[3], own[4], own[0], j.grid ? "kept" : "none");
 
-        poqhd_log("gpu: %d records%s, %d of %d squares drawn (%d%%); not drawn %d, not redone %d, different %d "
+        poqhd_log("gpu: %d records, %d of %d squares drawn (%d%%); not drawn %d, not redone %d, different %d "
             "(keyed %d opaque %d half %d level %d fill %d lit %d)%s\n",
-            l->n, l->overflow ? " (some lost)" : "", ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ,
+            l->n, ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ,
             differ_mode[0], differ_mode[1], differ_mode[2], differ_mode[4], differ_mode[5], differ_mode[7],
             lit_ok ? "" : ", no light records");
 
@@ -2864,8 +2864,8 @@ static void d3d11_ui_note(void* key, const POQHD_ART_LIST* recs, int w, int h, i
         }
     }
 
-    poqhd_log("ui: a %dx%d %s, %d of %d squares drawn from its %d records%s\n", w, h, key ? "window" : "cursor", drawn, squares,
-        recs ? recs->n : 0, recs && recs->overflow ? " (records lost)" : "");
+    poqhd_log("ui: a %dx%d %s, %d of %d squares drawn from its %d records\n", w, h, key ? "window" : "cursor", drawn, squares,
+        recs ? recs->n : 0);
 }
 #endif
 

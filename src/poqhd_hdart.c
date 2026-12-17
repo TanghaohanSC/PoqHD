@@ -1668,17 +1668,24 @@ BOOL poqhd_text_paint(const POQHD_ART_LIST* l, const POQHD_ART_REC* r, int k, in
 /*
  * Drawn over without anything showing through (x0, y0 - x1, y1): the records
  * within it are gone, one it hides on one side is cut back to the rest (when
- * that is one rectangle). The whole list's size: it is the whole picture again.
+ * that is one rectangle). With same (a keyed picture): only that picture at
+ * that place, painted again; where it was it is solid again, whatever was
+ * drawn between (a cell the game redraws where something moved: the ground
+ * tile, then what is over it). Not one painted opaque: its see-through pixels
+ * are not painted again.
  */
-static void hdart_list_cover(POQHD_ART_LIST* l, int w, int h, int x0, int y0, int x1, int y1)
+static void hdart_list_cover(POQHD_ART_LIST* l, int x0, int y0, int x1, int y1, const POQHD_ART_REC* same)
 {
     int k = 0;
 
     for (int i = 0; i < l->n; i++)
     {
         POQHD_ART_REC o = l->r[i];
+        int base = o.mode & ~POQHD_REC_LIT;
 
-        if (o.x0 < x1 && o.x1 > x0 && o.y0 < y1 && o.y1 > y0)
+        if (o.x0 < x1 && o.x1 > x0 && o.y0 < y1 && o.y1 > y0 &&
+            (!same || (o.art == same->art && o.serial == same->serial && o.dx == same->dx && o.dy == same->dy &&
+            o.flip == same->flip && base != POQHD_REC_OPAQUE && base != POQHD_REC_TEXT)))
         {
             if (o.x0 >= x0 && o.y0 >= y0 && o.x1 <= x1 && o.y1 <= y1)
                 continue;
@@ -1703,9 +1710,6 @@ static void hdart_list_cover(POQHD_ART_LIST* l, int w, int h, int x0, int y0, in
     }
 
     l->n = k;
-
-    if (x0 <= 0 && y0 <= 0 && x1 >= w && y1 >= h)
-        l->overflow = FALSE;
 }
 
 /* whether record r (its picture a, NULL: none known) draws the pixel x, y: not where a keyed picture is see-through */
@@ -1728,59 +1732,213 @@ static BOOL hdart_rec_draws(const POQHD_ART_REC* r, const POQHD_ART* a, int x, i
     return a->orig[py * a->w + px] != KEY565;
 }
 
+#define JOIN_PIECES 32       /* the most pieces of one picture joined */
+#define JOIN_BUDGET 16384    /* pixels looked at to join a piece: more, and it stays a piece of its own */
+
+/*
+ * Whether a record of l from..to (not one of skip, ascending) draws where p
+ * (its picture a) does; TRUE too when the pixels to look at run out (budget).
+ */
+static BOOL hdart_list_draws_over(const POQHD_ART_LIST* l, int from, int to, const int* skip, int skip_n,
+    const POQHD_ART_REC* p, const POQHD_ART* a, int* budget)
+{
+    int s = 0;
+
+    for (int k = from; k < to; k++)
+    {
+        while (s < skip_n && skip[s] < k)
+            s++;
+
+        if (s < skip_n && skip[s] == k)
+            continue;
+
+        const POQHD_ART_REC* q = &l->r[k];
+        int x0 = max(q->x0, p->x0), y0 = max(q->y0, p->y0), x1 = min(q->x1, p->x1), y1 = min(q->y1, p->y1);
+
+        if (x0 >= x1 || y0 >= y1)
+            continue;
+
+        const POQHD_ART* qa = poqhd_rec_art(q);
+
+        if ((*budget -= (x1 - x0) * (y1 - y0)) < 0)
+            return TRUE;
+
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+                if (hdart_rec_draws(p, a, x, y) && hdart_rec_draws(q, qa, x, y))
+                    return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* whether the n rectangles are all of their bounding box b, overlapping (again) or only touching */
+static BOOL hdart_rects_whole(const POQHD_ART_REC* const* r, int n, RECT b, BOOL again)
+{
+    int xs[2 * (JOIN_PIECES + 1)], nx = 0;
+    LONGLONG area = 0;
+
+    for (int i = 0; i < n; i++)
+    {
+        /* the edges across, in order */
+        for (int e = 0; e < 2; e++)
+        {
+            int x = e ? r[i]->x1 : r[i]->x0, k = nx++;
+
+            for (; k > 0 && xs[k - 1] > x; k--)
+                xs[k] = xs[k - 1];
+
+            xs[k] = x;
+        }
+
+        area += (LONGLONG)(r[i]->x1 - r[i]->x0) * (r[i]->y1 - r[i]->y0);
+    }
+
+    if (!again && area != (LONGLONG)(b.right - b.left) * (b.bottom - b.top))
+        return FALSE;
+
+    /* each column between two edges covered from top to bottom */
+    for (int i = 0; i + 1 < nx; i++)
+    {
+        int top = b.top;
+        BOOL grew = xs[i] < xs[i + 1];
+
+        while (grew && top < b.bottom)
+        {
+            grew = FALSE;
+
+            for (int k = 0; k < n; k++)
+            {
+                if (r[k]->x0 <= xs[i] && r[k]->x1 >= xs[i + 1] && r[k]->y0 <= top && r[k]->y1 > top)
+                {
+                    top = r[k]->y1;
+                    grew = TRUE;
+                }
+            }
+        }
+
+        if (xs[i] < xs[i + 1] && top < b.bottom)
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 /*
  * A picture painted again at the same place in pieces (the map scrolled a strip
- * at a time: each step paints the part of a tile newly in view): the newest
- * piece n takes in the older one it makes one rectangle with, unless what was
- * drawn between them draws where that one does (it would now be over it). Keyed
- * or opaque, the pieces may overlap (painted again: the same pixels); blended,
+ * at a time: each step paints the part of a tile newly in view; scrolled
+ * across, a corner piece too): the newest piece n and the older ones become
+ * one when together they are a whole rectangle. In n's place, unless what was
+ * drawn after an older piece draws where it does (it would now be over that);
+ * else in the oldest one's, unless what was drawn between it and a later piece
+ * draws where that does (it would now be under that): TRUE, n is in it now. A
+ * tile scrolled into view under trees and walls is one record so. Keyed or
+ * opaque, the pieces may overlap (painted again: the same pixels); blended,
  * they only touch (each pixel blended once).
  */
-static void hdart_list_join(POQHD_ART_LIST* l, POQHD_ART_REC* n)
+static BOOL hdart_list_join(POQHD_ART_LIST* l, POQHD_ART_REC* n)
 {
     const POQHD_ART* a = poqhd_rec_art(n);
     int base = n->mode & ~POQHD_REC_LIT;
     BOOL again = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE;
+    const POQHD_ART_REC* piece[JOIN_PIECES + 1];
+    int at[JOIN_PIECES], k = 0;
 
     if (!a)
-        return;
+        return FALSE;
 
-    for (int i = l->n - 1; i >= 0; i--)
+    for (int i = 0; i < l->n; i++)
     {
-        POQHD_ART_REC* o = &l->r[i];
+        const POQHD_ART_REC* o = &l->r[i];
 
         if (o->art != n->art || o->serial != n->serial || o->dx != n->dx || o->dy != n->dy || o->mode != n->mode ||
             o->param != n->param || o->flip != n->flip || o->light != n->light || o->lv != n->lv)
             continue;
 
-        BOOL row = o->y0 == n->y0 && o->y1 == n->y1 &&
-            (again ? o->x0 <= n->x1 && o->x1 >= n->x0 : o->x1 == n->x0 || n->x1 == o->x0);
-        BOOL column = o->x0 == n->x0 && o->x1 == n->x1 &&
-            (again ? o->y0 <= n->y1 && o->y1 >= n->y0 : o->y1 == n->y0 || n->y1 == o->y0);
+        if (k == JOIN_PIECES)
+            return FALSE;
 
-        if (!row && !column)
-            continue;
+        piece[k] = o;
+        at[k++] = i;
+    }
 
-        for (int k = i + 1; k < l->n; k++)
+    RECT b = { n->x0, n->y0, n->x1, n->y1 };
+
+    piece[k] = n;
+
+    for (int j = 0; j < k; j++)
+    {
+        b.left = min(b.left, piece[j]->x0);
+        b.top = min(b.top, piece[j]->y0);
+        b.right = max(b.right, piece[j]->x1);
+        b.bottom = max(b.bottom, piece[j]->y1);
+    }
+
+    if (!k || !hdart_rects_whole(piece, k + 1, b, again))
+        return FALSE;
+
+    /* in the oldest piece's place (scrolled: nothing drawn since is where the new piece is), else in n's */
+    int budget = JOIN_BUDGET;
+    BOOL low = TRUE, high = TRUE;
+
+    for (int j = 1; j <= k && low; j++)
+        low = !hdart_list_draws_over(l, at[0] + 1, j < k ? at[j] : l->n, at, k, piece[j], a, &budget);
+
+    for (int j = 0; j < k && !low && high; j++)
+        high = !hdart_list_draws_over(l, at[j] + 1, l->n, at, k, piece[j], a, &budget);
+
+    if (!low && !high)
+        return FALSE;
+
+    POQHD_ART_REC* into = low ? &l->r[at[0]] : n;
+
+    into->x0 = (short)b.left;
+    into->y0 = (short)b.top;
+    into->x1 = (short)b.right;
+    into->y1 = (short)b.bottom;
+
+    /* the other pieces go (the oldest stays when n went into it) */
+    int w = at[0];
+
+    for (int i = at[0], s = 0; i < l->n; i++)
+    {
+        if (s < k && at[s] == i)
         {
-            const POQHD_ART_REC* q = &l->r[k];
-            int x0 = max(q->x0, o->x0), y0 = max(q->y0, o->y0), x1 = min(q->x1, o->x1), y1 = min(q->y1, o->y1);
-            const POQHD_ART* qa = x0 < x1 && y0 < y1 ? poqhd_rec_art(q) : NULL;
+            BOOL keep = low && s == 0;
 
-            for (int y = y0; y < y1; y++)
-                for (int x = x0; x < x1; x++)
-                    if (hdart_rec_draws(o, a, x, y) && hdart_rec_draws(q, qa, x, y))
-                        return;
+            s++;
+
+            if (!keep)
+                continue;
         }
 
-        n->x0 = min(n->x0, o->x0);
-        n->y0 = min(n->y0, o->y0);
-        n->x1 = max(n->x1, o->x1);
-        n->y1 = max(n->y1, o->y1);
-        memmove(o, o + 1, (l->n - i - 1) * sizeof(*o));
-        l->n--;
-        return;
+        l->r[w++] = l->r[i];
     }
+
+    l->n = w;
+    return low;
+}
+
+/*
+ * The oldest k records of a full list made one of a kind the GPU does not
+ * draw, where they were: the game's pixels are shown there (as much as later
+ * records do not cover), never a hole.
+ */
+static void hdart_list_lose(POQHD_ART_LIST* l, int k)
+{
+    POQHD_ART_REC o = { -1, POQHD_REC_OTHER, 0, 0, 0, l->r[0].x0, l->r[0].y0, l->r[0].x1, l->r[0].y1, 0 };
+
+    for (int i = 1; i < k; i++)
+    {
+        o.x0 = min(o.x0, l->r[i].x0);
+        o.y0 = min(o.y0, l->r[i].y0);
+        o.x1 = max(o.x1, l->r[i].x1);
+        o.y1 = max(o.y1, l->r[i].y1);
+    }
+
+    l->r[0] = o;
+    memmove(&l->r[1], &l->r[k], (l->n - k) * sizeof(l->r[0]));
+    l->n -= k - 1;
 }
 
 static BOOL g_carrying;      /* records being carried from another list (hdart_list_carry): not joined */
@@ -1860,9 +2018,6 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
 
     if (g_gpu)
     {
-        if (!g_carrying)
-            hdart_list_join(l, &n);
-
         /* drawn without anything showing through: what was there before is gone */
         int base = mode & ~POQHD_REC_LIT;
         BOOL cover =
@@ -1870,7 +2025,9 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
             (base == POQHD_REC_KEYED && hdart_art_opaque(art, r, dx, dy, n.flip));
 
         if (cover)
-            hdart_list_cover(l, w, h, r.left, r.top, r.right, r.bottom);
+            hdart_list_cover(l, r.left, r.top, r.right, r.bottom, NULL);
+        else if (base == POQHD_REC_KEYED && art >= 0)
+            hdart_list_cover(l, r.left, r.top, r.right, r.bottom, &n);
         else if (base == POQHD_REC_OTHER)
         {
             /*
@@ -1890,6 +2047,10 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
                 }
             }
         }
+
+        /* a piece of a picture painted at the same place before: one record with it */
+        if (!g_carrying && hdart_list_join(l, &n))
+            return;
     }
     else
     {
@@ -1912,23 +2073,30 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     }
 
     /*
-     * Full: the records no longer seen go. A prune goes over every pixel of
-     * the buffer; when it freed little (everything is still seen) it is not
-     * tried again before as many records were added, not at every record.
+     * Half full, and a quarter as many added since it was last done (a sixteenth,
+     * full): the records no longer seen go. A prune goes over every pixel they
+     * draw, so not at every record; a cell the game redraws where something
+     * moved paints over what is under it again (its blended parts too), and
+     * that goes so. Still full: the oldest go, their place shown as the game
+     * drew it.
      */
-    if (l->n == POQHD_MAX_ART_REC && g_gpu && l->prune_wait-- <= 0)
+    l->added++;
+
+    if (g_gpu && l->n >= POQHD_MAX_ART_REC / 2 && l->added >= POQHD_MAX_ART_REC / (l->n == POQHD_MAX_ART_REC ? 16 : 4))
     {
         hdart_list_prune(l, w, h, (RECT){ 0, 0, w, h });
-
-        if (l->n > POQHD_MAX_ART_REC - POQHD_MAX_ART_REC / 8)
-            l->prune_wait = POQHD_MAX_ART_REC / 8;
+        l->added = 0;
     }
 
     if (l->n == POQHD_MAX_ART_REC)
     {
-        memmove(&l->r[0], &l->r[1], (l->n - 1) * sizeof(l->r[0]));
-        l->n--;
-        l->overflow = TRUE;
+#ifdef POQHD_DEV
+        static int told;
+
+        if (told++ < 8)
+            poqhd_log("hdart: a %dx%d buffer's list is full: its oldest records are shown as the game drew them\n", w, h);
+#endif
+        hdart_list_lose(l, POQHD_MAX_ART_REC / 16);
     }
 
     l->r[l->n++] = n;
@@ -2475,7 +2643,7 @@ static void hdart_list_carry(POQHD_ART_LIST** dst, int w, int h, const POQHD_ART
 
     /* copied opaquely or lit (every pixel): what was in the part is gone (dst may be src: copied first) */
     if (g_gpu && *dst && mode != POQHD_REC_KEYED)
-        hdart_list_cover(*dst, w, h, part.left, part.top, part.right, part.bottom);
+        hdart_list_cover(*dst, part.left, part.top, part.right, part.bottom, NULL);
 
     /*
      * copied keyed: a fill in the key colour is a hole through everything

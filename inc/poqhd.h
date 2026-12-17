@@ -310,9 +310,8 @@ typedef union
 typedef struct POQHD_ART_LIST
 {
     int n;
-    BOOL overflow;              /* records were lost: the list is not the whole picture */
     DWORD grid;                 /* the light grid its lit records use (poqhd_light_grid) */
-    int prune_wait;             /* records to add before pruning a full list is tried again */
+    int added;                  /* records added since it was last pruned */
     int text_n;                 /* text used (its records' lines), before the records: copied with them */
     POQHD_TEXT_CELL text[POQHD_TEXT_POOL];
     POQHD_ART_REC r[POQHD_MAX_ART_REC];

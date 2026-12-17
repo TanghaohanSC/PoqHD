@@ -41,12 +41,17 @@ comparison.
   merged row by row into rectangles (`hdart_carry_holed`, at most 256). Beyond that, the area becomes
   one picture of what is there.
 * **Keeping lists short.** A record drawn over without anything showing through takes the records it
-  hides out of the list, or cuts one it hides on one side back to the rest (`hdart_list_cover`). The
-  map scrolls by copying its buffer onto itself (`poqhd_hdart_blt`, dst = src: the records are copied
-  first) and painting the strip newly in view; a tile painted again in pieces takes in the older piece
-  it makes one rectangle with (`hdart_list_join`); what the copy left at the edge is pruned. A full list
-  is pruned as well: the records nothing of which is seen any more go (`hdart_list_prune`). A list that
-  still overflows has lost records: it draws none (see Squares).
+  hides out of the list, or cuts one it hides on one side back to the rest (`hdart_list_cover`); a
+  keyed picture painted again at the same place does so with its older copies, whatever was drawn
+  between (the game redraws the cells where something moved: the ground tile, then what is over it).
+  The map scrolls by copying its buffer onto itself (`poqhd_hdart_blt`, dst = src: the records are
+  copied first) and painting the strip newly in view; a tile painted again in pieces becomes one record
+  with the older pieces when together they are a whole rectangle and the order of drawing allows it
+  (`hdart_list_join`); what the copy left at the edge is pruned. A list half full is pruned as it grows
+  (a quarter of its size added since): the records nothing of which is seen any more go
+  (`hdart_list_prune`), such as the blended parts of a redrawn cell. A list still full makes its oldest
+  records one the GPU does not draw (`hdart_list_lose`): where they were, the game's own frame is shown
+  (see Squares), never a hole.
 * **Drawing.** At present the back buffer's list is drawn by the GPU at display resolution
   (`render_d3d11.cpp`): every picture is a texture in an atlas (`d3d11_atlas_put`: the redrawn one
   when there is one, else the original, its edge pixels repeated for the filter), the light grid a
@@ -57,8 +62,8 @@ comparison.
   depth test): covered pixels are never shaded. Leaving a record out of the pass only draws more.
 * **Squares.** The frame is cut into 16x16 squares (`GPU_SQUARE`). A square shows the GPU's drawing
   unless a record there is one the GPU can not draw as the game did (OTHER, a picture not known, a
-  light not known); there the game's own frame is shown, upscaled. A list that lost records draws
-  none: all of it is the game's frame. The log's `gpu:` line counts them (`3600 of 3600 squares drawn` at 1280x720).
+  light not known); there the game's own frame is shown, upscaled. The log's `gpu:` line counts them
+  (`3600 of 3600 squares drawn` at 1280x720).
 * **Check (dev build).** The CPU frame is compared with a CPU redo of the records, per square
   (`different` in the log's `gpu:` line). The first four differing frames are saved as
   `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone). Known and kept: the place
