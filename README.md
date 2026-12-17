@@ -64,7 +64,7 @@
 | 高 DPI 屏幕 | 弹出对话框极小 | 对话框按 DPI 放大 |
 | 崩溃上报 | 崩溃时由 BugTrap 自动上传转储 | 拦截上传，转储留在本地 |
 | 多人游戏 | 发行商的多人服务早已关闭：点“多人游戏”时向它查询（发送本机 MAC），窗口卡住十几秒后提示未开放；启动时还把多人对话框的 206 MB 动画 cdk_moive.avi 映射进内存，整局一直占着，而这个对话框只在查询通过后才显示 | 不再查询，立即提示未开放；对话框不会再显示，动画文件在启动建好对话框后随即关闭，不占内存 |
-| 日志 | 无 | poqhd.log 记录补丁状态，每分钟记录一次内存占用，便于反馈问题 |
+| 日志 | 无 | poqhd.log 记录补丁状态，便于反馈问题 |
 
 ### 原版数据错误的修复
 
@@ -91,7 +91,7 @@
 | `aspect` | 0 | 画面比例：0 跟随显示器、1 16:9、2 16:10（在游戏设置里修改后读档生效）；-1 手动填任意分辨率 |
 | `height` | 0 | 游戏内高度，宽度按比例计算：0 自动（1080，16:10 屏 1200），或 720 / 900 / 1080 / 1200（在游戏设置里修改后读档生效）；更大的分辨率把 `aspect` 改为 -1，手动填 `width` / `height`，宽度最大 3200 |
 | `filter` | 3 | 放大滤镜：0 最近邻、1 双线性、2 双三次、3 Lanczos |
-| `deband` | 8 | 去色带半径，0 关闭 |
+| `deband` | 1 | 暗部去色带，0 关闭 |
 | `hdart` | 1 | 菜单、地面与物件、人物与怪物、游戏内界面使用 `PoqHD\hdart` 里的高清重绘图（菜单页面图与 world.pak、sprite.pak、ui.pak），0 用原图 |
 | `vsync` | 0 | 垂直同步 |
 | `window_mode` | 0 | 0 无边框全屏，1 窗口（Alt+Enter / 游戏设置切换，位置和大小自动记住） |
@@ -116,8 +116,7 @@
    Steam 里右键秦殇 → 管理 → 浏览本地文件，可以打开游戏目录。
 3. 启动游戏。补丁设置在“功能设定 → 游戏设置”里。
 
-系统要求：Windows 10 / 11（Direct3D 11 为系统自带）、Direct3D 10 级别以上的显卡（功能级别 10_0，近十多年的独立显卡和核芯显卡都满足）、32 位 Visual C++ 2015-2022 运行库
-（提示缺少 MSVCP140_ATOMIC_WAIT.dll 时安装 [vc_redist.x86.exe](https://aka.ms/vs/17/release/vc_redist.x86.exe)）。
+系统要求：Windows 10 / 11（Direct3D 11 为系统自带）、Direct3D 10 级别以上的显卡（功能级别 10_0，近十多年的独立显卡和核芯显卡都满足）。
 
 功能列表、设置说明、卸载方法和常见问题见压缩包里的 `PoqHD说明.txt`。
 
@@ -129,46 +128,47 @@
 本仓库是补丁核心 `ddraw.dll` 的源代码：一个自己实现的 DirectDraw，用 Direct3D 11 显示游戏画面，
 并在运行时修补游戏（Steam 版 POQ.exe）。
 
+全部是 C++23；已有成熟开源库或 Windows 自带功能能做的事都交给它们（声音 OpenAL Soft、PNG LodePNG、文字 DirectWrite、视频 Media Foundation 等）。
+
 | 文件 | 内容 |
 | --- | --- |
-| `src/poqhd.c` | 补丁入口：读取设置，在内存中修补 POQ.exe（SteamStub 加壳，代码运行时才解密）及共用的修补函数 |
-| `src/ddraw_obj.c`, `src/core.c` | DirectDraw 对象、窗口、鼠标映射、API 钩子 |
-| `src/draw/` | 绘制核心（C++23）：接管游戏绘图库 Gfx3D、光照函数和 DirectDraw 的全部绘制，变成一条操作流，全部由 GPU 执行，游戏自己不再用 CPU 画。`follow.cpp`、`light.cpp`、`text.cpp`、`ui.cpp` 跟随游戏的绘制（界面窗口、提示、鼠标分层）；`pictures.cpp` 高清重绘图；`gpu.cpp`、`gpu.hlsl` 在 GPU 上执行并显示；`check.cpp` 开发版逐块对照原版画面。设计见 `docs/architecture.md` |
-| `tools/hlslc.c` | 编译时把着色器编译进 DLL（着色器模型 4.0） |
-| `src/poqhd_dwrite.cpp` | 矢量文字（DirectWrite） |
-| `src/poqhd_weather.c` | 高清雨雪 |
-| `src/poqhd_video.c`, `src/poqhd_mfplay.c` | 视频（Media Foundation 播放 MP4） |
-| `src/sound/` | 声音引擎（C++23）：接管游戏的音效库 Mfx、音乐播放器和视频声音，统一在 OpenAL Soft 上播放。设计见 `docs/audio.md` |
-| `src/dr_wav.c` | 读 WAV（dr_wav） |
-| `src/poqhd_fix.c`, `src/poqhd_pacing.c` | 原版问题修复、帧同步 |
-| `src/poqhd_data.c` | 原版数据表错误的修正（读取时改正副本） |
-| `src/poqhd_laa.c`, `src/poqhd_memlog.c` | 4 GB 内存、内存日志 |
-| `src/poqhd_locale.c`, `src/poqhd_settings.c`, `src/poqhd_fps.c` | 非中文系统的 GBK 文字、游戏设置面板里的补丁设置、帧率显示 |
-| `src/poqhd_menus.c` | 16:9 菜单：页面和面板的重新排版（DialogInfo.ini 的副本） |
-| `src/poqhd_thumb.c` | 存档缩略图：取画面正中，并从 GPU 读回高清图存在存档旁 |
-| `src/lodepng.c` | PNG 读写（LodePNG） |
-| `src/poqhd_dev.c`, `src/poqhd_hang.c` | 仅开发版（`build.ps1 -Dev`，不发布）：图片导出、卡死时各线程的调用栈；开发版还照常运行游戏自己的 CPU 绘制，作为对照检查的基准 |
-| `docs/architecture.md`, `docs/audio.md` | 绘制核心、声音接管的设计（英文） |
+| `src/main.cpp`, `src/game/game.cpp` | 补丁入口：SteamStub 加壳的 POQ.exe 运行时才解密，解密后在内存中修补 |
+| `src/ddraw/` | 游戏用到的 DirectDraw 部分 |
+| `src/window/` | 游戏窗口（无边框全屏、窗口）、鼠标映射、替换给游戏模块的系统函数 |
+| `src/draw/` | 绘制核心：接管游戏绘图库 Gfx3D、光照函数和 DirectDraw 的全部绘制，变成一条操作流，全部由 GPU 执行，游戏自己不再用 CPU 画。`follow.cpp`、`light.cpp`、`text.cpp`、`ui.cpp` 跟随游戏的绘制（界面窗口、提示、鼠标分层）；`font.cpp` 矢量字体；`pictures.cpp` 高清重绘图；`gpu/` 在 GPU 上执行并显示；`check.cpp` 开发版逐块对照原版画面。设计见 `docs/architecture.md` |
+| `src/sound/` | 声音引擎：接管游戏的音效库 Mfx、音乐播放器和视频声音，统一在 OpenAL Soft 上播放。设计见 `docs/audio.md` |
+| `src/video/` | 视频（Media Foundation 播放 MP4） |
+| `src/game/` | 游戏其他部分的改动：`resolution` 分辨率，`menus`、`pages` 16:9 菜单排版，`settings` 游戏设置面板里的补丁设置，`files`、`tables` 读取时改正数据表错误，`thumbs` 存档缩略图，`weather` 高清雨雪，`pacing` 帧同步，`camera` 镜头平移，`gbk` 非中文系统的文字，`multiplayer` 已关闭的多人服务，`address_space` 4 GB 内存 |
+| `src/base/` | 共用部分：设置、日志、文件、文字编码、图片、修补函数 |
+| `src/dev/` | 仅开发版（不发布）：导出图片给重绘脚本；开发版还照常运行游戏自己的 CPU 绘制，作为对照检查的基准 |
+| `tools/hlslc.cpp` | 编译时把着色器编译进 DLL（着色器模型 4.0） |
+| `docs/` | 绘制核心、声音接管的设计（英文） |
 | `hdart/` | 生成重绘图和高清视频的脚本（`upscale.py` 菜单放大、`world_upscale.py` 游戏图片批量放大、`world_pak.py` 打包、`relayout.py` 拼成 16:9 页面、`settings_panel.py` 加高游戏设置面板、`video_encode.py` 视频编码、`common.py` 共用部分）。Real-ESRGAN、FLUX.1 Fill 和 ffmpeg 不在仓库里；工作文件夹和工具文件夹默认在仓库旁边的 `hdart`、`tools`（环境变量 `POQHD_WORK`、`POQHD_TOOLS`） |
 
 ### 编译
 
-需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)（ucrt x86_64 主机版），把它的 `bin` 目录加入 PATH，
-或解压到仓库上一级的 `toolchain` 文件夹，然后在 PowerShell 7.2 以上运行：
+需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)（ucrt 版，含 i686 目标）、[CMake](https://cmake.org/) 3.28 以上和 [Ninja](https://ninja-build.org/)，都加入 PATH，然后：
 
-```powershell
-.\build.ps1
+```
+cmake --preset release
+cmake --build --preset release
 ```
 
-生成的 `ddraw.dll` 是 32 位，放到游戏目录即可。`.\build.ps1 -Dev` 生成开发版 `ddraw-dev.dll`。
+第一次配置时会自动下载固定版本的第三方库（核对 SHA-256）。生成的 32 位 `ddraw.dll` 在 `build/release`；
+`cmake --install build/release --prefix <游戏目录>` 把它和 `PoqHD\soft_oal.dll` 放进游戏目录。
+开发版用预设 `dev`，生成在 `build/dev`。
 
 ## 许可证
 
-本仓库代码以 [MIT 许可证](LICENSE) 发布。包含的第三方代码：
-[LodePNG](https://github.com/lvandeve/lodepng)（zlib 许可证）、[dr_wav](https://github.com/mackron/dr_libs) 0.14.6（公有领域或 MIT-0）、
-OpenAL Soft 1.25.2 的头文件（`inc/AL`，公有领域）。
+本仓库代码以 [MIT 许可证](LICENSE) 发布。编译进 `ddraw.dll` 的第三方库（不在仓库里，编译时下载）：
 
-发布包中的第三方组件均为未经修改的官方文件：
+- [LodePNG](https://github.com/lvandeve/lodepng)（zlib 许可证）
+- [dr_wav](https://github.com/mackron/dr_libs) 0.14.6（公有领域或 MIT-0）
+- [stb_image_resize](https://github.com/nothings/stb_image_resize) 2.51（公有领域或 MIT）
+- [WIL](https://github.com/microsoft/wil) 1.0.260126.7（MIT）
+- [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.4（BSD 2-Clause）
+
+发布包中另附未经修改的官方文件：
 
 - [OpenAL Soft](https://openal-soft.org/) 1.25.2（`PoqHD\soft_oal.dll`），LGPL 2
 

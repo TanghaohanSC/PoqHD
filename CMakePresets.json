@@ -1,0 +1,22 @@
+{
+    "version": 8,
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_C_COMPILER": "i686-w64-mingw32-clang",
+                "CMAKE_CXX_COMPILER": "i686-w64-mingw32-clang++"
+            }
+        },
+        { "name": "release", "inherits": "base", "displayName": "ddraw.dll as released" },
+        { "name": "dev", "inherits": "base", "displayName": "development build, never released", "cacheVariables": { "POQHD_DEV": "ON" } }
+    ],
+    "buildPresets": [
+        { "name": "release", "configurePreset": "release" },
+        { "name": "dev", "configurePreset": "dev" }
+    ]
+}

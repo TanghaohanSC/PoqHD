@@ -17,7 +17,7 @@ where it exists: [OpenAL Soft](https://openal-soft.org/) mixes, places and plays
   * `Mfx_Build`, `Mfx_Release`, and `__MFX_CONFIG`'s constructor, which fills a structure (left
     as it is).
 * **OpenAL32.dll**, through freealut linked into the exe: the music player, one object.
-* **libvlc.dll**: the videos (`poqhd_video.c`, `poqhd_mfplay.c`).
+* **libvlc.dll**: the videos (`src/video`).
 
 No other module of the game (EasyRPG, UIWndEx, OmUtil, Gfx3D, BNNet, BugTrap) imports Mfx.
 
@@ -51,7 +51,7 @@ Decoded from POQ.exe (build 8087562) and Mfx.dll.
   there. One lock around every use; nothing is held while a file is decoded for a video.
 * **`streaming.cpp`**: `Stream`, samples written part by part, and the frame being heard, the
   output's delay included; `Track`, a WAV file kept one second ahead. The music and the voice are
-  tracks, a video's sound a stream (`inc/sound.h`) whose position is the video's clock.
+  tracks, a video's sound a stream (`sound::VideoSound`) whose position is the video's clock.
 * **`effects.cpp`**: `snd.lib`. A wave is read when it is first played and kept; a voice is a source.
 * **`mfx.cpp`**: what POQ.exe imports of Mfx.dll.
 * **`game.cpp`**: POQ.exe's own functions: the sounds with a place, the units' sounds, the music

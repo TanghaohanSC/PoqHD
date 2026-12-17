@@ -1,14 +1,13 @@
 /*
- * PoqHD sound: Mfx.dll, the game's sound library, taken over (mfx.cpp).
+ * Mfx.dll, the game's sound library, taken over: what POQ.exe imports of it
+ * is PoqHD's (docs/audio.md). Left to Mfx is only the constructor of its
+ * configuration, which POQ.exe fills itself.
  */
 #pragma once
-
-#include <windows.h>
 
 namespace sound
 {
 
-/* what game (POQ.exe) imports of Mfx.dll made PoqHD's */
-void take_mfx(HMODULE game);
+void take_mfx();
 
 }

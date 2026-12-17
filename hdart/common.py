@@ -1,7 +1,7 @@
 """
 PoqHD art scripts: where things are, and what the scripts share. Importing it starts nothing.
 
-  REPO, SRC  the repository (the folder above this one) and its C sources
+  REPO, SRC  the repository (the folder above this one) and its C++ sources
   WORK       the working folder: every picture read and written, the scripts' paths are relative
              to it (env POQHD_WORK, default the hdart folder beside the repository)
   TOOLS      Real-ESRGAN and FLUX (env POQHD_TOOLS, default the tools folder beside the repository)

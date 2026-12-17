@@ -1,302 +1,220 @@
 /*
  * Pictures (pictures.hpp): the table, the redrawn versions shipped (PoqHD\hdart:
- * <hash>.png, <hash>_page.png, the packs) and those in files of their own (a
+ * the packs, <hash>.png, <hash>_page.png) and those in files of their own (a
  * save's thumbnail).
  */
-#include "pictures.hpp"
-#include "gfx3d.hpp"
+#include "draw/pictures.hpp"
+
+#include "base/com.hpp"
+#include "base/config.hpp"
+#include "base/files.hpp"
+#include "base/log.hpp"
+#include "base/text.hpp"
+#include "draw/gfx3d.hpp"
+#include "game/menus.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
-extern "C" {
-#include "core.h"
-unsigned lodepng_decode32_file(unsigned char** out, unsigned* w, unsigned* h, const char* filename);
-unsigned lodepng_decode32(unsigned char** out, unsigned* w, unsigned* h, const unsigned char* in, size_t insize);
-}
+#include <array>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 
 namespace draw::pictures
 {
 
+struct PackEntry
+{
+    u32 hash;
+    u16 w, h;               /* the original's */
+    u32 offset, size;       /* its PNG, in 16 byte units, in bytes */
+};
+
+/*
+ * "PQHD", version, count, then the entries, sorted by hash. The world's and
+ * the UI's are drawn within their original's outline (fit_outline), the
+ * sprites with their own.
+ */
+struct Pack
+{
+    const wchar_t* name;
+    bool own_outline;
+    wil::unique_hfile file;
+    std::vector<PackEntry> entries;
+};
+
 namespace
 {
 
-using CreateSbmp = BYTE*(__cdecl*)(int w, int h);
-using CreateXBmp = int(__cdecl*)(void* data, BYTE** paper);
-using PaintShort = int(__attribute__((thiscall))*)(BYTE* self, BYTE* dst, int x, int y, DWORD flags, void* clip);
-using Dtor = void*(__attribute__((thiscall))*)(BYTE* self, int flags);
+using CreateSbmp = BYTE* __cdecl(int w, int h);
+using CreateXBmp = int __cdecl(void* data, BYTE** paper);
 
-CreateSbmp g_create_sbmp;
-CreateXBmp g_create_xbmp;
-char g_dir[MAX_PATH];
-CRITICAL_SECTION g_cs;              /* the table */
-int g_scale = 2;
-int g_max_tex = 16384;
+CreateSbmp* g_create_sbmp;
+CreateXBmp* g_create_xbmp;
 
-void destroy(BYTE* o)
+std::atomic<int> g_scale = 2;
+std::atomic<int> g_max_texture = 16384;
+
+/* a canvas's pixels */
+u16* canvas_px(BYTE* canvas)
 {
-    reinterpret_cast<Dtor>((*reinterpret_cast<void***>(o))[0])(o, 1);
+    return canvas ? at<u16*>(canvas, gfx3d::pixels) : nullptr;
 }
 
-/* ---- the redrawn pictures shipped: <hash>.png, <hash>_page.png ---- */
-
-struct Avail
+/* a canvas of PoqHD's own */
+struct Canvas
 {
-    u32 hash;
-    bool page;          /* <hash>_page.png: a dialog's background laid out again */
-};
+    BYTE* sbmp;
 
-Avail* g_avail;
-int g_avail_n;
+    Canvas(int w, int h) : sbmp(g_create_sbmp(w, h)) {}
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
 
-int avail_find(u32 hash)
-{
-    int lo = 0, hi = g_avail_n - 1;
-
-    while (lo <= hi)
+    ~Canvas()
     {
-        int m = (lo + hi) / 2;
-
-        if (g_avail[m].hash == hash)
-            return m;
-
-        if (g_avail[m].hash < hash)
-            lo = m + 1;
-        else
-            hi = m - 1;
+        if (sbmp)
+            gfx3d::destroy(sbmp);
     }
 
-    return -1;
-}
-
-void avail_scan()
-{
-    char pattern[MAX_PATH];
-    WIN32_FIND_DATAA fd;
-    int cap = 0;
-
-    std::snprintf(pattern, sizeof(pattern), "%s\\*.png", g_dir);
-    HANDLE h = FindFirstFileA(pattern, &fd);
-
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-
-    do
-    {
-        unsigned hash;
-        char rest[16] = {};
-
-        if (std::sscanf(fd.cFileName, "%8X%15s", &hash, rest) < 1)
-            continue;
-
-        bool page = _stricmp(rest, "_page.png") == 0;
-
-        if (!page && _stricmp(rest, ".png") != 0)
-            continue;
-
-        int i = 0;
-
-        while (i < g_avail_n && g_avail[i].hash != hash)
-            i++;
-
-        if (i == g_avail_n)
-        {
-            if (g_avail_n == cap)
-            {
-                cap = cap ? cap * 2 : 256;
-                auto* more = static_cast<Avail*>(std::realloc(g_avail, cap * sizeof(Avail)));
-
-                if (!more)
-                    break;
-
-                g_avail = more;
-            }
-
-            g_avail[g_avail_n++] = { hash, false };
-        }
-
-        if (page)
-            g_avail[i].page = true;
-    } while (FindNextFileA(h, &fd));
-
-    FindClose(h);
-    std::qsort(g_avail, g_avail_n, sizeof(Avail), [](const void* a, const void* b) {
-        u32 x = static_cast<const Avail*>(a)->hash, y = static_cast<const Avail*>(b)->hash;
-        return x < y ? -1 : x > y ? 1 : 0;
-    });
-}
-
-/* ---- redrawn versions in files of their own (a save's thumbnail), by hash; under g_cs ---- */
-
-constexpr int max_files = 64;
-
-struct OwnFile
-{
-    u32 hash;
-    char path[MAX_PATH];
+    u16* px() const { return canvas_px(sbmp); }
 };
 
-OwnFile g_files[max_files];
-int g_files_n;
-
-const OwnFile* file_find(u32 hash)
+/* the picture painted as Gfx3D does, its top left at x, y */
+void paint(BYTE* paper, const Canvas& canvas, int x, int y, DWORD flags)
 {
-    for (int i = 0; i < g_files_n && i < max_files; i++)
-        if (g_files[i].hash == hash)
-            return &g_files[i];
+    constexpr int slot = 0x10 / 4;      /* Paint(dst, x, y, flags, clip) */
+    gfx3d::Own own;
 
-    return nullptr;
+    call_virtual<int>(paper, slot, canvas.sbmp, x, y, flags, static_cast<void*>(nullptr));
 }
 
 /* ---- the table ---- */
 
 constexpr size_t max_bytes = size_t(384) << 20;
-constexpr int hash_slots = 32768;
-constexpr int age = 1800;               /* frames not drawn before an entry may go (about 30 s) */
+constexpr u32 age = 1800;               /* frames not drawn before an entry may go (about 30 s) */
 
-Picture g_pic[max_pictures];
-volatile LONG g_n;                      /* slots ever used */
-int g_free[max_pictures];
-int g_free_n;
-size_t g_bytes;
-int g_by_hash[hash_slots];              /* Pic + 1 */
-int g_holders[max_pictures];            /* game objects whose picture it is */
-LONG g_tick;                            /* frames (collect) */
-
-DWORD WINAPI load_file(LPVOID param);
-
-/* the entry of this hash and size (with_alpha: one with alpha), -1: none; *slot: where a new one goes; under g_cs */
-int by_hash(u32 hash, int w, int h, bool with_alpha, int** slot)
+struct Key
 {
-    u32 s = hash * 2654435761u >> 17;
+    u32 hash;
+    int w, h;
 
-    *slot = nullptr;
+    bool operator==(const Key&) const = default;
+};
 
-    for (int i = 0; i < hash_slots; i++)
-    {
-        int* e = &g_by_hash[(s + i) & (hash_slots - 1)];
+struct KeyHash
+{
+    size_t operator()(const Key& k) const { return k.hash; }
+};
 
-        if (!*e)
-        {
-            *slot = e;
-            return -1;
-        }
+std::mutex g_lock;                      /* the table: all here but the entries themselves */
+std::array<Picture, max_pictures> g_pic;
+std::atomic<int> g_n;                   /* slots ever used */
+std::vector<Pic> g_free;
+std::unordered_map<Key, Pic, KeyHash> g_by_key;
+std::unordered_map<BYTE*, Pic> g_papers;        /* the game's picture objects that have an entry */
+std::array<int, max_pictures> g_holders;        /* how many of them an entry has */
+size_t g_bytes;                         /* the pixels' */
+u32 g_tick;                             /* frames (collect) */
 
-        Picture& p = g_pic[*e - 1];
+/* the redrawn versions in files, by the original's hash */
+std::unordered_map<u32, std::filesystem::path> g_files;
 
-        if (p.hash == hash && p.w == w && p.h == h && (!with_alpha || p.alpha))
-        {
-            p.used = g_tick;
-            return *e - 1;
-        }
-    }
+/* dialogs' backgrounds laid out again, the file three times the size the dialog gets */
+struct Page
+{
+    std::filesystem::path file;
+    Size size = {};                     /* the dialog's, once read */
+};
 
-    return -1;
+std::unordered_map<u32, Page> g_pages;
+
+Pack g_packs[] = { { L"world.pak", false, {}, {} }, { L"ui.pak", false, {}, {} }, { L"sprite.pak", true, {}, {} } };
+
+/* the entry of these pixels, no_pic: none; under g_lock */
+Pic find(const Key& key)
+{
+    auto found = g_by_key.find(key);
+
+    if (found == g_by_key.end())
+        return no_pic;
+
+    g_pic[found->second].used = g_tick;
+    return found->second;
 }
 
-/* a slot to fill (under g_cs), -1: the table is full */
-int slot_new(size_t bytes)
+size_t bytes_of(const Picture& p)
 {
-    if (g_bytes + bytes > max_bytes)
-        return -1;
+    return p.px.size() * sizeof(u16) + p.alpha.size();
+}
 
-    int i = g_free_n ? g_free[--g_free_n] : g_n < max_pictures ? static_cast<int>(g_n) : -1;
+/* an entry for these pixels, seen by the other threads once its operations are; no_pic: the table is full; under g_lock */
+Pic add(const Key& key, std::vector<u16> px, std::vector<u8> alpha)
+{
+    if (g_bytes > max_bytes || (g_free.empty() && g_n == max_pictures))
+        return no_pic;
 
-    if (i < 0)
-        return -1;
-
+    Pic i = g_free.empty() ? static_cast<Pic>(g_n.load()) : g_free.back();
     Picture& p = g_pic[i];
-    u16 gen = static_cast<u16>(p.gen + 1);
 
-    p = Picture{};
-    p.gen = gen;
+    if (g_free.empty())
+        g_n++;
+    else
+        g_free.pop_back();
+
+    p.hash = key.hash;
+    p.w = key.w;
+    p.h = key.h;
+    p.px = std::move(px);
+    p.alpha = std::move(alpha);
+    p.state = State::none;
+    p.pack = nullptr;
+    p.entry = nullptr;
+    p.file.clear();
+    p.native = 1;
+    p.gen++;
     p.used = g_tick;
-    p.bytes = static_cast<u32>(bytes);
-    g_holders[i] = 0;
-    g_bytes += bytes;
+    g_bytes += bytes_of(p);
+    g_by_key[key] = i;
     return i;
 }
 
-/* filled: counted from now on (other threads read g_n) */
-void slot_taken(int i)
+/* under g_lock */
+void let_go(BYTE* paper)
 {
-    if (i == g_n)
-        InterlockedIncrement(&g_n);
+    auto held = g_papers.find(paper);
+
+    if (held == g_papers.end())
+        return;
+
+    g_holders[held->second]--;
+    g_papers.erase(held);
 }
 
-/* ---- the packs: PoqHD\hdart\world.pak, ui.pak, sprite.pak ---- */
-
-/*
- * "PQHD", version, count, then per picture: hash, original width and height,
- * offset in 16 byte units and size of its PNG, sorted by hash. Read when the
- * render thread wants a picture, by a few threads, let go once on the GPU.
- * The world's and the UI's are drawn within their original's outline
- * (fit_outline), the sprites with their own.
- */
-struct PakEntry
+/* under g_lock */
+void hold(BYTE* paper, Pic p)
 {
-    u32 hash;
-    u16 w, h;
-    u32 offset, size;
-};
+    let_go(paper);
+    g_papers[paper] = p;
+    g_holders[p]++;
+}
 
-struct Pak
-{
-    const char* name;
-    bool outline;
-    HANDLE file;
-    int first, n;
-};
+/* ---- the redrawn versions read ---- */
 
-Pak g_paks[] = { { "world.pak", false }, { "ui.pak", false }, { "sprite.pak", true } };
-constexpr int paks = sizeof(g_paks) / sizeof(g_paks[0]);
-
-PakEntry* g_pak;
-u8* g_pak_of;
-int g_pak_n;
-
-constexpr int load_queue = 16384;
 constexpr int loaders = 3;
 
-int g_load_q[load_queue];
-LONG g_load_head, g_load_tail;
-CRITICAL_SECTION g_load_cs;
-HANDLE g_load_sem;
+std::mutex g_load_lock;
+std::condition_variable g_load_ready;
+std::deque<Pic> g_load;
 
-int pak_find(u32 hash, int w, int h)
-{
-    for (int p = 0; p < paks; p++)
-    {
-        int lo = g_paks[p].first, hi = g_paks[p].first + g_paks[p].n - 1;
-
-        while (lo <= hi)
-        {
-            int m = (lo + hi) / 2;
-
-            if (g_pak[m].hash == hash)
-                return g_pak[m].w == w && g_pak[m].h == h ? m : -1;
-
-            if (g_pak[m].hash < hash)
-                lo = m + 1;
-            else
-                hi = m - 1;
-        }
-    }
-
-    return -1;
-}
-
-bool pak_read(HANDLE file, void* buf, DWORD size, ULONGLONG offset)
+bool read_at(HANDLE file, u64 offset, std::span<std::byte> to)
 {
     OVERLAPPED o = {};
     DWORD got = 0;
 
     o.Offset = static_cast<DWORD>(offset);
     o.OffsetHigh = static_cast<DWORD>(offset >> 32);
-    return ReadFile(file, buf, size, &got, &o) && got == size;
+    return ReadFile(file, to.data(), static_cast<DWORD>(to.size()), &got, &o) && got == to.size();
 }
 
 /*
@@ -305,577 +223,348 @@ bool pak_read(HANDLE file, void* buf, DWORD size, ULONGLONG offset)
  * colour is carried into the texels of the outline it left (nearly)
  * see-through from those near it, the original's where none is.
  */
-void fit_outline(u8* hd, int hw, int hh, const u16* orig, int w, int h)
+void fit_outline(Image& hd, const Picture& p)
 {
     constexpr u8 own = 128;     /* a texel this opaque keeps its colour */
     constexpr int reach = 8;    /* texels a colour is carried */
-    int n = hw * hh;
-    auto* state = static_cast<u8*>(std::malloc(n));     /* 0 outside, 1 to be coloured, 2 coloured */
-    auto* todo = static_cast<int*>(std::malloc(n * sizeof(int)));
-    int todo_n = 0;
 
-    for (int i = 0; i < n && state && todo; i++)
-    {
-        int x = i % hw, y = i / hw;
-        u8* t = hd + i * 4;
+    auto original = [&](int x, int y) { return p.px[static_cast<size_t>(y * p.h / hd.h) * p.w + x * p.w / hd.w]; };
+    std::vector<bool> coloured(static_cast<size_t>(hd.w) * hd.h);
+    std::vector<POINT> todo, now;
 
-        if (orig[(y * h / hh) * w + x * w / hw] == key565)
-            state[i] = 0, t[3] = 0;
-        else if (t[3] >= own)
-            state[i] = 2, t[3] = 255;
-        else
-            state[i] = 1, todo[todo_n++] = i;
-    }
-
-    for (int pass = 0; pass < reach && todo_n && state && todo; pass++)
-    {
-        for (int k = 0; k < todo_n; k++)
+    for (int y = 0; y < hd.h; y++)
+        for (int x = 0; x < hd.w; x++)
         {
-            int i = todo[k], x = i % hw, y = i / hw, sum[3] = {}, got = 0;
+            u8* t = hd.at(x, y);
 
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    int nx = x + dx, ny = y + dy, j = ny * hw + nx;
-
-                    if (nx < 0 || ny < 0 || nx >= hw || ny >= hh || state[j] != 2)
-                        continue;
-
-                    for (int c = 0; c < 3; c++)
-                        sum[c] += hd[j * 4 + c];
-
-                    got++;
-                }
-
-            if (!got)
-                continue;
-
-            for (int c = 0; c < 3; c++)
-                hd[i * 4 + c] = static_cast<u8>(sum[c] / got);
-
-            hd[i * 4 + 3] = 255;
-            todo[k] = ~i;           /* coloured this pass: of use to the others from the next */
+            if (original(x, y) == key565)
+                t[3] = 0;
+            else if (t[3] >= own)
+                coloured[static_cast<size_t>(y) * hd.w + x] = true, t[3] = 255;
+            else
+                todo.push_back({ x, y });
         }
 
-        for (int k = 0; k < todo_n; k++)
-            if (todo[k] < 0)
-                state[~todo[k]] = 2;
+    for (int pass = 0; pass < reach && !todo.empty(); pass++)
+    {
+        now.clear();
+        std::erase_if(todo, [&](POINT q) {
+            int sum[3] = {}, n = 0;
 
-        int kept = 0;
+            for (int y = std::max<int>(q.y - 1, 0); y <= std::min<int>(q.y + 1, hd.h - 1); y++)
+                for (int x = std::max<int>(q.x - 1, 0); x <= std::min<int>(q.x + 1, hd.w - 1); x++)
+                    if (coloured[static_cast<size_t>(y) * hd.w + x])
+                    {
+                        for (int c = 0; c < 3; c++)
+                            sum[c] += hd.at(x, y)[c];
 
-        for (int k = 0; k < todo_n; k++)
-            if (todo[k] >= 0 && state[todo[k]] == 1)
-                todo[kept++] = todo[k];
+                        n++;
+                    }
 
-        todo_n = kept;
+            if (!n)
+                return false;
+
+            u8* t = hd.at(q.x, q.y);
+
+            for (int c = 0; c < 3; c++)
+                t[c] = static_cast<u8>(sum[c] / n);
+
+            t[3] = 255;
+            now.push_back(q);
+            return true;
+        });
+
+        /* of use to the others from the next pass on */
+        for (POINT q : now)
+            coloured[static_cast<size_t>(q.y) * hd.w + q.x] = true;
     }
 
-    for (int k = 0; k < todo_n && state && todo; k++)
+    for (POINT q : todo)
     {
-        int i = todo[k];
-        Rgb8 c = rgb8(orig[((i / hw) * h / hh) * w + (i % hw) * w / hw]);
-        u8* t = hd + i * 4;
+        Rgb8 c = rgb8(original(q.x, q.y));
+        u8* t = hd.at(q.x, q.y);
 
         t[0] = c.r;
         t[1] = c.g;
         t[2] = c.b;
         t[3] = 255;
     }
-
-    std::free(state);
-    std::free(todo);
 }
 
-void pak_load(Picture& a)
+/* a pack's picture at the scale it is kept at; empty: not as the pack says */
+Image read_packed(Picture& p)
 {
-    const PakEntry& e = g_pak[a.pak - 1];
-    auto* png = static_cast<u8*>(std::malloc(e.size));
-    u8* px = nullptr;
-    unsigned w = 0, h = 0;
+    std::vector<u8> png(p.entry->size);
 
-    if (png && pak_read(g_paks[g_pak_of[a.pak - 1]].file, png, e.size, ULONGLONG(e.offset) << 4) &&
-        lodepng_decode32(&px, &w, &h, png, e.size) == 0 && px && w % a.w == 0 && h % a.h == 0 && w / a.w == h / a.h)
-    {
-        a.pak_native = static_cast<u8>(std::min<unsigned>(w / a.w, 255));
+    if (!read_at(p.pack->file.get(), u64(p.entry->offset) << 4, std::as_writable_bytes(std::span(png))))
+        return {};
 
-        int s = pak_scale(a);
+    Image hd = png_decode(png);
 
-        if (static_cast<int>(w / a.w) > s)
-        {
-            u8* small = poqhd_rgba_reduce(px, static_cast<int>(w), static_cast<int>(h), a.w * s, a.h * s);
+    if (!hd || hd.w % p.w || hd.h % p.h || hd.w / p.w != hd.h / p.h)
+        return {};
 
-            if (small)
-            {
-                std::free(px);
-                px = small;
-                w = a.w * s;
-                h = a.h * s;
-            }
-        }
+    p.native = hd.w / p.w;
 
-        if (!a.pak_outline)
-            fit_outline(px, static_cast<int>(w), static_cast<int>(h), a.orig, a.w, a.h);
+    int s = pack_scale(p);
 
-        a.hd = px;
-        a.hd_w = static_cast<int>(w);
-        a.hd_h = static_cast<int>(h);
-        InterlockedExchange(&a.state, decoded);
-    }
-    else
-    {
-        std::free(px);
-        poqhd_log("draw: picture %08X in the pack can not be read\n", static_cast<unsigned>(a.hash));
-        InterlockedExchange(&a.state, failed);
-    }
-
-    WakeByAddressAll(const_cast<LONG*>(&a.state));
-    std::free(png);
+    return p.native > s ? reduced(hd, { p.w * s, p.h * s }) : hd;
 }
 
-/* a pack's redrawn version asked for: a loader reads it (any thread) */
-void ask(Pic p)
+/* what waits for the redrawn version goes on */
+void set_state(Picture& p, State s)
 {
-    Picture& a = g_pic[p];
+    p.state = s;
+    p.state.notify_all();
+}
 
-    if (!a.pak || InterlockedCompareExchange(&a.state, queued, stream) != stream)
-        return;
+/* p's, its state loading since the caller took it */
+void load(Picture& p)
+{
+    Image hd = p.pack ? read_packed(p) : png_read(p.file);
 
-    EnterCriticalSection(&g_load_cs);
-
-    if (g_load_tail - g_load_head < load_queue)
+    if (!hd)
     {
-        g_load_q[g_load_tail++ % load_queue] = p;
-        LeaveCriticalSection(&g_load_cs);
-        ReleaseSemaphore(g_load_sem, 1, nullptr);
+        log_line("draw: the redrawn picture {:08X} can not be read", p.hash);
+        set_state(p, State::none);
         return;
     }
 
-    LeaveCriticalSection(&g_load_cs);
-    InterlockedCompareExchange(&a.state, stream, queued);
+    if (!own_outline(p))
+        fit_outline(hd, p);
+
+    p.hd = std::move(hd);
+    set_state(p, State::ready);
 }
 
-DWORD WINAPI pak_loader(LPVOID)
+/* p's state from one to another, if it is that (one thread only gets it) */
+bool take_state(Picture& p, State from, State to)
 {
+    return p.state.compare_exchange_strong(from, to);
+}
+
+/* a redrawn version asked for: a loader reads it (any thread) */
+void ask(Pic i)
+{
+    if (!take_state(g_pic[i], State::unread, State::queued))
+        return;
+
+    {
+        std::scoped_lock lock(g_load_lock);
+
+        g_load.push_back(i);
+    }
+
+    g_load_ready.notify_one();
+}
+
+void loader()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
     for (;;)
     {
-        WaitForSingleObject(g_load_sem, INFINITE);
-        EnterCriticalSection(&g_load_cs);
-        int i = g_load_q[g_load_head++ % load_queue];
-        LeaveCriticalSection(&g_load_cs);
+        std::unique_lock lock(g_load_lock);
+
+        g_load_ready.wait(lock, [] { return !g_load.empty(); });
+
+        Picture& p = g_pic[g_load.front()];
+
+        g_load.pop_front();
+        lock.unlock();
 
         /* not taken by the render thread meanwhile, nor let go */
-        if (InterlockedCompareExchange(&g_pic[i].state, loading, queued) == queued)
-            pak_load(g_pic[i]);
+        if (take_state(p, State::queued, State::loading))
+            load(p);
     }
-
-    return 0;
 }
 
-void paks_open()
+/* the pack's entries; none: it is not one */
+std::vector<PackEntry> pack_entries(HANDLE file)
 {
-    char path[MAX_PATH];
     u32 head[3];
-    PakEntry* entries[paks] = {};
+    std::vector<PackEntry> entries;
 
-    for (int p = 0; p < paks; p++)
+    if (!read_at(file, 0, std::as_writable_bytes(std::span(head))) || std::memcmp(head, "PQHD", 4) != 0 || head[1] != 1)
+        return {};
+
+    entries.resize(head[2]);
+
+    if (!read_at(file, sizeof(head), std::as_writable_bytes(std::span(entries))))
+        return {};
+
+    return entries;
+}
+
+void open_packs(const std::filesystem::path& dir)
+{
+    for (Pack& pack : g_packs)
     {
-        Pak& k = g_paks[p];
+        pack.file.reset(CreateFileW((dir / pack.name).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_RANDOM_ACCESS, nullptr));
 
-        std::snprintf(path, sizeof(path), "%s\\%s", g_dir, k.name);
-        k.file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-
-        if (k.file == INVALID_HANDLE_VALUE)
+        if (!pack.file)
             continue;
 
-        if (!pak_read(k.file, head, sizeof(head), 0) || std::memcmp(head, "PQHD", 4) || head[1] != 1 || !head[2] ||
-            !(entries[p] = static_cast<PakEntry*>(std::malloc(head[2] * sizeof(PakEntry)))) ||
-            !pak_read(k.file, entries[p], head[2] * sizeof(PakEntry), sizeof(head)))
-        {
-            poqhd_log("draw: %s is not a picture pack\n", path);
-            std::free(entries[p]);
-            entries[p] = nullptr;
-            CloseHandle(k.file);
-            k.file = INVALID_HANDLE_VALUE;
+        pack.entries = pack_entries(pack.file.get());
+        log_line("draw: {} redrawn pictures in {}", pack.entries.size(), utf8(pack.name));
+    }
+}
+
+/* <hash>.png, <hash>_page.png */
+void find_files(const std::filesystem::path& dir)
+{
+    std::error_code error;
+
+    for (const auto& f : std::filesystem::directory_iterator(dir, error))
+    {
+        if (f.path().extension() != L".png")
             continue;
-        }
 
-        k.n = static_cast<int>(head[2]);
+        std::wstring name = f.path().stem();
+        wchar_t* rest;
+        u32 hash = std::wcstoul(name.c_str(), &rest, 16);
+
+        if (rest != name.c_str() + 8)
+            continue;
+
+        if (*rest == 0)
+            g_files[hash] = f.path();
+        else if (std::wstring_view(rest) == L"_page")
+            g_pages[hash].file = f.path();
     }
+}
 
-    int n = 0;
-
-    for (const Pak& k : g_paks)
-        n += k.n;
-
-    if (n && (g_pak = static_cast<PakEntry*>(std::malloc(n * sizeof(PakEntry)))) && (g_pak_of = static_cast<u8*>(std::malloc(n))))
+/* p's redrawn version, if there is one; under g_lock */
+void find_redrawn(Picture& p)
+{
+    if (auto file = g_files.find(p.hash); file != g_files.end())
     {
-        for (int p = 0; p < paks; p++)
-        {
-            g_paks[p].first = g_pak_n;
-
-            if (g_paks[p].n)
-                std::memcpy(g_pak + g_pak_n, entries[p], g_paks[p].n * sizeof(PakEntry));
-
-            std::memset(g_pak_of + g_pak_n, p, g_paks[p].n);
-            g_pak_n += g_paks[p].n;
-        }
-    }
-    else
-    {
-        for (Pak& k : g_paks)
-            k.n = 0;
-    }
-
-    for (PakEntry* e : entries)
-        std::free(e);
-
-    if (!g_pak_n)
+        p.file = file->second;
+        p.state = State::unread;
         return;
-
-    InitializeCriticalSection(&g_load_cs);
-    g_load_sem = CreateSemaphoreA(nullptr, 0, load_queue, nullptr);
-
-    for (int i = 0; i < loaders; i++)
-    {
-        HANDLE t = CreateThread(nullptr, 0, pak_loader, nullptr, 0, nullptr);
-
-        if (t)
-        {
-            SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
-            CloseHandle(t);
-        }
-    }
-}
-
-/* background decode of a redrawn picture in a file (shipped, or of its own) */
-DWORD WINAPI load_file(LPVOID param)
-{
-    Picture& a = *static_cast<Picture*>(param);
-    char path[MAX_PATH];
-    unsigned w, h;
-    u8* px = nullptr;
-
-    EnterCriticalSection(&g_cs);
-
-    if (const OwnFile* f = file_find(a.hash))
-        std::strcpy(path, f->path);
-    else
-        std::snprintf(path, sizeof(path), "%s\\%08X.png", g_dir, static_cast<unsigned>(a.hash));
-
-    LeaveCriticalSection(&g_cs);
-
-    if (lodepng_decode32_file(&px, &w, &h, path) == 0 && px && w > 0 && h > 0)
-    {
-        EnterCriticalSection(&g_cs);
-        a.bytes += w * h * 4;
-        g_bytes += size_t(w) * h * 4;
-        LeaveCriticalSection(&g_cs);
-        fit_outline(px, static_cast<int>(w), static_cast<int>(h), a.orig, a.w, a.h);
-        a.hd = px;
-        a.hd_w = static_cast<int>(w);
-        a.hd_h = static_cast<int>(h);
-        InterlockedExchange(&a.state, decoded);
-    }
-    else
-    {
-        std::free(px);
-        poqhd_log("draw: %s can not be read\n", path);
-        InterlockedExchange(&a.state, failed);
     }
 
-    WakeByAddressAll(const_cast<LONG*>(&a.state));
-    return 0;
-}
-
-void load_start(Picture& a)
-{
-    HANDLE t = CreateThread(nullptr, 0, load_file, &a, 0, nullptr);
-
-    if (t)
-        CloseHandle(t);
-    else
-        a.state = failed;
-}
-
-/* ---- the game's picture objects that have an entry ---- */
-
-constexpr int paper_slots = 16384;
-BYTE* const tomb = reinterpret_cast<BYTE*>(1);
-
-struct Paper
-{
-    BYTE* paper;
-    Pic pic;
-};
-
-Paper g_paper[paper_slots];
-int g_paper_tombs;
-
-u32 paper_slot(BYTE* p)
-{
-    return (reinterpret_cast<u32>(p) >> 4) * 2654435761u >> 18;
-}
-
-Paper* paper_find(BYTE* p)
-{
-    if (!p)
-        return nullptr;
-
-    u32 h = paper_slot(p);
-
-    for (int i = 0; i < paper_slots; i++)
+    for (const Pack& pack : g_packs)
     {
-        Paper& s = g_paper[(h + i) & (paper_slots - 1)];
+        auto e = std::ranges::lower_bound(pack.entries, p.hash, {}, &PackEntry::hash);
 
-        if (s.paper == p)
-            return &s;
+        if (e == pack.entries.end() || e->hash != p.hash || e->w != p.w || e->h != p.h)
+            continue;
 
-        if (!s.paper)
-            return nullptr;
-    }
-
-    return nullptr;
-}
-
-/* under g_cs */
-void paper_set(BYTE* p, Pic pic)
-{
-    Paper* s = paper_find(p);
-    u32 h = paper_slot(p);
-
-    for (int i = 0; i < paper_slots && !s; i++)
-    {
-        Paper& c = g_paper[(h + i) & (paper_slots - 1)];
-
-        if (c.paper == nullptr || c.paper == tomb)
-        {
-            g_paper_tombs -= c.paper == tomb;
-            s = &c;
-        }
-    }
-
-    if (!s)
+        p.pack = &pack;
+        p.entry = &*e;
+        p.state = State::unread;
         return;
-
-    if (s->paper == p && s->pic != no_pic)
-        g_holders[s->pic]--;
-
-    s->paper = p;
-    s->pic = pic;
-    g_holders[pic]++;
-}
-
-/* under g_cs */
-void paper_remove(BYTE* p)
-{
-    Paper* s = paper_find(p);
-
-    if (!s)
-        return;
-
-    g_holders[s->pic]--;
-    s->paper = tomb;
-    g_paper_tombs++;
-
-    /* many let go: the table put up again (a search stops only at an empty slot) */
-    if (g_paper_tombs > paper_slots / 4)
-    {
-        static Paper live[paper_slots];
-        int n = 0;
-
-        for (const Paper& c : g_paper)
-            if (c.paper > tomb)
-                live[n++] = c;
-
-        std::memset(g_paper, 0, sizeof(g_paper));
-        g_paper_tombs = 0;
-
-        for (int i = 0; i < n; i++)
-        {
-            u32 k = paper_slot(live[i].paper);
-
-            while (g_paper[k & (paper_slots - 1)].paper)
-                k++;
-
-            g_paper[k & (paper_slots - 1)] = live[i];
-        }
     }
 }
 
-/* the entry for these pixels (taken over), made if there is none; under g_cs */
-Pic make(u16* px, int w, int h)
+/* paper's entry: that of its pixels, made if there is none; no_pic: the table is full */
+Pic make(BYTE* paper, std::vector<u16> px, int w, int h)
 {
-    u32 hs = hash(px, w, h);
-    int* slot;
-    int found = by_hash(hs, w, h, false, &slot);
+    Key key = { hash_of(px, w, h), w, h };
+    std::scoped_lock lock(g_lock);
+    Pic p = find(key);
 
-    if (found >= 0)
+    if (p == no_pic && (p = add(key, std::move(px), {})) != no_pic)
     {
-        std::free(px);
-        return static_cast<Pic>(found);
+        find_redrawn(g_pic[p]);
+
+        /* the few in files are the menus' and the thumbnails: shown at once */
+        if (!g_pic[p].file.empty())
+            ask(p);
     }
 
-    int avail = g_poqhd.hdart ? avail_find(hs) : -1;
-    bool own_file = avail < 0 && file_find(hs);
-    int pak = avail < 0 && !own_file && g_poqhd.hdart ? pak_find(hs, w, h) : -1;
-    int i = slot ? slot_new(size_t(w) * h * 2) : -1;
+    if (p != no_pic)
+        hold(paper, p);
 
-    if (i < 0)
-    {
-        std::free(px);
-        return no_pic;
-    }
-
-    Picture& a = g_pic[i];
-
-    a.hash = hs;
-    a.w = w;
-    a.h = h;
-    a.orig = px;
-    a.pak = pak + 1;
-    a.pak_outline = pak >= 0 && g_paks[g_pak_of[pak]].outline;
-    a.state = avail >= 0 || own_file ? loading : pak >= 0 ? stream : orig;
-    *slot = i + 1;
-    slot_taken(i);
-
-    if (a.state == loading)
-        load_start(a);
-
-    return static_cast<Pic>(i);
+    return p;
 }
 
-/* ---- a dialog's background laid out again: <hash>_page.png (poqhd_menus.c) ---- */
-
-bool png_size(const char* path, unsigned* w, unsigned* h)
+/* a picture object's size; w 0: none the GPU draws */
+Size paper_size(const BYTE* paper, int most)
 {
-    u8 head[24];
-    FILE* f = std::fopen(path, "rb");
-    bool ok = f && std::fread(head, 1, sizeof(head), f) == sizeof(head) && std::memcmp(head + 12, "IHDR", 4) == 0;
+    int w = gfx3d::width(paper), h = gfx3d::height(paper);
 
-    if (f)
-        std::fclose(f);
+    return w > 0 && h > 0 && w <= most && h <= most && paper[gfx3d::bpp] == 16 ? Size{ w, h } : Size{};
+}
 
-    if (ok)
+/* ---- a dialog's background laid out again: <hash>_page.png (src/game/menus.cpp) ---- */
+
+/* the dialog's background from the page: each pixel the mean of those it covers, see-through where those mostly are */
+std::vector<u16> page_px(const Image& hd, Size size)
+{
+    Image small = reduced(hd, size);
+    std::vector<u16> px(small.px.size() / 4);
+
+    for (size_t i = 0; i < px.size(); i++)
     {
-        *w = unsigned(head[16]) << 24 | head[17] << 16 | head[18] << 8 | head[19];
-        *h = unsigned(head[20]) << 24 | head[21] << 16 | head[22] << 8 | head[23];
+        const u8* q = &small.px[i * 4];
+        auto c = static_cast<u16>((q[0] >> 3) << 11 | (q[1] >> 2) << 5 | q[2] >> 3);
+
+        px[i] = q[3] < 128 ? key565 : c == key565 ? key565 ^ 0x20 : c;
     }
 
-    return ok;
+    return px;
 }
 
 /*
- * Three times the size the dialog gets (a menu page: 1280x720). The game sizes
- * the dialog from its background: it gets this, scaled down, whose redrawn
- * version is the file. nullptr: not one, or the layout is not in use.
+ * The game sizes a dialog from its background: it gets one of the page's
+ * layout, whose redrawn version is the file. nullptr: there is none, or the
+ * layout is not in use.
  */
-BYTE* page_background(const u16* px, int w, int h)
+BYTE* page_background(u32 hash)
 {
-    u32 hs = hash(px, w, h);
-    int avail = avail_find(hs);
-    char path[MAX_PATH];
-    unsigned hw = 0, hh = 0;
+    auto found = g_pages.find(hash);
 
-    if (avail < 0 || !g_avail[avail].page || !poqhd_menus_laid_out())
+    if (found == g_pages.end() || !menus::laid_out())
         return nullptr;
 
-    std::snprintf(path, sizeof(path), "%s\\%08X_page.png", g_dir, static_cast<unsigned>(hs));
+    Page& page = found->second;
+    Image hd;
+    std::vector<u16> px;
+    auto entry = [&] { return page.size.w ? find({ hash, page.size.w, page.size.h }) : no_pic; };
 
-    if (!png_size(path, &hw, &hh) || hw < 3 || hh < 3)
+    if (std::scoped_lock lock(g_lock); entry() == no_pic)
     {
-        poqhd_log("draw: %s can not be read\n", path);
-        return nullptr;
-    }
+        hd = png_read(page.file);
 
-    int pw = static_cast<int>(hw) / 3, ph = static_cast<int>(hh) / 3;
-    int* slot;
-
-    EnterCriticalSection(&g_cs);
-    int found = by_hash(hs, pw, ph, false, &slot);
-    LeaveCriticalSection(&g_cs);
-
-    u16* page = nullptr;
-    u8* hd = nullptr;
-
-    if (found < 0)
-    {
-        if (lodepng_decode32_file(&hd, &hw, &hh, path) != 0 || !hd || !hw || !hh)
+        if (hd.w < 3 || hd.h < 3)
         {
-            std::free(hd);
-            poqhd_log("draw: %s can not be read\n", path);
+            log_line("draw: {} can not be read", utf8(page.file.native()));
             return nullptr;
         }
 
-        /* scaled down: each pixel the average of the redrawn pixels it covers, see-through where those mostly are */
-        u8* small = poqhd_rgba_reduce(hd, static_cast<int>(hw), static_cast<int>(hh), pw, ph);
-
-        page = small ? static_cast<u16*>(std::malloc(size_t(pw) * ph * 2)) : nullptr;
-
-        for (int i = 0; page && i < pw * ph; i++)
-        {
-            const u8* q = small + i * 4;
-            u16 c = static_cast<u16>(((q[0] >> 3) << 11) | ((q[1] >> 2) << 5) | (q[2] >> 3));
-
-            page[i] = q[3] < 128 ? key565 : c == key565 ? key565 ^ 0x20 : c;
-        }
-
-        std::free(small);
-
-        if (!page)
-        {
-            std::free(hd);
-            return nullptr;
-        }
+        page.size = { hd.w / 3, hd.h / 3 };
+        px = page_px(hd, page.size);
     }
 
-    BYTE* canvas = g_create_sbmp(pw, ph);
-    u16* dst = canvas ? *reinterpret_cast<u16**>(canvas + gfx3d::pixels) : nullptr;
+    BYTE* canvas = g_create_sbmp(page.size.w, page.size.h);
 
-    if (!dst)
+    if (!canvas_px(canvas))
+        return nullptr;
+
+    std::scoped_lock lock(g_lock);
+    Pic p = entry();
+
+    if (p == no_pic && (p = add({ hash, page.size.w, page.size.h }, std::move(px), {})) != no_pic)
     {
-        std::free(page);
-        std::free(hd);
+        Picture& a = g_pic[p];
+
+        a.file = page.file;
+        fit_outline(hd, a);
+        a.hd = std::move(hd);
+        a.state = State::ready;
+    }
+
+    if (p == no_pic)
+    {
+        gfx3d::destroy(canvas);
         return nullptr;
     }
 
-    EnterCriticalSection(&g_cs);
-    found = by_hash(hs, pw, ph, false, &slot);
-
-    if (found < 0 && page && slot && (found = slot_new(size_t(pw) * ph * 2 + size_t(hw) * hh * 4)) >= 0)
-    {
-        fit_outline(hd, static_cast<int>(hw), static_cast<int>(hh), page, pw, ph);
-        Picture& a = g_pic[found];
-
-        a.hash = hs;
-        a.w = pw;
-        a.h = ph;
-        a.orig = page;
-        a.hd = hd;
-        a.hd_w = static_cast<int>(hw);
-        a.hd_h = static_cast<int>(hh);
-        a.state = decoded;
-        *slot = found + 1;
-        slot_taken(found);
-        page = nullptr;
-        hd = nullptr;
-    }
-
-    if (found >= 0)
-    {
-        std::memcpy(dst, g_pic[found].orig, size_t(pw) * ph * 2);
-        paper_set(canvas, static_cast<Pic>(found));
-    }
-
-    LeaveCriticalSection(&g_cs);
-    std::free(page);
-    std::free(hd);
-
-    if (found < 0)
-    {
-        destroy(canvas);
-        return nullptr;
-    }
-
+    std::ranges::copy(g_pic[p].px, canvas_px(canvas));
+    hold(canvas, p);
     return canvas;
 }
 
@@ -884,35 +573,23 @@ int __cdecl create_xbmp(void* data, BYTE** paper)
 {
     int r = g_create_xbmp(data, paper);
 
-    if (!r || !paper || !*paper || !(g_poqhd.menu || poqhd_menus_creating_dialog()))
+    if (!r || !paper || !*paper || !(menus::shown() || menus::creating_dialog()))
         return r;
 
-    BYTE* p = *paper;
-    int w = gfx3d::width(p), h = gfx3d::height(p);
+    Size size = paper_size(*paper, 2048);
+    std::vector<u16> px = size.w ? pixels_of(*paper, size.w, size.h) : std::vector<u16>();
 
-    if (w <= 0 || h <= 0 || w > 2048 || h > 2048 || p[gfx3d::bpp] != 16)
+    if (px.empty())
         return r;
 
-    u16* px = pixels_of(p, w, h);
-
-    if (!px)
-        return r;
-
-    if (BYTE* page = page_background(px, w, h))
+    if (BYTE* page = page_background(hash_of(px, size.w, size.h)))
     {
-        destroy(p);
+        gfx3d::destroy(*paper);
         *paper = page;
-        std::free(px);
         return r;
     }
 
-    EnterCriticalSection(&g_cs);
-    Pic pic = make(px, w, h);
-
-    if (pic != no_pic)
-        paper_set(p, pic);
-
-    LeaveCriticalSection(&g_cs);
+    make(*paper, std::move(px), size.w, size.h);
     return r;
 }
 
@@ -922,19 +599,21 @@ int __cdecl create_xbmp(void* data, BYTE** paper)
 
 void init()
 {
-    InitializeCriticalSection(&g_cs);
-    std::snprintf(g_dir, sizeof(g_dir), "%sPoqHD\\hdart", g_config.game_path);
-
-    if (g_poqhd.hdart)
+    if (g_config.hdart)
     {
-        avail_scan();
-        paks_open();
+        auto dir = g_config.game / L"PoqHD" / L"hdart";
+
+        find_files(dir);
+        open_packs(dir);
+        log_line("draw: {} redrawn pictures and {} dialogs in files", g_files.size(), g_pages.size());
     }
 
+    for (int i = 0; i < loaders; i++)
+        std::thread(loader).detach();
+
     /* its own canvases (a picture's pixels, a page's background) are not the game's: not followed */
-    g_create_sbmp = reinterpret_cast<CreateSbmp>(gfx3d::original("?CreateSbmp@@YAPAVSBMP@@HH@Z"));
-    gfx3d::take("?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z", create_xbmp, &g_create_xbmp);
-    poqhd_log("draw: %d redrawn pictures in files, %d in packs\n", g_avail_n, g_pak_n);
+    g_create_sbmp = gfx3d::original<CreateSbmp>("?CreateSbmp@@YAPAVSBMP@@HH@Z");
+    g_create_xbmp = gfx3d::take("?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z", create_xbmp);
 }
 
 Picture* get(Pic p)
@@ -942,86 +621,52 @@ Picture* get(Pic p)
     return p < g_n ? &g_pic[p] : nullptr;
 }
 
-int count()
+bool own_outline(const Picture& p)
 {
-    return g_n - g_free_n;
+    return p.pack && p.pack->own_outline;
 }
 
-DWORD hash(const u16* px, int w, int h)
+u32 hash_of(std::span<const u16> px, int w, int h)
 {
-    u32 hs = 2166136261u;
-    auto* p = reinterpret_cast<const u8*>(px);
+    /* FNV-1a, its offset and prime: the packs are made with it (hdart/) */
+    constexpr u32 prime = 16777619;
+    u32 hash = 2166136261;
 
-    for (int i = 0; i < w * h * 2; i++)
-        hs = (hs ^ p[i]) * 16777619u;
+    for (std::byte b : std::as_bytes(px))
+        hash = (hash ^ std::to_integer<u32>(b)) * prime;
 
-    hs = (hs ^ static_cast<u32>(w)) * 16777619u;
-    return (hs ^ static_cast<u32>(h)) * 16777619u;
+    hash = (hash ^ static_cast<u32>(w)) * prime;
+    return (hash ^ static_cast<u32>(h)) * prime;
 }
 
-u16* pixels_of(BYTE* paper, int w, int h)
+std::vector<u16> pixels_of(BYTE* paper, int w, int h)
 {
-    BYTE* canvas = g_create_sbmp ? g_create_sbmp(w, h) : nullptr;
+    Canvas canvas(w, h);
+    u16* px = canvas.px();
 
-    if (!canvas)
-        return nullptr;
+    if (!px)
+        return {};
 
-    auto* px = *reinterpret_cast<u16**>(canvas + gfx3d::pixels);
-    auto* copy = static_cast<u16*>(std::malloc(size_t(w) * h * 2));
+    size_t n = static_cast<size_t>(w) * h;
 
-    if (px && copy)
-    {
-        for (int i = 0; i < w * h; i++)
-            px[i] = key565;
-
-        gfx3d::Own own;
-        reinterpret_cast<PaintShort>((*reinterpret_cast<void***>(paper))[0x10 / 4])(paper, canvas, 0, 0, 0, nullptr);
-        std::memcpy(copy, px, size_t(w) * h * 2);
-    }
-    else
-    {
-        std::free(copy);
-        copy = nullptr;
-    }
-
-    destroy(canvas);
-    return copy;
-}
-
-Pic known(BYTE* paper)
-{
-    EnterCriticalSection(&g_cs);
-    Paper* s = paper_find(paper);
-    Pic p = s ? s->pic : no_pic;
-    LeaveCriticalSection(&g_cs);
-    return p;
+    std::fill_n(px, n, key565);
+    paint(paper, canvas, 0, 0, 0);
+    return { px, px + n };
 }
 
 Pic of_paper(BYTE* paper)
 {
-    Pic p = known(paper);
+    {
+        std::scoped_lock lock(g_lock);
 
-    if (p != no_pic || IsBadReadPtr(paper, 0x44))
-        return p;
+        if (auto held = g_papers.find(paper); held != g_papers.end())
+            return held->second;
+    }
 
-    int w = gfx3d::width(paper), h = gfx3d::height(paper);
+    Size size = paper_size(paper, 4096);
+    std::vector<u16> px = size.w ? pixels_of(paper, size.w, size.h) : std::vector<u16>();
 
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || paper[gfx3d::bpp] != 16)
-        return no_pic;
-
-    u16* px = pixels_of(paper, w, h);
-
-    if (!px)
-        return no_pic;
-
-    EnterCriticalSection(&g_cs);
-    p = make(px, w, h);
-
-    if (p != no_pic)
-        paper_set(paper, p);
-
-    LeaveCriticalSection(&g_cs);
-    return p;
+    return px.empty() ? no_pic : make(paper, std::move(px), size.w, size.h);
 }
 
 /*
@@ -1034,259 +679,165 @@ Pic of_paper(BYTE* paper)
  */
 Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh)
 {
-    Picture* a = get(base);
+    const Picture* a = get(base);
 
-    if (!a || vw <= 0 || vh <= 0 || cx < 0 || cy < 0 || cx + vw > a->w || cy + vh > a->h || !g_create_sbmp)
+    if (!a || vw <= 0 || vh <= 0 || cx < 0 || cy < 0 || cx + vw > a->w || cy + vh > a->h)
         return no_pic;
 
-    int w = a->w, h = a->h;
-    BYTE* black = g_create_sbmp(vw, vh);
-    BYTE* white = g_create_sbmp(vw, vh);
-    auto* levels = static_cast<u8*>(std::calloc(size_t(w) * h, 1));
-    bool ok = black && white && levels && *reinterpret_cast<u16**>(black + gfx3d::pixels) &&
-        *reinterpret_cast<u16**>(white + gfx3d::pixels);
+    Canvas black(vw, vh), white(vw, vh);
 
-    if (ok)
-    {
-        auto* pb = *reinterpret_cast<u16**>(black + gfx3d::pixels);
-        auto* pw = *reinterpret_cast<u16**>(white + gfx3d::pixels);
-        auto paint = reinterpret_cast<PaintShort>((*reinterpret_cast<void***>(paper))[0x10 / 4]);
+    if (!black.px() || !white.px())
+        return no_pic;
 
-        std::memset(pb, 0, size_t(vw) * vh * 2);
-        std::memset(pw, 0xFF, size_t(vw) * vh * 2);
+    size_t n = static_cast<size_t>(vw) * vh;
+
+    std::fill_n(black.px(), n, 0);
+    std::fill_n(white.px(), n, 0xFFFF);
+    paint(paper, black, -cx, -cy, 0x100);
+    paint(paper, white, -cx, -cy, 0x100);
+
+    std::vector<u8> alpha(a->px.size());
+
+    for (int y = 0; y < vh; y++)
+        for (int x = 0; x < vw; x++)
         {
-            gfx3d::Own own;
-            paint(paper, black, -cx, -cy, 0x100, nullptr);
-            paint(paper, white, -cx, -cy, 0x100, nullptr);
-        }
+            u16 b = black.px()[y * vw + x], w = white.px()[y * vw + x];
+            size_t i = static_cast<size_t>(y + cy) * a->w + x + cx;
 
-        for (int j = 0; j < vh && ok; j++)
-        {
-            for (int i = 0; i < vw && ok; i++)
+            if (a->px[i] == key565)
             {
-                u16 b = pb[j * vw + i], wh = pw[j * vw + i];
-                u16 s = a->orig[(j + cy) * w + i + cx];
-                int n;
+                if (b != 0 || w != 0xFFFF)
+                    return no_pic;
 
-                if (s == key565)
-                    n = b == 0 && wh == 0xFFFF ? 0 : -1;
-                else
-                {
-                    int dg = static_cast<int>((wh >> 5) & 63) - static_cast<int>((b >> 5) & 63);
-                    n = dg < 0 ? -1 : 256 - (dg * 256 + 31) / 63;
-                    n = n > 255 ? 255 : n < 0 ? 0 : n;
-                }
-
-                ok = n >= 0;
-                levels[(j + cy) * w + i + cx] = static_cast<u8>(n);
+                continue;
             }
+
+            int through = (w >> 5 & 63) - (b >> 5 & 63);
+
+            if (through < 0)
+                return no_pic;
+
+            alpha[i] = static_cast<u8>(std::clamp(256 - (through * 256 + 31) / 63, 0, 255));
         }
-    }
 
-    if (black)
-        destroy(black);
+    Key key = { a->hash, a->w, a->h };
 
-    if (white)
-        destroy(white);
+    for (u8 v : alpha)
+        key.hash = (key.hash ^ v) * 16777619u;
 
-    if (!ok)
-    {
-        std::free(levels);
-        return no_pic;
-    }
+    key.hash ^= 0xA1FA;     /* not the hash of a picture without alpha */
 
-    u32 hs = a->hash;
+    std::scoped_lock lock(g_lock);
+    Pic p = find(key);
 
-    for (int i = 0; i < w * h; i++)
-        hs = (hs ^ levels[i]) * 16777619u;
-
-    hs ^= 0xA1FA;
-
-    EnterCriticalSection(&g_cs);
-    int* slot;
-    int found = by_hash(hs, w, h, true, &slot);
-    u16* copy = found < 0 && slot ? static_cast<u16*>(std::malloc(size_t(w) * h * 2)) : nullptr;
-
-    if (copy && (found = slot_new(size_t(w) * h * 3)) >= 0)
-    {
-        Picture& b = g_pic[found];
-
-        std::memcpy(copy, a->orig, size_t(w) * h * 2);
-        b.hash = hs;
-        b.w = w;
-        b.h = h;
-        b.orig = copy;
-        b.alpha = levels;
-        b.state = orig;
-        *slot = found + 1;
-        slot_taken(found);
-        copy = nullptr;
-        levels = nullptr;
-    }
-
-    LeaveCriticalSection(&g_cs);
-    std::free(copy);
-    std::free(levels);
-    return found >= 0 ? static_cast<Pic>(found) : no_pic;
+    return p != no_pic ? p : add(key, a->px, std::move(alpha));
 }
 
 void forget(BYTE* paper)
 {
-    EnterCriticalSection(&g_cs);
-    paper_remove(paper);
-    LeaveCriticalSection(&g_cs);
+    std::scoped_lock lock(g_lock);
+
+    let_go(paper);
 }
 
-void drawn(Pic p)
+void drawn(Pic i)
 {
-    if (p >= g_n)
+    Picture* p = get(i);
+
+    if (!p)
         return;
 
-    g_pic[p].used = g_tick;
-    InterlockedExchange(&g_pic[p].last, static_cast<LONG>(seq_now()));
-
-    if (g_pic[p].state == stream)
-        ask(p);
+    p->used = g_tick;
+    p->last = seq_now();
+    ask(i);
 }
 
-void hd_ready_wait(Picture* a, LONG s)
+bool hd_ready(Pic i)
 {
-    WaitOnAddress(&a->state, &s, sizeof(s), INFINITE);
-}
-
-bool hd_ready(Pic p)
-{
-    Picture* a = get(p);
+    Picture* p = get(i);
 
     for (;;)
     {
-        LONG s = a ? a->state : static_cast<LONG>(orig);
+        State s = p ? p->state.load() : State::none;
 
         switch (s)
         {
-        case decoded:
-            return a->hd != nullptr;
-
-        case stream:
-        case queued:
-        case uploaded:
-            if (!a->pak)
-                return false;
-
-            if (InterlockedCompareExchange(&a->state, loading, s) == s)
-                pak_load(*a);
-
-            break;
-
-        case loading:
-            hd_ready_wait(a, s);
-            break;
-
-        default:
+        case State::none:
             return false;
+
+        case State::ready:
+            return true;
+
+        case State::loading:
+            p->state.wait(s);
+            break;
+
+        case State::unread:
+        case State::queued:
+        case State::uploaded:
+            if (take_state(*p, s, State::loading))
+                load(*p);
+
+            break;
         }
     }
 }
 
-void hd_uploaded(Pic p)
+void hd_uploaded(Pic i)
 {
-    Picture* a = get(p);
-
-    if (a && a->pak && a->state == decoded)
-    {
-        std::free(a->hd);
-        a->hd = nullptr;
-        InterlockedExchange(&a->state, uploaded);
-    }
+    g_pic[i].hd = {};
+    g_pic[i].state = State::uploaded;
 }
 
-void hd_unusable(Pic p)
+void hd_unusable(Pic i)
 {
-    Picture* a = get(p);
-
-    if (a && a->state == decoded && InterlockedCompareExchange(&a->state, failed, decoded) == decoded)
-    {
-        std::free(a->hd);
-        a->hd = nullptr;
-    }
+    g_pic[i].hd = {};
+    g_pic[i].state = State::none;
 }
 
-void hd_gone(Pic p, u16 gen)
+void hd_gone(Pic i, u16 gen)
 {
-    Picture* a = get(p);
-
-    if (a && a->gen == gen)
-        InterlockedCompareExchange(&a->state, stream, uploaded);
+    if (g_pic[i].gen == gen)
+        take_state(g_pic[i], State::uploaded, State::unread);
 }
+
 void collect()
 {
-    LONG tick = ++g_tick;
+    g_tick++;
 
-    if (tick % 64)
+    if (g_tick % 64)
         return;
 
-    EnterCriticalSection(&g_cs);
+    std::scoped_lock lock(g_lock);
 
-    bool full = (g_n - g_free_n >= max_pictures * 3 / 4 && g_free_n < max_pictures / 8) || g_bytes > max_bytes / 4 * 3;
-
-    if (!full)
-    {
-        LeaveCriticalSection(&g_cs);
+    if (g_by_key.size() < max_pictures * 3 / 4 && g_bytes < max_bytes / 4 * 3)
         return;
-    }
 
     u32 done = seq_done();
-    int n = 0;
 
-    for (int i = 0; i < g_n; i++)
-    {
-        Picture& a = g_pic[i];
+    /*
+     * One being read is let go another time; the loaders let go of one let go
+     * while asked for. One drawn by an operation done after its chunk (a
+     * routed one, at the frame's end) was drawn this frame: never as old as
+     * age.
+     */
+    size_t gone = std::erase_if(g_by_key, [&](const auto& item) {
+        Pic i = item.second;
+        Picture& p = g_pic[i];
+        State s = p.state;
 
-        LONG s = a.state;
+        if (g_holders[i] || s == State::loading || g_tick - p.used < age || p.last > done || !take_state(p, s, State::none))
+            return false;
 
-        /*
-         * One being read is let go another time; the loaders let go of one let
-         * go while asked for. One drawn by an operation done after its chunk (a
-         * routed one, at the frame's end) was drawn this frame: never as old as
-         * age.
-         */
-        if (!a.orig || g_holders[i] || s == loading || tick - a.used < age || static_cast<u32>(a.last) > done ||
-            InterlockedCompareExchange(&a.state, failed, s) != s)
-            continue;
+        g_bytes -= bytes_of(p);
+        p.px = {};
+        p.alpha = {};
+        p.hd = {};
+        g_free.push_back(i);
+        return true;
+    });
 
-        std::free(a.orig);
-        std::free(a.alpha);
-        std::free(a.hd);
-        g_bytes -= a.bytes;
-        a.orig = nullptr;
-        a.alpha = nullptr;
-        a.hd = nullptr;
-        g_free[g_free_n++] = i;
-        n++;
-    }
-
-    /* the pictures by their pixels: those let go out */
-    static int old[hash_slots];
-
-    std::memcpy(old, g_by_hash, sizeof(old));
-    std::memset(g_by_hash, 0, sizeof(g_by_hash));
-
-    for (int e : old)
-    {
-        if (!e || !g_pic[e - 1].orig)
-            continue;
-
-        u32 s = g_pic[e - 1].hash * 2654435761u >> 17;
-        int k = 0;
-
-        while (g_by_hash[(s + k) & (hash_slots - 1)])
-            k++;
-
-        g_by_hash[(s + k) & (hash_slots - 1)] = e;
-    }
-
-    LeaveCriticalSection(&g_cs);
-    poqhd_log("draw: %d pictures let go, %d kept (%d MB)\n", n, count(), static_cast<int>(g_bytes >> 20));
+    log_line("draw: {} pictures let go, {} kept ({} MB)", gone, g_by_key.size(), g_bytes >> 20);
 }
 
 void set_scale(int k)
@@ -1296,147 +847,42 @@ void set_scale(int k)
 
 void set_max_texture(int n)
 {
-    g_max_tex = n;
+    g_max_texture = n;
 }
 
-int pak_scale(const Picture& a)
+int pack_scale(const Picture& p)
 {
-    int s = std::min<int>(g_scale, std::max<int>(a.pak_native, 1));
-
-    return std::clamp(g_max_tex / std::max({ a.w, a.h, 1 }), 1, s);
+    return p.pack ? std::clamp(g_max_texture / std::max(p.w, p.h), 1, std::min<int>(g_scale, p.native)) : 0;
 }
 
-}
-
-using namespace draw;
-using namespace draw::pictures;
-
-/* a picture's pixels as Gfx3D paints it on the key colour (malloc), NULL: none; and their hash: the redrawn pictures' names */
-extern "C" WORD* poqhd_picture_pixels(BYTE* paper, int w, int h)
+void redrawn_file(u32 hash, std::filesystem::path png)
 {
-    return draw::pictures::pixels_of(paper, w, h);
-}
-
-extern "C" DWORD poqhd_picture_hash(const WORD* px, int w, int h)
-{
-    return draw::pictures::hash(px, w, h);
-}
-
-extern "C" void poqhd_hdart_redrawn_file(DWORD hs, const char* png)
-{
-    if (!png || std::strlen(png) >= MAX_PATH)
-        return;
-
-    EnterCriticalSection(&g_cs);
-    OwnFile* f = const_cast<OwnFile*>(file_find(hs));
-
-    if (!f)
-        f = &g_files[g_files_n++ % max_files];
-
-    f->hash = hs;
-    std::strcpy(f->path, png);
+    std::scoped_lock lock(g_lock);
 
     /* the picture there is already gets it too */
-    u32 s = hs * 2654435761u >> 17;
-
-    for (int i = 0; i < hash_slots; i++)
-    {
-        int e = g_by_hash[(s + i) & (hash_slots - 1)];
-
-        if (!e)
-            break;
-
-        Picture& a = g_pic[e - 1];
-
-        if (a.hash == hs && a.state == orig && !a.pak)
+    for (auto& [key, i] : g_by_key)
+        if (key.hash == hash && g_pic[i].state == State::none)
         {
-            a.state = loading;
-            load_start(a);
+            g_pic[i].file = png;
+            g_pic[i].state = State::unread;
+            ask(i);
         }
-    }
 
-    LeaveCriticalSection(&g_cs);
+    g_files[hash] = std::move(png);
 }
 
-extern "C" DWORD poqhd_hdart_xbm_hash(void* data)
+u32 hash_of_xbm(void* data)
 {
-    BYTE* p = nullptr;
+    BYTE* paper = nullptr;
 
-    if (!g_create_xbmp || !data || !g_create_xbmp(data, &p) || !p)
+    if (!data || !g_create_xbmp(data, &paper) || !paper)
         return 0;
 
-    int w = gfx3d::width(p), h = gfx3d::height(p);
-    u16* px = w > 0 && h > 0 && w <= 2048 && h <= 2048 && p[gfx3d::bpp] == 16 ? pixels_of(p, w, h) : nullptr;
-    DWORD hs = px ? draw::pictures::hash(px, w, h) : 0;
+    Size size = paper_size(paper, 2048);
+    std::vector<u16> px = size.w ? pixels_of(paper, size.w, size.h) : std::vector<u16>();
 
-    std::free(px);
-    destroy(p);
-    return hs;
+    gfx3d::destroy(paper);
+    return px.empty() ? 0 : hash_of(px, size.w, size.h);
 }
 
-/*
- * RGBA (straight) reduced from sw x sh to dw x dh, each pixel the average of
- * the area it covers, its colour weighted by alpha (a see-through pixel's
- * colour does not show at the edges). Row by row.
- */
-extern "C" BYTE* poqhd_rgba_reduce(const BYTE* src, int sw, int sh, int dw, int dh)
-{
-    auto* acc = static_cast<float*>(std::malloc(size_t(dw) * 8 * sizeof(float)));
-    auto* out = static_cast<BYTE*>(std::malloc(size_t(dw) * dh * 4));
-
-    if (!acc || !out)
-    {
-        std::free(acc);
-        std::free(out);
-        return nullptr;
-    }
-
-    float fx = static_cast<float>(sw) / dw, fy = static_cast<float>(sh) / dh;
-
-    for (int y = 0; y < dh; y++)
-    {
-        float ya = y * fy, yb = ya + fy;
-
-        std::memset(acc, 0, size_t(dw) * 8 * sizeof(float));
-
-        for (int j = static_cast<int>(ya); j < sh && j < yb; j++)
-        {
-            float wy = std::fmin(yb, j + 1.0f) - std::fmax(ya, static_cast<float>(j));
-            const BYTE* row = src + size_t(j) * sw * 4;
-
-            for (int x = 0; x < dw; x++)
-            {
-                float xa = x * fx, xb = xa + fx;
-                float* q = acc + x * 8;
-
-                for (int i = static_cast<int>(xa); i < sw && i < xb; i++)
-                {
-                    const BYTE* p = row + i * 4;
-                    float w = (std::fmin(xb, i + 1.0f) - std::fmax(xa, static_cast<float>(i))) * wy, wa = w * p[3];
-
-                    for (int c = 0; c < 3; c++)
-                    {
-                        q[c] += p[c] * wa;
-                        q[4 + c] += p[c] * w;
-                    }
-
-                    q[3] += wa;
-                }
-            }
-        }
-
-        for (int x = 0; x < dw; x++)
-        {
-            const float* q = acc + x * 8;
-            BYTE* o = out + (size_t(y) * dw + x) * 4;
-
-            for (int c = 0; c < 3; c++)
-                o[c] = static_cast<BYTE>(std::fmin(255.0f, (q[3] > 0.0f ? q[c] / q[3] : q[4 + c] / (fx * fy)) + 0.5f));
-
-            o[3] = static_cast<BYTE>(std::fmin(255.0f, q[3] / (fx * fy) + 0.5f));
-        }
-    }
-
-    std::free(acc);
-    return out;
 }

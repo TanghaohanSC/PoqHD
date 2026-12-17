@@ -1,17 +1,16 @@
-/*
- * PoqHD sound: streams and tracks (streaming.hpp), and the videos' sound.
- */
-#include "streaming.hpp"
-#include "poqhd.h"
-#include "poqhd_com.h"
-#include "sound.h"
+#include "sound/streaming.hpp"
+
+#include "base/config.hpp"
+#include "base/log.hpp"
+#include "base/text.hpp"
+#include "sound/sound.hpp"
 
 #include <algorithm>
 
 namespace sound
 {
 
-Tracks& g_tracks = poqhd_static<Tracks>();
+Tracks g_tracks;
 
 /* ---- Stream ---- */
 
@@ -131,16 +130,18 @@ int64_t Stream::played()
 
 /* ---- Track ---- */
 
-bool Track::play(const char* path)
+bool Track::play(const std::filesystem::path& file)
 {
+    const std::string path = utf8(file.native());
+
     stop();
 
     if (!on())
         return false;
 
-    if (!drwav_init_file(&wav_, path, nullptr))
+    if (!drwav_init_file_w(&wav_, file.c_str(), nullptr))
     {
-        poqhd_log("sound: %s not played\n", path);
+        log_line("sound: {} not played", path);
         return false;
     }
 
@@ -154,7 +155,7 @@ bool Track::play(const char* path)
 
     at_end_ = false;
     seconds_ = static_cast<int>(wav_.totalPCMFrameCount / wav_.sampleRate);
-    poqhd_log("sound: playing %s (%d s)\n", path, seconds_);
+    log_line("sound: playing {} ({} s)", path, seconds_);
     wake();
     return true;
 }
@@ -207,7 +208,7 @@ bool Track::feed(bool loop)
 
 bool feed_tracks()
 {
-    const bool music = g_tracks.music.feed(g_poqhd.music_loop);
+    const bool music = g_tracks.music.feed(g_config.music_loop);
     const bool voice = g_tracks.voice.feed(false);
 
     return music || voice;
@@ -219,66 +220,53 @@ void stop_tracks()
     g_tracks.voice.stop();
 }
 
+/* ---- VideoSound (sound.hpp) ---- */
+
+VideoSound::VideoSound(int rate, unsigned channels) : out(std::make_unique<Stream>()), channels(channels)
+{
+    Guard guard(g_lock);
+
+    if (!out->open(rate))
+        out.reset();
 }
 
-/* ---- the videos' sound (sound.h) ---- */
-
-struct SoundStream
+VideoSound::~VideoSound()
 {
-    sound::Stream out;
-    unsigned channels;
-};
+    Guard guard(g_lock);
 
-extern "C"
-{
-
-SoundStream* sound_stream_open(int rate, int channels)
-{
-    sound::Guard guard(sound::g_lock);
-    auto* s = new SoundStream{ .channels = static_cast<unsigned>(channels) };
-
-    if (s->out.open(rate))
-        return s;
-
-    delete s;
-    return nullptr;
+    if (out)
+        out->close();
 }
 
-BOOL sound_stream_room(SoundStream* s)
+VideoSound::operator bool() const
 {
-    sound::Guard guard(sound::g_lock);
-    return s->out.room();
+    return out != nullptr;
 }
 
-void sound_stream_write(SoundStream* s, const void* pcm, int bytes)
+bool VideoSound::room()
 {
-    const auto samples = sound::to_stereo({ static_cast<const int16_t*>(pcm), bytes / sizeof(int16_t) }, s->channels);
-    sound::Guard guard(sound::g_lock);
-
-    s->out.write(samples);
+    Guard guard(g_lock);
+    return out->room();
 }
 
-LONGLONG sound_stream_played(SoundStream* s)
+void VideoSound::write(std::span<const int16_t> samples)
 {
-    sound::Guard guard(sound::g_lock);
-    return s->out.played();
+    const auto stereo = to_stereo(samples, channels);
+    Guard guard(g_lock);
+
+    out->write(stereo);
 }
 
-BOOL sound_stream_busy(SoundStream* s)
+int64_t VideoSound::played()
 {
-    sound::Guard guard(sound::g_lock);
-    return sound::heard() && s->out.playing();
+    Guard guard(g_lock);
+    return out->played();
 }
 
-void sound_stream_close(SoundStream* s)
+bool VideoSound::busy()
 {
-    if (!s)
-        return;
-
-    sound::Guard guard(sound::g_lock);
-
-    s->out.close();
-    delete s;
+    Guard guard(g_lock);
+    return heard() && out->playing();
 }
 
 }

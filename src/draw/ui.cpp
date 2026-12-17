@@ -20,14 +20,23 @@
  * window is mapped back into the window's own rectangle before the game reads
  * it. Full-screen windows are not routed.
  */
-#include "follow.hpp"
-#include "draw.hpp"
-#include "gfx3d.hpp"
+#include "draw/draw.hpp"
+#include "draw/follow.hpp"
+#include "draw/gfx3d.hpp"
+
+#include "base/config.hpp"
+#include "base/log.hpp"
+#include "base/patch.hpp"
+#include "game/menus.hpp"
+#include "game/resolution.hpp"
+#include "window/window.hpp"
 
 #include <algorithm>
-#include <cstring>
-
-#define TC __attribute__((thiscall))
+#include <array>
+#include <mutex>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace draw::ui
 {
@@ -35,309 +44,266 @@ namespace draw::ui
 namespace
 {
 
-/* POQ.exe build 8087562 */
-constexpr DWORD rva_mgr_instance = 0x555B5C;        /* CUIWinManager* */
-constexpr DWORD rva_mgr_paint = 0x1855A0;           /* CUIWinManager::Paint(device, pass), ret 8 */
-constexpr DWORD rva_device_paint_slot = 0x1FF670;   /* CGfxRenderDevice vtable + 28h: Paint(dst, x, y, w, h, sx, sy, flags, clip) */
-constexpr DWORD rva_device_paint_thunk = 0x7E41;
-constexpr DWORD rva_tips_paint_slot = 0x2006A4;     /* CToolTipManager vtable + 0Ch: Paint(device, pass), ret 8 */
-constexpr DWORD rva_tips_paint_thunk = 0x4831;
-constexpr DWORD rva_dlg_isshow = 0x7072;
-constexpr DWORD rva_dlg_style = 0x2E00;
-constexpr DWORD rva_xmouse_thunk = 0x65EB;          /* XMOUSE::Paint(DBUF* dst), ret 4 */
-constexpr DWORD rva_xmouse = 0xA05E0;
-constexpr DWORD rva_invalidate_thunk = 0x4381;     /* CUIObject::Invalidate(const GRECT*, BOOL), ret 8 */
-constexpr DWORD rva_invalidate = 0x181590;
+/* POQ.exe (build 8087562) */
+constexpr DWORD manager_at = 0x555B5C;              /* CUIWinManager* */
+constexpr DWORD manager_paint = 0x1855A0;           /* CUIWinManager::Paint(device, pass) */
+constexpr DWORD device_paint_slot = 0x1FF670;       /* CGfxRenderDevice vtable + 28h */
+constexpr DWORD device_paint_thunk = 0x7E41;
+constexpr DWORD tips_paint_slot = 0x2006A4;         /* CToolTipManager vtable + 0Ch: Paint(device, pass) */
+constexpr DWORD tips_paint_thunk = 0x4831;
+constexpr DWORD dialog_is_shown = 0x7072;
+constexpr DWORD dialog_style = 0x2E00;
+constexpr DWORD cursor_thunk = 0x65EB;              /* XMOUSE::Paint(dst) */
+constexpr DWORD cursor_target = 0xA05E0;
+constexpr DWORD invalidate_thunk = 0x4381;          /* CUIObject::Invalidate(const GRECT*, BOOL) */
+constexpr DWORD invalidate_target = 0x181590;
 
 /* the windows' Paint(device, pass) (vtable + D8h): CDialogBox's, and the two that override it */
 constexpr struct
 {
     DWORD thunk, target;
-} dlg_paint_at[] = {
+} window_paint_at[] = {
     { 0x426E, 0x189F00 },   /* CDialogBox */
     { 0x8611, 0x165A40 },   /* CChooseDialog: its background darkened first */
     { 0x40CA, 0x103840 },   /* CTalkDialog */
 };
 
+/* CUIWinManager: the windows' list, of nodes: +0 next, +8 the window */
+constexpr int manager_list = 0x1C;
+
 /* CDialogBox */
-constexpr int dlg_x = 0x114, dlg_y = 0x118, dlg_w = 0x11C, dlg_h = 0x120;
-constexpr int dlg_shown = 0x170;
-constexpr int dlg_rest_x = 0x174, dlg_rest_y = 0x178;   /* where it rests (it slides in from there) */
-constexpr int dlg_device = 0x18C;
-constexpr int dev_dbuf = 0x04;                          /* CGfxRenderDevice: its DBUF */
+constexpr int dialog_x = 0x114, dialog_y = 0x118, dialog_w = 0x11C, dialog_h = 0x120;
+constexpr int dialog_open = 0x170;
+constexpr int dialog_rest_x = 0x174, dialog_rest_y = 0x178;     /* where it rests (it slides in from there) */
+constexpr int dialog_device = 0x18C;
+constexpr int device_dbuf = 0x04;       /* CGfxRenderDevice: its DBUF */
+constexpr int style_bare = 0x200;       /* it has no buffer of its own to show */
 
-/* CToolTipManager: its tooltips (a list: +0 next, +8 the tooltip); a tooltip's Paint(device, pass) at vtable + D4h */
+/* CToolTipManager: its tooltips, a list as the windows', its first node here */
 constexpr int tips_list = 0x20;
-constexpr int tips_device = 0x18;     /* its scratch (screen size): what is under a tooltip darkened in it */
-constexpr int tip_paint = 0xD4;
+constexpr int tips_device = 0x18;       /* its scratch (screen size): what is under a tooltip darkened in it */
+constexpr int tip_paint = 0xD4 / 4;     /* a tooltip's Paint(device, pass), its slot */
 
-constexpr int max_windows = 32;
-constexpr int max_scratch = 8;
-constexpr Route route_drop = 255;   /* never in a frame's list: not drawn */
-constexpr int hover_near = 48;      /* how near the mapped mouse a tooltip is the hover's */
+constexpr Route route_drop = 255;       /* never in a frame's list: not drawn */
+constexpr int hover_near = 48;          /* how near the mapped mouse a tooltip is the hover's */
 
-using MgrPaint = int(TC*)(BYTE* self, BYTE* dev, int pass);
-using DevPaint = int(TC*)(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip);
-using TipPaint = int(TC*)(BYTE* self, BYTE* dev, int pass);
-using XmousePaint = int(TC*)(BYTE* self, BYTE* dst);
-using DlgGet = int(TC*)(BYTE* self);
-using Invalidate = void(TC*)(BYTE* self, const void* rect, BOOL parent);
+using Paint = int __thiscall(BYTE* self, BYTE* device, int pass);
+using DevicePaint = int __thiscall(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip);
+using CursorPaint = int __thiscall(BYTE* self, BYTE* dst);
+using DialogGet = int __thiscall(BYTE* self);
+using Invalidate = void __thiscall(BYTE* self, const void* rect, BOOL parent);
 
-BYTE* g_base;
 bool g_on;
-MgrPaint g_mgr_paint;
-DevPaint g_device_paint;
-TipPaint g_tips_paint;
-XmousePaint g_xmouse_paint;
-MgrPaint g_dlg_paint[3];
-DlgGet g_isshow, g_style;
-Invalidate g_invalidate;
+Paint* g_manager_paint;
+Paint* g_tips_paint;
+Paint* g_window_paint[std::size(window_paint_at)];
+DevicePaint* g_device_paint;
+CursorPaint* g_cursor_paint;
+Invalidate* g_invalidate;
 
-/* where a piece of UI is shown: p -> p x k + o */
-struct Place
+/* where a piece of UI is shown: p -> p x k + (ox, oy) */
+struct Shown
 {
-    float k = 1, ox = 0, oy = 0;
+    float k, ox, oy;
 };
 
 struct Window
 {
-    BYTE* dlg;
+    BYTE* dialog;
     Route route;
-    int x, y, w, h;
-    Place at;
+    Place place;
+    Shown shown;
+};
+
+struct Scratch
+{
+    BYTE* device;
+    Buf buf;
 };
 
 /* the frame being painted (game thread) */
 struct Frame
 {
-    Window win[max_windows];
-    int n;
-    Buf screen;                 /* the screen's GPU buffer */
-    BYTE* screen_dev;
-    bool in_mgr;
-    int cur = -1;               /* the window being painted */
-
-    struct
-    {
-        BYTE* dev;
-        Buf buf;
-    } scratch[max_scratch];
-    int scratch_n;
-
-    Layer over[max_layers];
-    int over_n;
-    int next_route = 1;
+    std::vector<Window> windows;        /* bottom first */
+    const Window* painted;              /* the one being painted */
+    BYTE* screen_device;
+    Buf screen;                         /* the screen's GPU buffer */
+    bool in_manager;
+    std::vector<Scratch> scratch;       /* of the window being painted */
+    std::vector<Layer> layers;
+    int routes = 1;                     /* the next free */
 };
 
-Frame g_f;
+Frame g_frame;
 
-/* for the mouse (any thread) */
-SRWLOCK g_lock = SRWLOCK_INIT;
-Window g_hit[max_windows];
-int g_hit_n;
-
-struct
+/* the mouse: what it is over, where it is (any thread) */
+struct Hover
 {
-    bool on;                    /* over a scaled window */
-    float rx, ry;               /* where the mouse really is */
-    int mx, my;                 /* where the game is told it is */
-    float k;                    /* the window's scale */
-} g_hover;
+    bool on;                /* over a scaled window */
+    float x, y;             /* where the mouse really is */
+    int game_x, game_y;     /* where the game is told it is */
+    float k;                /* the window's scale */
+};
 
-int screen_w()
-{
-    return static_cast<int>(g_ddraw.width);
-}
+std::mutex g_mouse;         /* over both */
+std::vector<Window> g_hit;  /* the windows as last shown */
+Hover g_hover;
 
-int screen_h()
+Hover hover()
 {
-    return static_cast<int>(g_ddraw.height);
-}
-
-/* the UI windows' scale: in a game the UI size's at the in-game resolution; in the menus (a page) the same at its height */
-float scale_now()
-{
-    return g_poqhd.menu ? poqhd_ui_scale_for(g_poqhd.ui_size, screen_h()) : g_poqhd.ui_scale;
+    std::lock_guard lock(g_mouse);
+    return g_hover;
 }
 
 /* in a game at the in-game resolution, and in the menus */
 bool active()
 {
-    return g_on && scale_now() > 1.0f &&
-        (g_poqhd.menu || (screen_w() == g_poqhd.width && screen_h() == g_poqhd.height));
+    return g_on && scale_now() > 1.0f && (menus::shown() || window::mode() == resolution::in_game().size);
 }
 
+/* 0: all taken */
 Route route_new()
 {
-    return g_f.next_route < route_drop ? static_cast<Route>(g_f.next_route++) : 0;
+    return g_frame.routes < route_drop ? static_cast<Route>(g_frame.routes++) : 0;
 }
 
-void over_add(Route r, Place p)
+void show(Route r, Shown s)
 {
-    if (r && g_f.over_n < max_layers)
-        g_f.over[g_f.over_n++] = { r, {}, p.k, p.ox, p.oy };
+    if (r && g_frame.layers.size() < max_layers)
+        g_frame.layers.push_back({ r, {}, s.k, s.ox, s.oy });
 }
 
 /*
- * A rectangle w x h shown at the UI size: around the screen's edge or
- * centre in each direction, by the third its resting place (rx, ry) is in; as
- * large as fits if larger than the screen; its resting place kept on screen.
- * The transform is fixed by the resting place, so a sliding window moves on.
+ * A rectangle w x h shown at the UI size: around the screen's edge or centre
+ * in each direction, by the third its resting place (x, y) is in; as large as
+ * fits if larger than the screen; its resting place kept on screen. The
+ * transform is fixed by the resting place, so a sliding window moves on.
  */
-Place anchor(int w, int h, int rx, int ry)
+Shown anchored(Place rest)
 {
-    float sw = static_cast<float>(screen_w()), sh = static_cast<float>(screen_h());
-    float cx = rx + w / 2.0f, cy = ry + h / 2.0f;
-    float ax = cx < sw / 3 ? 0 : cx > sw * 2 / 3 ? sw : sw / 2;
-    float ay = cy < sh / 3 ? 0 : cy > sh * 2 / 3 ? sh : sh / 2;
-    float k = scale_now();
+    auto [sw, sh] = window::mode();
+    float k = std::max(1.0f, std::min({ scale_now(), static_cast<float>(sw) / rest.w, static_cast<float>(sh) / rest.h }));
 
-    if (w > 0 && h > 0)
-        k = std::max(1.0f, std::min({ k, sw / w, sh / h }));
+    /* one direction: the offset */
+    auto offset = [k](float at, float length, float screen) {
+        float middle = at + length / 2;
+        float anchor = middle < screen / 3 ? 0 : middle > screen * 2 / 3 ? screen : screen / 2;
+        float o = anchor * (1 - k);
 
-    float px = ax + (rx - ax) * k, py = ay + (ry - ay) * k, dw = w * k, dh = h * k;
-    float shift_x = 0, shift_y = 0;
+        /* within the screen: its end first, then its start */
+        return std::max(std::min(o, screen - (at + length) * k), -at * k);
+    };
 
-    if (px + dw > sw)
-        shift_x = sw - dw - px;
-
-    if (py + dh > sh)
-        shift_y = sh - dh - py;
-
-    if (px + shift_x < 0)
-        shift_x = -px;
-
-    if (py + shift_y < 0)
-        shift_y = -py;
-
-    return { k, ax * (1 - k) + shift_x, ay * (1 - k) + shift_y };
+    return { k, offset(rest.x, rest.w, sw), offset(rest.y, rest.h, sh) };
 }
 
-BYTE* dbuf_of(BYTE* dev)
+BYTE* dbuf_of(BYTE* device)
 {
-    return dev ? *reinterpret_cast<BYTE**>(dev + dev_dbuf) : nullptr;
+    return device ? at<BYTE*>(device, device_dbuf) : nullptr;
 }
 
-/* the top-level windows open (dlg_shown; hidden ones among them) that have a buffer, bottom first */
+/* the top-level windows open (hidden ones among them) that have a buffer, bottom first */
 template <class F>
-void each_window(F f)
+void each_window(F visit)
 {
-    BYTE* mgr = *reinterpret_cast<BYTE**>(g_base + rva_mgr_instance);
-    BYTE* head = mgr ? *reinterpret_cast<BYTE**>(mgr + 0x1C) : nullptr;
+    BYTE* manager = at<BYTE*>(exe, manager_at);
+    BYTE* head = manager ? at<BYTE*>(manager, manager_list) : nullptr;
 
-    for (BYTE* node = head ? *reinterpret_cast<BYTE**>(head) : nullptr; node && node != head; node = *reinterpret_cast<BYTE**>(node))
+    for (BYTE* node = head ? at<BYTE*>(head) : nullptr; node && node != head; node = at<BYTE*>(node))
     {
-        BYTE* dlg = *reinterpret_cast<BYTE**>(node + 8);
+        BYTE* dialog = at<BYTE*>(node, 8);
 
-        if (dlg && *reinterpret_cast<BYTE**>(dlg + dlg_device) && *reinterpret_cast<int*>(dlg + dlg_shown) && !f(dlg))
-            return;
+        if (dialog && at<BYTE*>(dialog, dialog_device) && at<int>(dialog, dialog_open))
+            visit(dialog);
     }
 }
 
 /* a window's buffer: drawn again when asked, as sharp as it is shown (at another scale: drawn again now) */
-void hold(BYTE* dlg, float k)
+void hold(BYTE* dialog, float k)
 {
-    BYTE* dbuf = dbuf_of(*reinterpret_cast<BYTE**>(dlg + dlg_device));
+    BYTE* dbuf = dbuf_of(at<BYTE*>(dialog, dialog_device));
 
     follow::remade(dbuf);
 
     if (follow::scale(dbuf, k) && g_invalidate)
-        g_invalidate(dlg, nullptr, FALSE);
+        g_invalidate(dialog, nullptr, FALSE);
 }
 
-/* the visible top-level windows that are not full screen, bottom first */
+/* the visible top-level windows that are not full screen */
 void collect()
 {
-    g_f.n = 0;
+    auto [sw, sh] = window::mode();
+    auto is_shown = exe_function<DialogGet>(dialog_is_shown), style = exe_function<DialogGet>(dialog_style);
 
-    each_window([](BYTE* dlg) {
-        int x = *reinterpret_cast<int*>(dlg + dlg_x), y = *reinterpret_cast<int*>(dlg + dlg_y);
-        int w = *reinterpret_cast<int*>(dlg + dlg_w), h = *reinterpret_cast<int*>(dlg + dlg_h);
+    g_frame.windows.clear();
 
-        if (w <= 0 || h <= 0 || (w >= screen_w() * 9 / 10 && h >= screen_h() * 8 / 10) || !g_isshow(dlg) || (g_style(dlg) & 0x200))
+    each_window([&](BYTE* dialog) {
+        Place p = { at<int>(dialog, dialog_x), at<int>(dialog, dialog_y), at<int>(dialog, dialog_w), at<int>(dialog, dialog_h) };
+        bool whole = p.w >= sw * 9 / 10 && p.h >= sh * 8 / 10;
+
+        if (p.w <= 0 || p.h <= 0 || whole || !is_shown(dialog) || (style(dialog) & style_bare))
         {
-            follow::remade(dbuf_of(*reinterpret_cast<BYTE**>(dlg + dlg_device)));
-            return true;
+            follow::remade(dbuf_of(at<BYTE*>(dialog, dialog_device)));
+            return;
         }
 
-        Window& win = g_f.win[g_f.n++];
+        Shown shown = anchored({ at<int>(dialog, dialog_rest_x), at<int>(dialog, dialog_rest_y), p.w, p.h });
 
-        win = { dlg, route_new(), x, y, w, h,
-            anchor(w, h, *reinterpret_cast<int*>(dlg + dlg_rest_x), *reinterpret_cast<int*>(dlg + dlg_rest_y)) };
-
-        hold(dlg, win.at.k);
-
-        return g_f.n < max_windows;
+        g_frame.windows.push_back({ dialog, route_new(), p, shown });
+        hold(dialog, shown.k);
     });
-    AcquireSRWLockExclusive(&g_lock);
-    std::memcpy(g_hit, g_f.win, sizeof(Window) * g_f.n);
-    g_hit_n = g_f.n;
-    ReleaseSRWLockExclusive(&g_lock);
+
+    std::lock_guard lock(g_mouse);
+    g_hit = g_frame.windows;
 }
 
-int TC mgr_paint(BYTE* self, BYTE* dev, int pass)
+int __thiscall manager_paints(BYTE* self, BYTE* device, int pass)
 {
-    if (!dev || !(pass & 2))
-        return g_mgr_paint(self, dev, pass);
+    if (!device || !(pass & 2))
+        return g_manager_paint(self, device, pass);
 
     if (!active())
     {
         /* the UI at the world's scale */
-        each_window([](BYTE* dlg) {
-            hold(dlg, 1.0f);
-            return true;
-        });
-
-        return g_mgr_paint(self, dev, pass);
+        each_window([](BYTE* dialog) { hold(dialog, 1.0f); });
+        return g_manager_paint(self, device, pass);
     }
 
-    g_f.screen_dev = dev;
-    g_f.screen = follow::dst_of(dbuf_of(dev));
-    g_f.scratch_n = 0;
-    g_f.cur = -1;
+    g_frame.screen_device = device;
+    g_frame.screen = follow::dst_of(dbuf_of(device));
     collect();
-    g_f.in_mgr = true;
+    g_frame.in_manager = true;
 
-    int r = g_mgr_paint(self, dev, pass);
+    int result = g_manager_paint(self, device, pass);
 
-    g_f.in_mgr = false;
-    return r;
+    g_frame.in_manager = false;
+    return result;
 }
 
 /* a window's paint: what it draws onto the screen goes with it */
-int window_paint(MgrPaint orig, BYTE* dlg, BYTE* dev, int pass)
-{
-    if (!g_f.in_mgr || !(pass & 2) || g_f.cur >= 0 || dev != g_f.screen_dev || !g_f.screen)
-        return orig(dlg, dev, pass);
-
-    int i = 0;
-
-    while (i < g_f.n && g_f.win[i].dlg != dlg)
-        i++;
-
-    if (i == g_f.n || !g_f.win[i].route)
-        return orig(dlg, dev, pass);
-
-    g_f.cur = i;
-    route(g_f.screen, g_f.win[i].route);
-
-    int r = orig(dlg, dev, pass);
-
-    route(g_f.screen, 0);
-
-    for (int s = 0; s < g_f.scratch_n; s++)
-        route(g_f.scratch[s].buf, 0);
-
-    g_f.scratch_n = 0;
-    g_f.cur = -1;
-    over_add(g_f.win[i].route, g_f.win[i].at);
-    return r;
-}
-
 template <int I>
-int TC dlg_paint(BYTE* dlg, BYTE* dev, int pass)
+int __thiscall window_paints(BYTE* dialog, BYTE* device, int pass)
 {
-    return window_paint(g_dlg_paint[I], dlg, dev, pass);
+    Frame& f = g_frame;
+    auto window = std::ranges::find(f.windows, dialog, &Window::dialog);
+
+    if (!f.in_manager || !(pass & 2) || f.painted || device != f.screen_device || !f.screen || window == f.windows.end() || !window->route)
+        return g_window_paint[I](dialog, device, pass);
+
+    f.painted = &*window;
+    route(f.screen, window->route);
+
+    int result = g_window_paint[I](dialog, device, pass);
+
+    route(f.screen, 0);
+
+    for (const Scratch& s : f.scratch)
+        route(s.buf, 0);
+
+    f.scratch.clear();
+    f.painted = nullptr;
+    show(window->route, window->shown);
+    return result;
 }
 
 /*
@@ -347,85 +313,76 @@ int TC dlg_paint(BYTE* dlg, BYTE* dev, int pass)
  * copy came from; and the scratch pasted back (not drawn: the window's route
  * has the darkening).
  */
-int TC device_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
+int __thiscall device_paints(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {
-    if (g_f.cur < 0 || !dst)
-        return g_device_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
+    Frame& f = g_frame;
+    auto paint = [&] { return g_device_paint(self, dst, x, y, w, h, sx, sy, flags, clip); };
 
-    if (self == g_f.screen_dev && dst != g_f.screen_dev)
+    if (!f.painted || !dst)
+        return paint();
+
+    if (self == f.screen_device && dst != f.screen_device)
     {
-        int r = g_device_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
+        int result = paint();
         Buf b = follow::dst_of(dbuf_of(dst));
-        Route rs = b && g_f.scratch_n < max_scratch ? route_new() : 0;
 
-        if (rs)
+        if (Route r = b ? route_new() : 0)
         {
-            const Place& at = g_f.win[g_f.cur].at;
+            auto [k, ox, oy] = f.painted->shown;
 
-            g_f.scratch[g_f.scratch_n++] = { dst, b };
-            route(b, rs);
-            over_add(rs, { at.k, (sx - x) * at.k + at.ox, (sy - y) * at.k + at.oy });
+            f.scratch.push_back({ dst, b });
+            route(b, r);
+            show(r, { k, (sx - x) * k + ox, (sy - y) * k + oy });
         }
 
-        return r;
+        return result;
     }
 
-    if (dst == g_f.screen_dev)
+    if (dst == f.screen_device && std::ranges::contains(f.scratch, self, &Scratch::device))
     {
-        for (int s = 0; s < g_f.scratch_n; s++)
-        {
-            if (g_f.scratch[s].dev != self)
-                continue;
+        route(f.screen, route_drop);
 
-            route(g_f.screen, route_drop);
+        int result = paint();
 
-            int r = g_device_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
-
-            route(g_f.screen, g_f.win[g_f.cur].route);
-            return r;
-        }
+        route(f.screen, f.painted->route);
+        return result;
     }
 
-    return g_device_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return paint();
 }
 
-/* a tooltip's place: by the third of the screen it is in, or a hover one's by the real mouse */
-Place tip_place(Rect16 e)
+/* where a tooltip is shown: by the third of the screen it is in, or a hover one by the real mouse */
+Shown tip_shown(Place p)
 {
-    int x = e.x0, y = e.y0, w = e.x1 - e.x0, h = e.y1 - e.y0;
-    float sw = static_cast<float>(screen_w()), sh = static_cast<float>(screen_h());
+    auto beside = [](int mouse, int at, int length) { return mouse >= at - hover_near && mouse < at + length + hover_near; };
+    Hover m = hover();
 
-    AcquireSRWLockShared(&g_lock);
-    auto hv = g_hover;
-    ReleaseSRWLockShared(&g_lock);
+    if (!m.on || !beside(m.game_x, p.x, p.w) || !beside(m.game_y, p.y, p.h))
+        return anchored(p);
 
-    if (hv.on && hv.mx >= x - hover_near && hv.mx < x + w + hover_near && hv.my >= y - hover_near && hv.my < y + h + hover_near)
-    {
-        float dx = std::clamp(hv.rx + (x - hv.mx) * hv.k, 0.0f, std::max(0.0f, sw - w * hv.k));
-        float dy = std::clamp(hv.ry + (y - hv.my) * hv.k, 0.0f, std::max(0.0f, sh - h * hv.k));
+    auto [sw, sh] = window::mode();
+    float x = std::clamp(m.x + (p.x - m.game_x) * m.k, 0.0f, std::max(0.0f, sw - p.w * m.k));
+    float y = std::clamp(m.y + (p.y - m.game_y) * m.k, 0.0f, std::max(0.0f, sh - p.h * m.k));
 
-        return { hv.k, dx - x * hv.k, dy - y * hv.k };
-    }
-
-    return anchor(w, h, x, y);
+    return { m.k, x - p.x * m.k, y - p.y * m.k };
 }
 
 /* CToolTipManager::Paint, as the game has it, each tooltip on its route */
-int TC tips_paint(BYTE* self, BYTE* dev, int pass)
+int __thiscall tips_paint(BYTE* self, BYTE* device, int pass)
 {
     /* made anew for each tooltip */
-    follow::remade(dbuf_of(*reinterpret_cast<BYTE**>(self + tips_device)));
+    follow::remade(dbuf_of(at<BYTE*>(self, tips_device)));
 
-    Buf screen = active() && dev ? follow::dst_of(dbuf_of(dev)) : 0;
+    Buf screen = active() && device ? follow::dst_of(dbuf_of(device)) : 0;
 
     if (!screen)
-        return g_tips_paint(self, dev, pass);
+        return g_tips_paint(self, device, pass);
 
-    for (BYTE* node = *reinterpret_cast<BYTE**>(self + tips_list); node;)
+    for (BYTE *node = at<BYTE*>(self, tips_list), *next; node; node = next)
     {
-        BYTE* tip = *reinterpret_cast<BYTE**>(node + 8);
+        BYTE* tip = at<BYTE*>(node, 8);
 
-        node = *reinterpret_cast<BYTE**>(node);
+        next = at<BYTE*>(node);
 
         if (!tip)
             continue;
@@ -433,149 +390,146 @@ int TC tips_paint(BYTE* self, BYTE* dev, int pass)
         Route r = route_new();
 
         route(screen, r);
-        reinterpret_cast<TipPaint>((*reinterpret_cast<void***>(tip))[tip_paint / 4])(tip, dev, pass);
+        call_virtual<int>(tip, tip_paint, device, pass);
         route(screen, 0);
 
         if (Rect16 e = r ? route_extent(r) : Rect16{}; !e.empty())
-            over_add(r, tip_place(e));
+            show(r, tip_shown({ e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0 }));
     }
 
     return 1;
 }
 
 /* the cursor (with an item dragged), drawn where the game is told the mouse is: shown where it is, at the UI size */
-int TC xmouse_paint(BYTE* self, BYTE* dst)
+int __thiscall cursor_paints(BYTE* self, BYTE* dst)
 {
     Buf screen = active() && dst ? follow::dst_of(dst) : 0;
     Route r = screen ? route_new() : 0;
 
     if (!r)
-        return g_xmouse_paint(self, dst);
+        return g_cursor_paint(self, dst);
 
     route(screen, r);
 
-    int ret = g_xmouse_paint(self, dst);
+    int result = g_cursor_paint(self, dst);
 
     route(screen, 0);
 
-    AcquireSRWLockShared(&g_lock);
-    auto hv = g_hover;
-    ReleaseSRWLockShared(&g_lock);
-
-    float k = scale_now();
-
     if (!route_extent(r).empty())
-        over_add(r, { k, hv.rx - hv.mx * k, hv.ry - hv.my * k });
+    {
+        Hover m = hover();
+        float k = scale_now();
 
-    return ret;
+        show(r, { k, m.x - m.game_x * k, m.y - m.game_y * k });
+    }
+
+    return result;
 }
 
 }
 
-/* every window drawn again at its next paint, a hidden one when shown (the game has no such call: each window's Invalidate) */
+/* in a game the UI size's at the in-game resolution; in the menus (a page) the same at its height */
+float scale_now()
+{
+    return menus::shown() ? resolution::ui_scale(resolution::in_game().ui_size, window::mode().h) : resolution::in_game().ui_scale;
+}
+
+/* the game has no such call: each window's Invalidate */
 void repaint()
 {
     if (g_invalidate)
-        each_window([](BYTE* dlg) {
-            g_invalidate(dlg, nullptr, FALSE);
-            return true;
-        });
+        each_window([](BYTE* dialog) { g_invalidate(dialog, nullptr, FALSE); });
 }
 
-/* the frame's list of routes (OpPresent's over), and a new frame begun (game thread) */
 Blob frame()
 {
-    Blob b = 0;
+    Blob b = nullptr;
 
-    if (g_f.over_n)
+    if (!g_frame.layers.empty())
     {
-        if (auto* o = static_cast<Over*>(blob_new(sizeof(int) + sizeof(Layer) * g_f.over_n, &b)))
-        {
-            o->n = g_f.over_n;
-            std::memcpy(o->layer, g_f.over, sizeof(Layer) * g_f.over_n);
-        }
+        b = blob_new(sizeof(Over));
+
+        auto* over = reinterpret_cast<Over*>(b);
+
+        over->n = static_cast<int>(g_frame.layers.size());
+        std::ranges::copy(g_frame.layers, over->layer);
     }
 
-    g_f.over_n = 0;
-    g_f.next_route = 1;
+    g_frame.layers.clear();
+    g_frame.routes = 1;
     routes_clear();
     return b;
 }
 
-void init()
+POINT mouse_in_window(POINT p)
 {
-    g_base = reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr));
+    bool scaled = active();
+    std::lock_guard lock(g_mouse);
 
-    BYTE* paint = g_base + rva_mgr_paint;
-    static const BYTE prologue[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08 };
-    bool ok = std::memcmp(paint, prologue, 6) == 0 &&
-        *reinterpret_cast<void**>(g_base + rva_device_paint_slot) == g_base + rva_device_paint_thunk &&
-        *reinterpret_cast<void**>(g_base + rva_tips_paint_slot) == g_base + rva_tips_paint_thunk &&
-        poqhd_jump_target(g_base + rva_xmouse_thunk) == g_base + rva_xmouse;
+    g_hover = { false, static_cast<float>(p.x), static_cast<float>(p.y), p.x, p.y, 1 };
 
-    for (const auto& d : dlg_paint_at)
-        ok = ok && poqhd_jump_target(g_base + d.thunk) == g_base + d.target;
+    if (!scaled)
+        return p;
 
-    if (!ok)
+    /* where one direction of it is in a window, nothing: beside it */
+    auto within = [](int mouse, int at, int length, float k, float o) -> std::optional<int> {
+        float from = at * k + o;
+
+        if (mouse < from || mouse >= from + length * k)
+            return std::nullopt;
+
+        return std::min(at + static_cast<int>((mouse - from) / k), at + length - 1);
+    };
+
+    for (auto w = g_hit.rbegin(); w != g_hit.rend(); ++w)
     {
-        poqhd_log("ui: POQ.exe not as expected, the UI is not shown at its own size\n");
-        return;
-    }
+        auto [k, ox, oy] = w->shown;
+        auto x = within(p.x, w->place.x, w->place.w, k, ox), y = within(p.y, w->place.y, w->place.h, k, oy);
 
-    if (poqhd_jump_target(g_base + rva_invalidate_thunk) == g_base + rva_invalidate)
-        g_invalidate = reinterpret_cast<Invalidate>(g_base + rva_invalidate_thunk);
-
-    g_isshow = reinterpret_cast<DlgGet>(g_base + rva_dlg_isshow);
-    g_style = reinterpret_cast<DlgGet>(g_base + rva_dlg_style);
-    g_mgr_paint = reinterpret_cast<MgrPaint>(poqhd_patch_detour(paint, prologue, 6, reinterpret_cast<void*>(mgr_paint)));
-
-    if (!g_mgr_paint)
-        return;
-
-    g_device_paint = reinterpret_cast<DevPaint>(poqhd_patch_ptr(g_base + rva_device_paint_slot, reinterpret_cast<void*>(device_paint)));
-    g_tips_paint = reinterpret_cast<TipPaint>(poqhd_patch_ptr(g_base + rva_tips_paint_slot, reinterpret_cast<void*>(tips_paint)));
-    g_xmouse_paint = reinterpret_cast<XmousePaint>(poqhd_patch_rel32(g_base + rva_xmouse_thunk, reinterpret_cast<void*>(xmouse_paint)));
-
-    void* hook[] = { reinterpret_cast<void*>(dlg_paint<0>), reinterpret_cast<void*>(dlg_paint<1>), reinterpret_cast<void*>(dlg_paint<2>) };
-
-    for (int i = 0; i < 3; i++)
-        g_dlg_paint[i] = reinterpret_cast<MgrPaint>(poqhd_patch_rel32(g_base + dlg_paint_at[i].thunk, hook[i]));
-
-    g_on = true;
-    poqhd_log("ui: shown at its own size (%.2f in a game)\n", g_poqhd.ui_scale);
-}
-
-}
-
-extern "C" float poqhd_ui_scale_now()
-{
-    return draw::ui::scale_now();
-}
-
-/* a point of the game's screen (the mouse): over a scaled window, where it is in the window's own rectangle */
-extern "C" void poqhd_ui_map_mouse(int* x, int* y)
-{
-    using namespace draw::ui;
-
-    AcquireSRWLockExclusive(&g_lock);
-    g_hover = { false, static_cast<float>(*x), static_cast<float>(*y), *x, *y, 1 };
-
-    for (int i = active() ? g_hit_n - 1 : -1; i >= 0; i--)
-    {
-        const Window& w = g_hit[i];
-        float dx = w.x * w.at.k + w.at.ox, dy = w.y * w.at.k + w.at.oy;
-
-        if (*x < dx || *x >= dx + w.w * w.at.k || *y < dy || *y >= dy + w.h * w.at.k)
+        if (!x || !y)
             continue;
 
-        g_hover.on = w.at.k != 1.0f;
-        g_hover.k = w.at.k;
-        *x = std::clamp(w.x + static_cast<int>((*x - dx) / w.at.k), w.x, w.x + w.w - 1);
-        *y = std::clamp(w.y + static_cast<int>((*y - dy) / w.at.k), w.y, w.y + w.h - 1);
-        g_hover.mx = *x;
-        g_hover.my = *y;
-        break;
+        g_hover.on = k != 1.0f;
+        g_hover.k = k;
+        g_hover.game_x = *x;
+        g_hover.game_y = *y;
+        return { *x, *y };
     }
 
-    ReleaseSRWLockExclusive(&g_lock);
+    return p;
+}
+
+void init()
+{
+    constexpr std::array<BYTE, 6> prologue = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08 };
+    auto goes_to = [](DWORD thunk, DWORD target) { return patch::jump_target(exe + thunk) == exe + target; };
+
+    bool expected = at<BYTE*>(exe, device_paint_slot) == exe + device_paint_thunk &&
+        at<BYTE*>(exe, tips_paint_slot) == exe + tips_paint_thunk && goes_to(cursor_thunk, cursor_target) &&
+        std::ranges::all_of(window_paint_at, [&](const auto& w) { return goes_to(w.thunk, w.target); });
+
+    if (expected)
+        g_manager_paint = patch::detour(exe + manager_paint, prologue, manager_paints);
+
+    if (!g_manager_paint)
+    {
+        log_line("ui: POQ.exe not as expected, the UI is not shown at its own size");
+        return;
+    }
+
+    if (goes_to(invalidate_thunk, invalidate_target))
+        g_invalidate = exe_function<Invalidate>(invalidate_thunk);
+
+    g_device_paint = patch::pointer(exe + device_paint_slot, device_paints);
+    g_tips_paint = patch::pointer(exe + tips_paint_slot, tips_paint);
+    g_cursor_paint = patch::rel32(exe + cursor_thunk, cursor_paints);
+
+    [&]<int... I>(std::integer_sequence<int, I...>) {
+        ((g_window_paint[I] = patch::rel32(exe + window_paint_at[I].thunk, window_paints<I>)), ...);
+    }(std::make_integer_sequence<int, std::size(window_paint_at)>());
+
+    g_on = true;
+    log_line("ui: shown at its own size ({:.2f} in a game)", resolution::in_game().ui_scale);
+}
+
 }

@@ -2,14 +2,14 @@
 PoqHD world pictures: the upscaled pictures packed for the game.
 
   world_out/<Lib>/<hash>.png  (world_upscale.py) + world/<Lib>/<hash>_<w>x<h>.png (the original's size)
-  -> <out>  (default out/world.pak, read by poqhd_hdart.c)
+  -> <out>  (default out/world.pak, read by src/draw/pictures.cpp)
 
 Pack: "PQHD", version 1, count (DWORDs); then per picture, sorted by hash:
 hash, original width and height (WORDs), offset in 16 byte units, size of its
 PNG (16 bytes); then the PNGs, each at a 16 byte boundary. The same picture in
 several Libs is packed once.
 
-The UI's pack the same way (its pictures 2x, as the world's; poqhd_hdart.c also uses them
+The UI's pack the same way (its pictures 2x, as the world's; pictures.cpp also uses them
 where the game draws a picture whole):
   python world_pak.py --src lib --up ui_out out/ui.pak
 

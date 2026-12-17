@@ -1,5 +1,5 @@
 /*
- * PoqHD sound: the effects of snd.lib. With the engine's lock held
+ * The effects of snd.lib. With the engine's lock held
  * (engine.hpp).
  *
  * A sound is a box of the library: a number of voices played in turn, the
@@ -8,7 +8,9 @@
  */
 #pragma once
 
-#include "engine.hpp"
+#include "sound/engine.hpp"
+
+#include <filesystem>
 
 namespace sound::effects
 {
@@ -16,7 +18,7 @@ namespace sound::effects
 /* levels are the game's: 0 to 100, 40 dB; below 0: not heard */
 inline constexpr float full_level = 100.0f;
 
-bool load(const char* path);
+bool load(const std::filesystem::path& library);
 
 bool play(uint32_t box, bool force, bool loop, float level, const std::optional<Direction>& from);
 bool adjust(uint32_t box, float level, const std::optional<Direction>& from);      /* its voices that play; false: no such box */

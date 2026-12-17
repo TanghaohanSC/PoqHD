@@ -1,14 +1,10 @@
-/*
- * PoqHD sound: what POQ.exe imports of Mfx.dll, the game's sound library
- * (docs/audio.md). The game calls PoqHD's functions instead.
- *
- * Left to Mfx is only the constructor of its configuration, which POQ.exe
- * fills itself.
- */
-#include "mfx.hpp"
-#include "effects.hpp"
-#include "streaming.hpp"
-#include "poqhd.h"
+#include "sound/mfx.hpp"
+
+#include "base/log.hpp"
+#include "base/patch.hpp"
+#include "base/text.hpp"
+#include "sound/effects.hpp"
+#include "sound/streaming.hpp"
 
 namespace sound
 {
@@ -32,7 +28,7 @@ HRESULT __cdecl build(const MfxConfig* config)
     Guard guard(g_lock);
 
     effects::set_volume(config->volume);
-    return effects::load(config->library) ? S_OK : E_FAIL;
+    return effects::load(game_path(config->library)) ? S_OK : E_FAIL;
 }
 
 void __cdecl release()
@@ -86,7 +82,7 @@ DWORD __cdecl snd_get_volume()
 HRESULT __cdecl lwave_play(const char* path, int /* fade */, int /* loop */)
 {
     Guard guard(g_lock);
-    return g_tracks.voice.play(path) ? S_OK : E_FAIL;
+    return g_tracks.voice.play(game_path(path)) ? S_OK : E_FAIL;
 }
 
 HRESULT __cdecl lwave_stop(int /* fade */)
@@ -116,41 +112,33 @@ BOOL __cdecl nothing_playing() { return FALSE; }
 void __cdecl nothing_to_stop() {}
 BOOL __cdecl not_handled(UINT, long) { return FALSE; }
 
-struct Import
+template <class F> void take(const char* name, F* function)
 {
-    const char* name;
-    void* fn;
-};
-
-const Import imports[] = {
-    { "?Mfx_Build@@YAJPAU__MFX_CONFIG@@@Z", (void*)build },
-    { "?Mfx_Release@@YAXXZ", (void*)release },
-    { "?Mfx_SND_Play@@YAJKHW4ENUM_MFX_PLAYMODE@@@Z", (void*)snd_play },
-    { "?Mfx_SND_PlayEx@@YAJKHKHW4ENUM_MFX_PLAYMODE@@HH@Z", (void*)snd_play_ex },
-    { "?Mfx_SND_Adjust@@YAJKKHKHH@Z", (void*)snd_adjust },
-    { "?Mfx_SND_Stop@@YAXK@Z", (void*)snd_stop },
-    { "?Mfx_SND_SetVolume@@YAXK@Z", (void*)snd_set_volume },
-    { "?Mfx_SND_GetVolume@@YAKXZ", (void*)snd_get_volume },
-    { "?Mfx_LWave_Play@@YAJPBDHH@Z", (void*)lwave_play },
-    { "?Mfx_LWave_Stop@@YAJH@Z", (void*)lwave_stop },
-    { "?Mfx_LWave_IsPlaying@@YAHXZ", (void*)lwave_playing },
-    { "?Mfx_LWave_GetPlayTime@@YAKPBD@Z", (void*)lwave_seconds },
-    { "?Mfx_VIDEO_IsPlaying@@YAHXZ", (void*)nothing_playing },
-    { "?Mfx_VIDEO_Stop@@YAXXZ", (void*)nothing_to_stop },
-    { "?Mfx_AF_IsPlaying@@YAHXZ", (void*)nothing_playing },
-    { "?Mfx_AF_Stop@@YAXXZ", (void*)nothing_to_stop },
-    { "?Mfx_HandelPlaybackEvent@@YAHIJ@Z", (void*)not_handled },
-};
+    if (!patch::import(reinterpret_cast<HMODULE>(exe), "Mfx.dll", name, function))
+        log_line("sound: the game does not import {}", name);
+}
 
 }
 
-void take_mfx(HMODULE game)
+void take_mfx()
 {
-    for (const auto& [name, fn] : imports)
-    {
-        if (!poqhd_patch_import(game, "Mfx.dll", name, fn))
-            poqhd_log("sound: the game does not import %s\n", name);
-    }
+    take("?Mfx_Build@@YAJPAU__MFX_CONFIG@@@Z", build);
+    take("?Mfx_Release@@YAXXZ", release);
+    take("?Mfx_SND_Play@@YAJKHW4ENUM_MFX_PLAYMODE@@@Z", snd_play);
+    take("?Mfx_SND_PlayEx@@YAJKHKHW4ENUM_MFX_PLAYMODE@@HH@Z", snd_play_ex);
+    take("?Mfx_SND_Adjust@@YAJKKHKHH@Z", snd_adjust);
+    take("?Mfx_SND_Stop@@YAXK@Z", snd_stop);
+    take("?Mfx_SND_SetVolume@@YAXK@Z", snd_set_volume);
+    take("?Mfx_SND_GetVolume@@YAKXZ", snd_get_volume);
+    take("?Mfx_LWave_Play@@YAJPBDHH@Z", lwave_play);
+    take("?Mfx_LWave_Stop@@YAJH@Z", lwave_stop);
+    take("?Mfx_LWave_IsPlaying@@YAHXZ", lwave_playing);
+    take("?Mfx_LWave_GetPlayTime@@YAKPBD@Z", lwave_seconds);
+    take("?Mfx_VIDEO_IsPlaying@@YAHXZ", nothing_playing);
+    take("?Mfx_VIDEO_Stop@@YAXXZ", nothing_to_stop);
+    take("?Mfx_AF_IsPlaying@@YAHXZ", nothing_playing);
+    take("?Mfx_AF_Stop@@YAXXZ", nothing_to_stop);
+    take("?Mfx_HandelPlaybackEvent@@YAHIJ@Z", not_handled);
 }
 
 }

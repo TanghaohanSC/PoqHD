@@ -1,5 +1,5 @@
 /*
- * PoqHD sound: the OpenAL Soft device and context everything plays on
+ * The OpenAL Soft device and context everything plays on
  * (docs/audio.md). OpenAL Soft is PoqHD\soft_oal.dll, loaded when the engine
  * starts: its functions (al.h, alc.h, alext.h) are called only while on() is
  * true.

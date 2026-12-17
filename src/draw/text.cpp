@@ -1,32 +1,33 @@
 /*
  * The game's text, followed as lines of text (OpText), drawn by the GPU from a
- * font (poqhd_dwrite.cpp) at the screen's resolution, or with the game's own
- * glyphs (hdtext off; and the check).
+ * font (font.cpp) at the screen's resolution, or with the game's own glyphs
+ * (hdtext off; and the check).
  *
  * All of the game's text goes through Gfx3D's CFontBuffer: Paint draws a
  * character's bitmap (its SBMP at +0x874 built for it, then painted), GetCxFont
  * gives its advance. A line is what one DrawLine (POQ.exe's), CTextDevice::Out
  * or OutInt paints: each character twice, a shadow (the same character one
- * pixel left and up, of another colour) just before it. Its advances are those
+ * pixel right and down, of another colour) just before it. Its advances are those
  * of the font it is drawn in, so the game lays out, aligns and boxes the real
  * text; the font's CJK characters are as large as the game font's (measured
  * from its files, font\*.fnt).
  */
-#include "follow.hpp"
-#include "draw.hpp"
-#include "gfx3d.hpp"
-#include "pictures.hpp"
+#include "draw/draw.hpp"
+#include "draw/follow.hpp"
+#include "draw/font.hpp"
+#include "draw/gfx3d.hpp"
+#include "draw/pictures.hpp"
+
+#include "base/config.hpp"
+#include "base/files.hpp"
+#include "base/log.hpp"
+#include "base/text.hpp"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
-extern "C" {
-#include "poqhd_dwrite.h"
-}
-
-#define TC __attribute__((thiscall))
+#include <array>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 
 namespace draw::text
 {
@@ -38,172 +39,137 @@ namespace
 constexpr int font_current = 0x870;     /* its font index */
 constexpr int font_sbmp = 0x874;        /* the SBMP a character is built in */
 
-/* the cell height of a CFontBuffer's font (-1: its current one), 0: none */
-int font_cell(BYTE* self, int font)
-{
-    int fi = font == -1 ? *reinterpret_cast<int*>(self + font_current) : font;
+constexpr int max_cell = 64;
 
-    return fi >= 0 && fi < 4 ? *reinterpret_cast<u16*>(self + fi * 0xB4 + 0x8A) : 0;
+int font_index(const BYTE* self, int font)
+{
+    return font == -1 ? at<int>(self, font_current) : font;
+}
+
+/* the cell height of a CFontBuffer's font (-1: its current one), 0: none */
+int font_cell(const BYTE* self, int font)
+{
+    int i = font_index(self, font);
+
+    return i >= 0 && i < 4 ? at<u16>(self, i * 0xB4 + 0x8A) : 0;
 }
 
 /* ---- the size of the font's characters, by the game font's cell height ---- */
+
+/* the body of the script: the ink of common CJK characters together */
+constexpr std::wstring_view cjk_body = 
+    L"国经验的一是了我人有在中大不这上们来到说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实";
+
+std::array<float, max_cell> g_em;
 
 /*
  * The game's fonts (font\*.fnt): a 0xB4 byte head (cell height at 0x66, a
  * row's bytes at 0x68, a character's bytes at 0x69), then a bitmap per UTF-16
  * code (rows of bits, 0 where there is ink).
  */
-constexpr int font_head = 0xB4;
-
-/* the body of the script: the ink of common CJK characters together */
-const wchar_t cjk_body[] = L"国经验的一是了我人有在中大不这上们来到说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实";
-
-float g_em[64];
-
-bool font_rows(HANDLE h, int row, int bytes, int ch, int* top, int* bottom)
+struct GameFont
 {
-    BYTE bits[256];
-    DWORD got = 0;
-    int rows = bytes / row, ink = 0, all = 0;
+    int cell;
+    int top, bottom;        /* the rows its CJK characters' ink is on */
+};
 
-    if (bytes > 256 || SetFilePointer(h, font_head + ch * bytes, nullptr, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
-        !ReadFile(h, bits, bytes, &got, nullptr) || got != static_cast<DWORD>(bytes))
-        return false;
-
-    /* the cell is mostly blank: what there is less of is ink */
-    for (int j = 0; j < bytes; j++)
-        for (int b = 0; b < 8; b++)
-            all++, ink += !(bits[j] >> b & 1);
-
-    bool zero_ink = ink * 2 < all;
-
-    *top = *bottom = -1;
-
-    for (int r = 0; r < rows; r++)
-    {
-        bool any = false;
-
-        for (int c = 0; c < row; c++)
-            any |= zero_ink ? bits[r * row + c] != 0xFF : bits[r * row + c] != 0;
-
-        if (any && *top < 0)
-            *top = r;
-
-        if (any)
-            *bottom = r + 1;
-    }
-
-    return *top >= 0;
-}
-
-/* a font file's cell height (0: none) and the rows its CJK characters' ink is on */
-int font_file_ink(const char* name, int* top, int* bottom)
+std::optional<GameFont> measure(const std::filesystem::path& file)
 {
-    char path[MAX_PATH];
+    constexpr size_t head = 0xB4;
+    auto data = read_file(file);
 
-    std::snprintf(path, sizeof(path), "%sfont\\%s", g_config.game_path, name);
+    if (!data || data->size() < head)
+        return {};
 
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    size_t row = (*data)[0x68], bytes = (*data)[0x69];
 
-    if (h == INVALID_HANDLE_VALUE)
-        return 0;
+    if (!row || !bytes || data->size() < head + 0x10000 * bytes)
+        return {};
 
-    BYTE head[font_head];
-    DWORD got = 0, size = GetFileSize(h, nullptr);
-    int cell = 0;
+    GameFont font = { at<u16>(data->data(), 0x66), 255, 0 };
 
-    *top = 255;
-    *bottom = -1;
-
-    if (ReadFile(h, head, sizeof(head), &got, nullptr) && got == sizeof(head) && head[0x68] && head[0x69] &&
-        size > font_head + 0x10000u * head[0x69])
+    for (wchar_t ch : cjk_body)
     {
-        for (const wchar_t* c = cjk_body; *c; c++)
-        {
-            int t, b;
+        auto bits = std::span(*data).subspan(head + ch * bytes, bytes);
 
-            if (font_rows(h, head[0x68], head[0x69], *c, &t, &b))
+        for (size_t r = 0; r < bytes / row; r++)
+            if (std::ranges::any_of(bits.subspan(r * row, row), [](u8 b) { return b != 0xFF; }))
             {
-                *top = std::min(*top, t);
-                *bottom = std::max(*bottom, b);
+                font.top = std::min(font.top, static_cast<int>(r));
+                font.bottom = std::max(font.bottom, static_cast<int>(r) + 1);
             }
-        }
-
-        if (*bottom > *top)
-            cell = *reinterpret_cast<u16*>(head + 0x66);
     }
 
-    CloseHandle(h);
-    return cell;
+    return font.cell > 0 && font.cell < max_cell && font.bottom > font.top ? std::optional(font) : std::nullopt;
 }
 
 /* ---- the advances the game lays its text out by ---- */
 
-using CxFont = int(TC*)(BYTE* self, int ch, int font);
-CxFont g_cx;
+using CxFont = int __thiscall(BYTE* self, int ch, int font);
+CxFont* g_cx;
 
-int TC cx_font(BYTE* self, int ch, int font)
+int __thiscall cx_font(BYTE* self, int ch, int font)
 {
-    static u8* adv[64];     /* by cell height: advance + 1, 0 not known yet */
+    constexpr u8 unknown = 0, none = 255;
+    static std::array<std::vector<u8>, max_cell> known;     /* by cell height: advance + 1 */
     int cell = font_cell(self, font);
-    float em = g_poqhd.hdtext && ch > 0 && ch < 0x10000 && cell > 0 && cell < 64 ? g_em[cell] : 0;
+    float em = g_config.hdtext && ch > 0 && ch < 0x10000 ? em_of(cell) : 0;
 
-    if (em <= 0 || (!adv[cell] && !(adv[cell] = static_cast<u8*>(std::calloc(0x10000, 1)))))
+    if (em <= 0)
         return g_cx(self, ch, font);
 
-    u8* a = &adv[cell][ch];
+    std::vector<u8>& line = known[cell];
 
-    if (!*a)
+    line.resize(0x10000);
+
+    if (line[ch] == unknown)
     {
-        float w = poqhd_dw_advance(ch, em);
+        float w = font::advance(static_cast<wchar_t>(ch), em);
 
-        *a = w < 0 ? 255 : static_cast<u8>(std::min(static_cast<int>(w + 0.5f), 253) + 1);
+        line[ch] = w < 0 ? none : static_cast<u8>(std::min(static_cast<int>(w + 0.5f), 253) + 1);
     }
 
-    return *a == 255 ? g_cx(self, ch, font) : *a - 1;
+    return line[ch] == none ? g_cx(self, ch, font) : line[ch] - 1;
 }
 
 /* ---- a character's glyph as the game paints it (hdtext off, the check) ---- */
 
-struct GlyphKey
+struct GlyphPic
 {
-    u32 ch_font;
-    u16 fg, edge;
     Pic pic;
     u16 gen;
 };
 
-GlyphKey g_glyphs[4096];
+std::unordered_map<u64, GlyphPic> g_glyphs;     /* by font, character and colours */
 
 /* the glyph the paint just made unpacked into the font's SBMP (UnpackBitmap writes its pixels: no Build) */
-Pic glyph_pic(BYTE* font, int ch, int fg, int edge, int fi)
+Pic glyph_pic(BYTE* font, int ch, int fg, int edge, int index)
 {
-    BYTE* sbmp = *reinterpret_cast<BYTE**>(font + font_sbmp);
+    BYTE* sbmp = at<BYTE*>(font, font_sbmp);
 
     if (!sbmp)
         return no_pic;
 
-    u32 key = static_cast<u32>(ch & 0xFFFF) | static_cast<u32>(fi & 0xFF) << 16;
-    GlyphKey& g = g_glyphs[(key * 2654435761u ^ static_cast<u32>(fg) * 40503u ^ static_cast<u32>(edge)) >> 20];
+    u64 key = static_cast<u64>(index & 0xFFFF) << 48 | static_cast<u64>(ch & 0xFFFF) << 32 | static_cast<u32>(fg & 0xFFFF) << 16 |
+        static_cast<u32>(edge & 0xFFFF);
+    auto known = g_glyphs.find(key);
 
-    if (g.ch_font == key && g.fg == static_cast<u16>(fg) && g.edge == static_cast<u16>(edge))
-        if (const pictures::Picture* p = pictures::get(g.pic); p && p->orig && p->gen == g.gen)
-            return g.pic;
+    if (known != g_glyphs.end())
+        if (const pictures::Picture* p = pictures::get(known->second.pic); p && p->gen == known->second.gen)
+            return known->second.pic;
 
     /* its pixels now */
     pictures::forget(sbmp);
     Pic pic = pictures::of_paper(sbmp);
     pictures::forget(sbmp);
 
-    const pictures::Picture* p = pictures::get(pic);
+    if (const pictures::Picture* p = pictures::get(pic))
+        g_glyphs[key] = { pic, p->gen };
 
-    g = { key, static_cast<u16>(fg), static_cast<u16>(edge), pic, static_cast<u16>(p ? p->gen : 0) };
     return pic;
 }
 
 /* ---- the line being drawn (game thread) ---- */
-
-constexpr int line_max = 512;
 
 struct Paint
 {
@@ -212,42 +178,47 @@ struct Paint
     u8 adv;
     bool painted;
     Pic pic;
+
+    /* this is the shadow of p */
+    bool shadow_of(const Paint& p) const { return ch == p.ch && x == p.x + 1 && y == p.y + 1 && fg != p.fg; }
 };
 
-struct Line
+/* what the paints of a line have in common */
+struct Style
 {
-    int depth;
     BYTE* dst;
     Buf buf;
     int cell;
     u8 alpha;
-    Rect16 clip;
-    int n;
-    Paint p[line_max];
+
+    bool operator==(const Style&) const = default;
 };
 
-Line g_line;
+int g_depth;                    /* the line functions entered */
+Style g_style;
+Rect16 g_clip;
+std::vector<Paint> g_paints;
 
 void flush()
 {
-    int n = g_line.n;
-    Paint* p = g_line.p;
+    static std::vector<Paint> paints;       /* the line's, and for each the one it is the shadow of, or -1 */
+    static std::vector<int> shadow_of;
 
-    g_line.n = 0;
+    paints.clear();
+    std::swap(paints, g_paints);
 
-    if (!n || !g_line.buf)
+    int n = static_cast<int>(paints.size());
+
+    if (!n || !g_style.buf)
         return;
 
-    /* a paint's shadow: the same character one pixel left and up, of another colour, just before it */
-    short shadow_of[line_max];
-
-    for (int i = 0; i < n; i++)
-        shadow_of[i] = -1;
+    /* a shadow is painted just before its character */
+    shadow_of.assign(n, -1);
 
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n && j <= i + 2 && shadow_of[i] < 0; j++)
-            if (p[j].ch == p[i].ch && p[j].x == p[i].x - 1 && p[j].y == p[i].y - 1 && p[j].fg != p[i].fg)
-                shadow_of[i] = static_cast<short>(j);
+            if (paints[i].shadow_of(paints[j]))
+                shadow_of[i] = j;
 
     /* by row: a line is one */
     for (int i = 0; i < n;)
@@ -258,159 +229,159 @@ void flush()
             continue;
         }
 
-        int y = p[i].y, x0 = p[i].x, first = i, m = 0;
+        const Paint& first = paints[i];
+        int end = i, count = 0;
 
-        for (int k = i; k < n && (shadow_of[k] >= 0 || p[k].y == y); k++)
-            m += shadow_of[k] < 0;
+        for (; end < n && (shadow_of[end] >= 0 || paints[end].y == first.y); end++)
+            count += shadow_of[end] < 0;
 
-        auto* op = put<OpText>(Kind::text, g_line.buf, sizeof(Glyph) * m);
+        auto* op = put<OpText>(Kind::text, g_style.buf, sizeof(Glyph) * count);
 
         if (!op)
             return;
 
-        auto* g = reinterpret_cast<Glyph*>(op + 1);
-        int k = 0;
+        auto* glyph = reinterpret_cast<Glyph*>(op + 1);
 
-        op->x = static_cast<i16>(x0);
-        op->y = static_cast<i16>(y);
-        op->cell = static_cast<u8>(g_line.cell);
-        op->alpha = g_line.alpha;
-        op->clip = g_line.clip;
+        op->x = first.x;
+        op->y = first.y;
+        op->n = static_cast<u16>(count);
+        op->cell = static_cast<u8>(g_style.cell);
+        op->alpha = g_style.alpha;
+        op->clip = g_clip;
 
-        for (i = first; i < n && k < m; i++)
+        for (; i < end; i++)
         {
             if (shadow_of[i] >= 0)
                 continue;
 
-            Glyph& c = g[k++];
+            const Paint& p = paints[i];
+            Glyph& g = *glyph++;
 
-            c = { p[i].ch, p[i].fg, static_cast<i16>(p[i].x - x0), p[i].adv, static_cast<u8>(p[i].painted ? 1 : 0), p[i].pic,
-                no_pic };
+            g = { p.ch, p.fg, static_cast<i16>(p.x - first.x), p.adv, static_cast<u8>(p.painted ? 1 : 0), p.pic, no_pic };
 
-            if (p[i].pic != no_pic)
-                follow::uses(p[i].pic);
+            if (p.pic != no_pic)
+                follow::uses(p.pic);
 
             for (int s = std::max(i - 2, 0); s < i; s++)
             {
                 if (shadow_of[s] != i)
                     continue;
 
-                c.painted |= p[s].painted ? 2 : 0;
-                c.shadow_pic = p[s].pic;
-                op->shadow = p[s].fg;
+                g.painted |= paints[s].painted ? 2 : 0;
+                g.shadow_pic = paints[s].pic;
+                op->shadow = paints[s].fg;
                 op->has_shadow = 1;
 
-                if (p[s].pic != no_pic)
-                    follow::uses(p[s].pic);
+                if (g.shadow_pic != no_pic)
+                    follow::uses(g.shadow_pic);
             }
         }
-
-        op->n = static_cast<u16>(k);
     }
 }
 
-/* CFontBuffer::Paint(dst, x, y, ch, fg, edge, mode, clip, font) */
-using FontPaint = int(TC*)(BYTE* self, BYTE* dst, int x, int y, int ch, int fg, int edge, int mode, const int* clip, int font);
-FontPaint g_font_paint;
+/* how an SBMP painted with mode covers, in 16ths: 0 keyed, 0x80 half, 0x280 at its level (SetTransGrade) */
+u8 alpha_of(int mode, const BYTE* sbmp)
+{
+    switch (mode)
+    {
+    case 0x80:
+        return 8;
 
-int TC font_paint(BYTE* self, BYTE* dst, int x, int y, int ch, int fg, int edge, int mode, const int* clip, int font)
+    case 0x280:
+        return sbmp ? static_cast<u8>(std::clamp(at<int>(sbmp, gfx3d::level16), 0, 16)) : 16;
+
+    default:
+        if (static int logged; dev_build && mode && mode != logged)
+            log_line("text: paint mode {:X} not followed as such", logged = mode);
+
+        return 16;
+    }
+}
+
+/* CFontBuffer::Paint */
+using FontPaint = int __thiscall(BYTE* self, BYTE* dst, int x, int y, int ch, int fg, int edge, int mode, const int* clip, int font);
+FontPaint* g_font_paint;
+
+int __thiscall font_paint(BYTE* self, BYTE* dst, int x, int y, int ch, int fg, int edge, int mode, const int* clip, int font)
 {
     gfx3d::Inside in;
-    int r = g_font_paint(self, dst, x, y, ch, fg, edge, mode, clip, font);
+    int advance = g_font_paint(self, dst, x, y, ch, fg, edge, mode, clip, font);
 
     /* a control character (a tab leading a tooltip's line) is not text: its place is in the others' */
     if (!in.outermost() || !dst || (ch >= 0 && ch < 0x20))
-        return r;
+        return advance;
 
-    int fi = font == -1 ? *reinterpret_cast<int*>(self + font_current) : font;
-    int cell = font_cell(self, font);
-    BYTE* sbmp = *reinterpret_cast<BYTE**>(self + font_sbmp);
+    BYTE* sbmp = at<BYTE*>(self, font_sbmp);
     Rect16 clip16 = follow::clip_of(dst, clip);
-    Rect16 box = follow::meet(clip16, x, y, sbmp ? gfx3d::width(sbmp) : 0, sbmp ? gfx3d::height(sbmp) : 0);
+    bool painted = sbmp && !follow::meet(clip16, x, y, gfx3d::width(sbmp), gfx3d::height(sbmp)).empty();
+    Style style = { dst, follow::dst_of(dst), font_cell(self, font), alpha_of(mode, sbmp) };
 
-    /* its SBMP painted with mode: 0 keyed, 0x80 half, 0x280 at the SBMP's level (SetTransGrade) */
-#ifdef POQHD_DEV
-    static int s_logged = -1;
-
-    if (mode != 0 && mode != 0x80 && mode != 0x280 && mode != s_logged)
-        poqhd_log("text: paint mode %X not followed as such\n", s_logged = mode);
-#endif
-    u8 alpha = mode == 0x80 ? 8 : mode == 0x280 && sbmp ? static_cast<u8>(std::clamp(*reinterpret_cast<int*>(sbmp + gfx3d::level16), 0, 16)) : 16;
-    Buf buf = follow::dst_of(dst);
-
-    if (g_line.n && (dst != g_line.dst || cell != g_line.cell || alpha != g_line.alpha || g_line.n == line_max))
+    if (!g_paints.empty() && (style != g_style || g_paints.size() == max_characters))
         flush();
 
     /* every paint is made twice: the same again is the same paint */
-    Paint* last = g_line.n ? &g_line.p[g_line.n - 1] : nullptr;
-
-    if (last && last->ch == static_cast<u16>(ch) && last->x == x && last->y == y && last->fg == static_cast<u16>(fg))
+    if (Paint* last = g_paints.empty() ? nullptr : &g_paints.back();
+        last && last->ch == static_cast<u16>(ch) && last->x == x && last->y == y && last->fg == static_cast<u16>(fg))
     {
-        last->painted |= !box.empty();
+        last->painted |= painted;
     }
     else
     {
-        if (!g_line.n)
+        if (g_paints.empty())
         {
-            g_line.dst = dst;
-            g_line.buf = buf;
-            g_line.cell = cell;
-            g_line.alpha = alpha;
-            g_line.clip = clip16;
+            g_style = style;
+            g_clip = clip16;
         }
 
-        g_line.p[g_line.n++] = { static_cast<u16>(ch), static_cast<u16>(fg), static_cast<i16>(x), static_cast<i16>(y),
-            static_cast<u8>(std::clamp(r, 0, 255)), !box.empty(),
-            box.empty() ? no_pic : glyph_pic(self, ch, fg, edge, fi) };
+        g_paints.push_back({ static_cast<u16>(ch), static_cast<u16>(fg), static_cast<i16>(x), static_cast<i16>(y),
+            static_cast<u8>(std::clamp(advance, 0, 255)), painted,
+            painted ? glyph_pic(self, ch, fg, edge, font_index(self, font)) : no_pic });
     }
 
-    if (!g_line.depth)
+    if (!g_depth)
         flush();
 
-    return r;
+    return advance;
 }
 
 /* a line: DrawLine (POQ.exe's CGfxRenderDevice, vtable +0x64), CTextDevice::Out, OutInt */
 struct Scope
 {
-    Scope() { g_line.depth++; }
+    Scope() { g_depth++; }
 
     ~Scope()
     {
-        if (--g_line.depth <= 0)
-        {
-            g_line.depth = 0;
+        if (--g_depth == 0)
             flush();
-        }
     }
 };
 
-constexpr DWORD rva_device_vtbl = 0x1FF648;
-constexpr DWORD rva_drawline = 0x188150;
+using DrawLine = int __thiscall(BYTE* self, void* r, void* font, int* colour, int* shadow, int* unused, char* text, int len, BOOL escapes);
+using Out = void __thiscall(BYTE* self, BYTE* dst, wchar_t* text, int x, int y, int n);
+using OutInt = void __thiscall(BYTE* self, BYTE* dst, int v, int x, int y, int n);
 
-using DrawLine = int(TC*)(BYTE* self, void* r, void* font, int* colour, int* shadow, int* unused, char* text, int len, BOOL escapes);
-using Out = void(TC*)(BYTE* self, BYTE* dst, wchar_t* text, int x, int y, int n);
-using OutInt = void(TC*)(BYTE* self, BYTE* dst, int v, int x, int y, int n);
+DrawLine* g_draw_line;
+Out* g_out;
+OutInt* g_out_int;
 
-DrawLine g_drawline;
-Out g_out;
-OutInt g_out_int;
-
-int TC drawline(BYTE* self, void* r, void* font, int* colour, int* shadow, int* unused, char* text, int len, BOOL escapes)
+int __thiscall draw_line(BYTE* self, void* r, void* font, int* colour, int* shadow, int* unused, char* text, int len, BOOL escapes)
 {
-    Scope s;
-    return g_drawline(self, r, font, colour, shadow, unused, text, len, escapes);
+    Scope line;
+
+    return g_draw_line(self, r, font, colour, shadow, unused, text, len, escapes);
 }
 
-void TC out(BYTE* self, BYTE* dst, wchar_t* text, int x, int y, int n)
+void __thiscall out(BYTE* self, BYTE* dst, wchar_t* text, int x, int y, int n)
 {
-    Scope s;
+    Scope line;
+
     g_out(self, dst, text, x, y, n);
 }
 
-void TC out_int(BYTE* self, BYTE* dst, int v, int x, int y, int n)
+void __thiscall out_int(BYTE* self, BYTE* dst, int v, int x, int y, int n)
 {
-    Scope s;
+    Scope line;
+
     g_out_int(self, dst, v, x, y, n);
 }
 
@@ -418,45 +389,37 @@ void TC out_int(BYTE* self, BYTE* dst, int v, int x, int y, int n)
 
 float em_of(int cell)
 {
-    return cell > 0 && cell < 64 ? g_em[cell] : 0;
+    return cell > 0 && cell < max_cell ? g_em[cell] : 0;
 }
 
 void init()
 {
-    gfx3d::take("?Paint@CFontBuffer@@QAEHPAVDBUF@@HHHHHKPBVGRECT@@H@Z", font_paint, &g_font_paint);
-    gfx3d::take("?GetCxFont@CFontBuffer@@UAEHHH@Z", cx_font, &g_cx);
-    gfx3d::take("?Out@CTextDevice@@QAEXPAVDBUF@@PA_WHHH@Z", out, &g_out);
-    gfx3d::take("?OutInt@CTextDevice@@QAEXPAVDBUF@@HHHH@Z", out_int, &g_out_int);
+    g_font_paint = gfx3d::take("?Paint@CFontBuffer@@QAEHPAVDBUF@@HHHHHKPBVGRECT@@H@Z", font_paint);
+    g_cx = gfx3d::take("?GetCxFont@CFontBuffer@@UAEHHH@Z", cx_font);
+    g_out = gfx3d::take("?Out@CTextDevice@@QAEXPAVDBUF@@PA_WHHH@Z", out);
+    g_out_int = gfx3d::take("?OutInt@CTextDevice@@QAEXPAVDBUF@@HHHH@Z", out_int);
 
     /* DrawLine, where it is (its slot holds it or a thunk to it) */
-    BYTE* exe = reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr));
-    void** dev = reinterpret_cast<void**>(exe + rva_device_vtbl);
-    BYTE* to = static_cast<BYTE*>(dev[0x64 / 4]);
+    constexpr DWORD draw_line_slot = 0x1FF648 + 0x64, draw_line_at = 0x188150;
 
-    if (to != exe + rva_drawline && poqhd_jump_target(to) != exe + rva_drawline)
-        poqhd_log("text: DrawLine not where expected, its lines are followed by character\n");
+    if (patch::jump_target(at<BYTE*>(exe, draw_line_slot)) == exe + draw_line_at)
+        g_draw_line = patch::pointer(exe + draw_line_slot, draw_line);
     else
-        g_drawline = reinterpret_cast<DrawLine>(poqhd_patch_ptr(&dev[0x64 / 4], reinterpret_cast<void*>(drawline)));
+        log_line("text: DrawLine not where expected, its lines are followed by character");
+
+    if (!font::open())
+        return;
 
     /* the game's fonts' sizes, before either thread asks */
-    static const char* const files[] = { "13Point.fnt", "16Point.fnt", "24Point.fnt" };
-    float ink_h;
+    float ink = font::ink_height(cjk_body);
 
-    if (poqhd_dw_init(g_poqhd.text_font, g_poqhd.text_weight) && poqhd_dw_ref(cjk_body, &ink_h))
-    {
-        for (const char* f : files)
+    for (const wchar_t* name : { L"13Point.fnt", L"16Point.fnt", L"24Point.fnt" })
+        if (auto font = ink > 0 ? measure(g_config.game / L"font" / name) : std::nullopt)
         {
-            int top, bottom, cell = font_file_ink(f, &top, &bottom);
-
-            if (cell > 0 && cell < 64 && !g_em[cell])
-            {
-                g_em[cell] = (bottom - top) / ink_h * g_poqhd.text_scale;
-                poqhd_log("text: font %s: %d high, CJK on rows %d-%d\n", f, cell, top, bottom - 1);
-            }
+            g_em[font->cell] = static_cast<float>(font->bottom - font->top) / ink * g_config.text_scale;
+            log_line("text: {}: {} high, CJK on rows {}-{}, drawn at {:.1f}", utf8(name), font->cell, font->top, font->bottom - 1,
+                g_em[font->cell]);
         }
-    }
-
-    poqhd_log("text: followed, font '%ls' scale %.2f weight %d\n", g_poqhd.text_font, g_poqhd.text_scale, g_poqhd.text_weight);
 }
 
 }

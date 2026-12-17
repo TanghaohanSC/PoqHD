@@ -1,16 +1,18 @@
 /*
- * PoqHD sound: POQ.exe's own sound functions (docs/audio.md): the sounds with
- * a place on the map and its music player.
+ * POQ.exe's own sound functions (docs/audio.md): the sounds with a place on
+ * the map and its music player.
  */
-#include "effects.hpp"
-#include "mfx.hpp"
-#include "streaming.hpp"
-#include "poqhd.h"
-#include "sound.h"
+#include "sound/sound.hpp"
+
+#include "base/log.hpp"
+#include "base/patch.hpp"
+#include "base/text.hpp"
+#include "sound/effects.hpp"
+#include "sound/mfx.hpp"
+#include "sound/streaming.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace sound
 {
@@ -34,8 +36,8 @@ constexpr float view_width = 800.0f;
 constexpr float near_distance = 320.0f;
 constexpr float far_distance = 1400.0f;
 
-/* POQ.exe (build 8087562): the middle of the view, where the player listens */
-constexpr DWORD rva_listener = 0x252C30;
+/* the middle of the view, where the player listens */
+constexpr DWORD listener_at = 0x252C30;
 
 /* how much wider than the original's the view around the listener is */
 float view_scale(Point listener)
@@ -94,9 +96,7 @@ BOOL __cdecl adjust_at(DWORD id, Point listener, Point source)
 /* the looping sound of a kind of unit (a fire, a waterfall): the nearest one's level, -1 for one too far */
 int __cdecl unit_level(int distance)
 {
-    const auto* listener = reinterpret_cast<const Point*>(reinterpret_cast<const BYTE*>(GetModuleHandleA(nullptr)) + rva_listener);
-
-    return static_cast<int>(level_at(static_cast<float>(distance), view_scale(*listener)));
+    return static_cast<int>(level_at(static_cast<float>(distance), view_scale(at<Point>(exe, listener_at))));
 }
 
 /*
@@ -104,10 +104,10 @@ int __cdecl unit_level(int distance)
  * (and [ebp-14h]) how many are heard, [ebp-10h] the highest level so far. Its
  * level (which had the volume in it twice) asked of unit_level.
  */
-bool patch_unit_level(BYTE* game)
+bool patch_unit_level()
 {
-    BYTE* at = game + 0x69E91;
-    const BYTE was[] = { 0x81, 0xFE, 0x78, 0x05, 0x00, 0x00, 0x0F, 0x8F };     /* cmp esi, 1400; jg the next unit */
+    BYTE* const place = exe + 0x69E91;
+    static constexpr BYTE was[] = { 0x81, 0xFE, 0x78, 0x05, 0x00, 0x00, 0x0F, 0x8F };     /* cmp esi, 1400; jg the next unit */
     BYTE code[] = {
         0x56,                               /* push esi */
         0xE8, 0, 0, 0, 0,                   /* call unit_level */
@@ -119,16 +119,14 @@ bool patch_unit_level(BYTE* game)
         0x8B, 0x55, 0xF0,                   /* mov edx, [ebp-10h] */
         0xE9, 0, 0, 0, 0,                   /* jmp 00069F5C: edx = max(edx, eax) */
     };
-    const auto branch = [&](size_t operand, const BYTE* to)
-    {
-        const auto rel = static_cast<int>(to - (at + operand + 4));
-        std::memcpy(code + operand, &rel, sizeof(rel));
+    const auto branch = [&](size_t operand, const BYTE* to) {
+        at<int>(code, operand) = static_cast<int>(to - (place + operand + 4));
     };
 
     branch(2, reinterpret_cast<const BYTE*>(unit_level));
-    branch(13, game + 0x69F66);
-    branch(25, game + 0x69F5C);
-    return std::memcmp(at, was, sizeof(was)) == 0 && poqhd_patch(at, code, sizeof(code));
+    branch(13, exe + 0x69F66);
+    branch(25, exe + 0x69F5C);
+    return std::equal(std::begin(was), std::end(was), place) && patch::write(place, code);
 }
 
 /* ---- the music player: one object, only ever passed on to its functions ---- */
@@ -151,64 +149,54 @@ struct GameString
     const char* c_str() const { return capacity < sizeof(in_place) ? in_place : at; }
 };
 
-void __fastcall player_play(Track* track, void*, const GameString* path)
+void __thiscall player_play(Track* track, const GameString* path)
 {
     Guard guard(g_lock);
-    track->play(path->c_str());
+    track->play(game_path(path->c_str()));
 }
 
-void __fastcall player_stop(Track* track)
+void __thiscall player_stop(Track* track)
 {
     Guard guard(g_lock);
     track->stop();
 }
 
-bool __fastcall player_playing(Track* track)
+bool __thiscall player_playing(Track* track)
 {
     Guard guard(g_lock);
     return track->playing();
 }
 
-void __fastcall player_gain(Track* track, void*, float gain)
+void __thiscall player_gain(Track* track, float gain)
 {
     Guard guard(g_lock);
     track->gain(gain);
 }
 
-/* the functions' thunks and where they jump */
-const struct
+/* a function's thunk, where it jumps */
+template <class F> void take(DWORD thunk, DWORD target, F* function)
 {
-    DWORD thunk, target;
-    void* fn;
-} functions[] = {
-    { 0x5C8B, 0x17B9C0, (void*)play_at },
-    { 0x88E6, 0x17B830, (void*)adjust_at },
-    { 0x7793, 0x17D0B0, (void*)player },
-    { 0x7694, 0x17D260, (void*)player_play },
-    { 0x43E5, 0x17D440, (void*)player_stop },
-    { 0x2AAE, 0x17D1B0, (void*)player_playing },
-    { 0x86ED, 0x17D400, (void*)player_gain },
-};
-
+    if (!patch::thunk(exe, thunk, target, function))
+        log_line("sound: unexpected code at {:08X}", thunk);
 }
 
 }
 
-extern "C" void sound_init()
+void init()
 {
-    const HMODULE exe = GetModuleHandleA(nullptr);
-    auto* game = reinterpret_cast<BYTE*>(exe);
+    take_mfx();
+    take(0x5C8B, 0x17B9C0, play_at);
+    take(0x88E6, 0x17B830, adjust_at);
+    take(0x7793, 0x17D0B0, player);
+    take(0x7694, 0x17D260, player_play);
+    take(0x43E5, 0x17D440, player_stop);
+    take(0x2AAE, 0x17D1B0, player_playing);
+    take(0x86ED, 0x17D400, player_gain);
 
-    sound::take_mfx(exe);
+    if (!patch_unit_level())
+        log_line("sound: unexpected code at 00069E91");
 
-    for (const auto& f : sound::functions)
-    {
-        if (!poqhd_patch_thunk(game, f.thunk, f.target, f.fn))
-            poqhd_log("sound: unexpected code at %08lX\n", f.thunk);
-    }
+    open();
+}
 
-    if (!sound::patch_unit_level(game))
-        poqhd_log("sound: unexpected code at 00069E91\n");
-
-    sound::open();
 }

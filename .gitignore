@@ -1,7 +1,5 @@
-obj/
-*.dll
-obj-dev/
-*.map
+build/
+CMakeUserPresets.json
 
 # the art scripts' data, should POQHD_WORK point into hdart/
 hdart/__pycache__/

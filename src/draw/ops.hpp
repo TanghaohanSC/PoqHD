@@ -10,10 +10,11 @@
  */
 #pragma once
 
-#include <windows.h>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace draw
 {
@@ -21,6 +22,7 @@ namespace draw
 using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using i16 = std::int16_t;
 using i32 = std::int32_t;
 
@@ -77,11 +79,9 @@ constexpr bool draws(Kind k) { return k >= Kind::draw && k <= Kind::text; }
 using Route = u8;
 inline constexpr int max_routes = 256;
 
-/*
- * How a source is drawn: which of its pixels cover (cover), with which colour
- * (colour), mixed how with what is there (blend), lit how (light). Gfx3D's
- * paint flags are each one combination (follow.cpp).
- */
+/* ---- how a source is drawn: Gfx3D's paint flags are each one combination (follow.cpp) ---- */
+
+/* which of its pixels cover */
 enum class Cover : u8
 {
     key,            /* where the source is not the key colour */
@@ -89,6 +89,7 @@ enum class Cover : u8
     all,            /* every pixel (opaque copy) */
 };
 
+/* with which colour */
 enum class Colour : u8
 {
     source,         /* the source's */
@@ -100,6 +101,7 @@ enum class Colour : u8
     table,          /* through a lookup table (pixel shade): table, index */
 };
 
+/* mixed how with what is there */
 enum class Blend : u8
 {
     replace,
@@ -109,6 +111,7 @@ enum class Blend : u8
     glow,           /* the effects' glow (effect_glow): screen where bright, half where dark */
 };
 
+/* lit how */
 enum class Light : u8
 {
     none,
@@ -120,6 +123,20 @@ enum class Light : u8
 
 inline constexpr u8 flip_x = 1;
 inline constexpr u8 flip_y = 2;
+inline constexpr u16 no_table = 0xFFFF;
+
+struct Mode
+{
+    Cover cover = Cover::key;
+    Colour colour = Colour::source;
+    Blend blend = Blend::replace;
+    Light light = Light::none;
+    u8 flip = 0;                /* mirrored (not a scaled one) */
+    u8 level = 0;               /* Blend::level, Colour::scale (0..28) */
+    u16 c0 = 0, c1 = 0;         /* colours (565); c1 a mask; c0 Blend::shade's table for what is there */
+    u16 table = no_table;       /* Colour::table, Blend::shade: the source's table (OpTable) */
+    i16 lv = 0;                 /* Light::row: the base row; Light::fixed: level x 256 */
+};
 
 /* every operation begins with this; size: the whole record's, 8-byte aligned */
 struct Head
@@ -164,18 +181,9 @@ struct OpDraw
     Head h;
     Buf src;                    /* a GPU buffer, 0: the picture pic */
     Pic pic;
-    Cover cover;
-    Colour colour;
-    Blend blend;
-    Light light;
-    u8 flip;
-    u8 level;                   /* Blend::level, Colour::scale (0..28) */
-    u16 c0, c1;                 /* colours (565), a mask, a table's index */
+    Mode mode;
     i16 dx, dy;                 /* where the source's top left is, in dst */
     Rect16 clip;                /* the part drawn, in dst */
-    i16 lv;                     /* Light::row: the base row; Light::fixed: level x 256 */
-    u16 table;                  /* Colour::table, Blend::shade: the table (OpTable), Blend::shade: the second in c0 */
-    u32 grid;                   /* the light grid (Light::scene, grid, row) */
 };
 
 struct OpStretch
@@ -183,12 +191,7 @@ struct OpStretch
     Head h;
     Buf src;
     Pic pic;
-    Cover cover;
-    Colour colour;
-    Blend blend;
-    Light light;
-    u8 level;
-    u16 c0, c1, table;          /* as OpDraw's */
+    Mode mode;                  /* unlit, not mirrored */
     Rect16 from;                /* in the source */
     Rect16 to;                  /* in dst, scaled into */
     Rect16 clip;
@@ -220,7 +223,7 @@ struct OpPixels
 enum class DimKind : u8
 {
     shift,          /* each channel >> level (Decline 1..4; 5, black, is a fill) */
-    table,        /* through a lookup table (DeclineByPixelShade) */
+    table,          /* through a lookup table (DeclineByPixelShade) */
     map,            /* a light map, 0..8 eighths a pixel (Flat): bytes follow, w x h */
 };
 
@@ -236,7 +239,9 @@ struct OpDim
     /* u8 map[mw * mh] */
 };
 
-/* a line of text: its characters follow */
+/* a line of text: its characters follow, at most max_characters */
+inline constexpr int max_characters = 512;
+
 struct Glyph
 {
     u16 ch;                     /* UTF-16 */
@@ -262,15 +267,14 @@ struct OpText
 };
 
 /*
- * Data too large for a chunk (a check's pixels, a frame's overlays): a blob,
- * by its number. Made on the game thread, freed by the render thread once the
- * operation naming it is executed.
+ * Data too large for a chunk (a check's pixels, a frame's layers), nullptr:
+ * none. Made on the game thread, freed by the render thread once the operation
+ * that has it is executed.
  */
-using Blob = u32;
+using Blob = std::byte*;
 
-void* blob_new(size_t bytes, Blob* b);      /* one to fill, nullptr: none (out of memory) */
-const void* blob_get(Blob b);
-void blob_free(Blob b);
+inline Blob blob_new(size_t bytes) { return new std::byte[bytes]; }
+inline void blob_free(Blob b) { delete[] b; }
 
 /*
  * A colour table of the game (CPixelShade: a tint towards a colour, scaled):
@@ -283,7 +287,7 @@ struct OpTable
     u16 id;
     u16 pad;
     float m[12];                /* rows r, g, b: 4 each */
-    Blob lut;                   /* development: the game's table, 65536 x 565; 0: none */
+    Blob lut;                   /* development: the game's table, 65536 x 565 */
 };
 
 /*
@@ -296,11 +300,9 @@ inline constexpr int light_levels = 18;
 struct OpGrid
 {
     Head h;
-    u32 id;
     i16 cols, rows;
     i16 cell;
-    u8 ambient;                 /* the level outside the grid */
-    u8 pad;
+    u16 pad;
     Blob levels;                /* cols x rows bytes */
     float k[light_levels][3];
 };
@@ -329,12 +331,12 @@ struct OpPresent
 {
     Head h;                     /* dst: the buffer shown */
     Rect16 r;                   /* the part of it shown */
-    Blob over;                  /* an Over, 0: nothing */
-    Blob weather;               /* the frame's rain and snow (POQHD_PARTICLEs), 0: none */
+    Blob over;                  /* an Over */
+    Blob weather;               /* the frame's rain and snow (weather::Particle), weather_n of them */
     int weather_n;
 };
 
-/* r of the buffer read back, at its scale, and handed to the thumbnails (poqhd_thumb.c) with the rest */
+/* r of the buffer read back, at its scale, and handed to the thumbnails (src/game/thumbs.cpp) with the rest */
 struct OpShot
 {
     Head h;
@@ -342,7 +344,7 @@ struct OpShot
     u32 hash;                   /* the picture whose redrawn version it is */
     u8 scale;                   /* the most screen pixels a picture pixel it is shown at */
     u8 pad[3];
-    Blob path;                  /* the PNG to write, a string */
+    Blob path;                  /* the PNG to write, a wide string */
 };
 
 /* the buffer read back, reduced to its game buffer's size, into pixels as 565 (key where nothing covers): filled, not freed */
@@ -371,13 +373,12 @@ inline constexpr size_t chunk_bytes = 256 << 10;
 
 struct Chunk
 {
-    Chunk* next;
     u32 seq;                    /* its number, from 1 */
     u32 used;
     alignas(8) std::byte data[chunk_bytes];
 };
 
-/* an operation of type T with extra bytes after it, filled by the caller; nullptr: none (out of memory) */
+/* an operation of type T with extra bytes after it, filled by the caller; nullptr: too large for one */
 void* put(Kind kind, Buf dst, size_t bytes);
 
 /* operations into dst go to route r from now on, 0: into dst (game thread) */
@@ -405,11 +406,12 @@ T* put(Kind kind, Buf dst, size_t extra = 0)
 void flush();                   /* the chunk being filled handed over (game thread) */
 u32 seq_now();                  /* the chunk being filled (game thread) */
 u32 seq_done();                 /* the last chunk the render thread has finished (any thread) */
-bool wait_done(u32 seq, DWORD ms);  /* until chunk seq is finished, at most ms; false: it is not (game thread) */
+bool wait_done(u32 seq, std::chrono::milliseconds most);    /* until chunk seq is finished; false: it is not (game thread) */
 u32 changes(Buf b);             /* operations put into b so far (game thread) */
 
-Chunk* take(DWORD ms);          /* the next chunk, nullptr after ms without one (render thread) */
-void done(Chunk* c);            /* executed: given back */
+std::unique_ptr<Chunk> take(std::chrono::milliseconds most);    /* the next chunk, nullptr: none came, or woken (render thread) */
+void done(std::unique_ptr<Chunk> c);    /* executed: given back */
+void wake();                    /* take() returns now (any thread): a video's frame is there, the render thread is to end */
 bool more_waiting();            /* more chunks after the one taken (render thread) */
 
 }

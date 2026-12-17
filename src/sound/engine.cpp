@@ -1,16 +1,15 @@
-/*
- * PoqHD sound: the device, its context and the engine's thread (engine.hpp).
- */
-#include "engine.hpp"
-#include "streaming.hpp"
-#include "core.h"
-#include "poqhd.h"
-#include "poqhd_com.h"
-#include "sound.h"
+#include "sound/engine.hpp"
+
+#include "base/config.hpp"
+#include "base/log.hpp"
+#include "base/text.hpp"
+#include "sound/sound.hpp"
+#include "sound/streaming.hpp"
+
+#include <wil/resource.h>
 
 #include <array>
 #include <atomic>
-#include <cstdio>
 #include <thread>
 #include <type_traits>
 
@@ -43,17 +42,17 @@ struct Engine
     bool heard = false;
     bool quit = false;
     std::atomic<bool> device_changed = false;
-    win_handle woken;
+    wil::unique_event_nothrow woken;
     std::thread thread;
 };
 
-Engine& g = poqhd_static<Engine>();
+Engine g;
 
 using Attributes = std::array<ALCint, 5>;
 
 Attributes attributes()
 {
-    return { ALC_MONO_SOURCES, max_sources, ALC_HRTF_SOFT, g_poqhd.hrtf ? ALC_TRUE : ALC_FALSE, 0 };
+    return { ALC_MONO_SOURCES, max_sources, ALC_HRTF_SOFT, g_config.hrtf ? ALC_TRUE : ALC_FALSE, 0 };
 }
 
 void log_device()
@@ -62,7 +61,7 @@ void log_device()
 
     alcGetIntegerv(g.device, ALC_HRTF_SOFT, 1, &hrtf);
     alcGetIntegerv(g.device, ALC_FREQUENCY, 1, &rate);
-    poqhd_log("sound: %s, %d Hz, HRTF %s\n", alcGetString(g.device, ALC_ALL_DEVICES_SPECIFIER), rate, hrtf ? "on" : "off");
+    log_line("sound: {}, {} Hz, HRTF {}", alcGetString(g.device, ALC_ALL_DEVICES_SPECIFIER), rate, hrtf ? "on" : "off");
 }
 
 /* from a thread of OpenAL Soft's */
@@ -80,7 +79,7 @@ void follow_device()
     if (g.heard)
         log_device();
     else
-        poqhd_log("sound: no output device\n");
+        log_line("sound: no output device");
 }
 
 /* false: an OpenAL Soft older than 1.25's */
@@ -115,7 +114,7 @@ void run()
             reading = feed_tracks();
         }
 
-        WaitForSingleObject(g.woken, reading ? 50 : INFINITE);
+        g.woken.wait(reading ? 50 : INFINITE);
     }
 }
 
@@ -124,20 +123,18 @@ void run()
 void open()
 {
     Guard guard(g_lock);
-    char path[MAX_PATH];
-
-    snprintf(path, sizeof(path), "%sPoqHD\\soft_oal.dll", g_config.game_path);
+    const std::filesystem::path dll = g_config.game / L"PoqHD\\soft_oal.dll";
 
     /* the import of soft_oal.dll is bound to it on the first call (a delayed import) */
-    if (!LoadLibraryExA(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))
+    if (!LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))
     {
-        poqhd_log("sound: %s not loaded (%lu), no sound\n", path, GetLastError());
+        log_line("sound: {} not loaded ({}), no sound", utf8(dll.native()), GetLastError());
         return;
     }
 
     if (!load_extensions())
     {
-        poqhd_log("sound: %s is too old, no sound\n", path);
+        log_line("sound: {} is too old, no sound", utf8(dll.native()));
         return;
     }
 
@@ -146,7 +143,7 @@ void open()
 
     if (!g.context)
     {
-        poqhd_log("sound: no output device, no sound\n");
+        log_line("sound: no output device, no sound");
 
         if (g.device)
             alcCloseDevice(g.device);
@@ -160,7 +157,7 @@ void open()
     g.heard = true;
     log_device();
 
-    g.woken = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    g.woken.create();
     g.thread = std::thread(run);
 
     const ALCenum event = ALC_EVENT_TYPE_DEFAULT_DEVICE_CHANGED_SOFT;
@@ -192,7 +189,7 @@ void close()
     alcCloseDevice(g.device);
     g.context = nullptr;
     g.device = nullptr;
-    poqhd_log("sound: closed\n");
+    log_line("sound: closed");
 }
 
 bool on()
@@ -207,7 +204,7 @@ bool heard()
 
 void wake()
 {
-    SetEvent(g.woken);
+    g.woken.SetEvent();
 }
 
 void place(ALuint source, const std::optional<Direction>& from, float gain)
@@ -237,11 +234,8 @@ std::vector<int16_t> to_stereo(std::span<const int16_t> samples, unsigned channe
     return out;
 }
 
-}
-
-extern "C" void sound_hrtf_apply()
+void hrtf_apply()
 {
-    using namespace sound;
     Guard guard(g_lock);
 
     if (!on())
@@ -249,4 +243,6 @@ extern "C" void sound_hrtf_apply()
 
     g_ext.alcResetDeviceSOFT(g.device, attributes().data());
     log_device();
+}
+
 }

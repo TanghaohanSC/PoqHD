@@ -159,7 +159,7 @@ later. A pack's redrawn version is let go once uploaded, and read again if its t
 
 Each light painter is an operation: the scene (the world's GPU buffer through the frame's light
 grid), sprites lit per pixel, by row, at one level. On the GPU the light is per pixel, bilinear
-between cell centres (`light_smooth=2`), or the original's per cell (`0`). The effects' glow
+between cell centres. The effects' glow
 (`effect_glow`) is a GPU blend of the 50% effect draws. Neither changes the game's own pixels any
 more: where the game's drawing runs (the development build), it is the original's.
 
@@ -199,9 +199,11 @@ game reads it. The cursor layer (the cursor, an item being dragged) is drawn at 
 the real mouse, so a dragged item is as large as the scaled window's cells it goes into.
 
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
-of its source. The render thread draws that source's GPU buffer into the swap chain (scaled to the
-window, its shape kept, debanded), then the weather, then the layers in the game's order (windows
-with their dims, tooltips, the cursor), then the FPS counter; a video replaces the scene.
+of its source. The render thread composes the frame straight in the swap chain's back buffer: that
+source's GPU buffer (scaled to the window, its shape kept, debanded), then the weather, then the layers in the game's order (windows
+with their dims, tooltips, the cursor), then the FPS counter (text as the
+game's is, DirectWrite glyphs drawn by the GPU); a video replaces the scene, its frames uploaded from
+the decoder's own buffers.
 
 A frame waits for the swap chain (one frame queued) unless the next frame is already in the stream:
 then it is not shown, but its operations are executed (the GPU buffers are persistent). So the
@@ -246,9 +248,10 @@ a device, so that what is made again is what the game has now.
 
 A GPU buffer's or a picture's texture is at most the device's largest (8192 at feature level 10,
 16384 from 11): K is lowered for one that would be larger.
+
 ## 9. Pixels the game reads
 
-The release build carries out none of the game's drawing (`POQHD_GAME_DRAWS`): Gfx3D's drawing
+The release build carries out none of the game's drawing (`game_draws` is false): Gfx3D's drawing
 functions and the light painters are not called (`follow::reference`), and DirectDraw's copies and
 fills are not done in the surfaces' memory. Its buffers hold nothing it drew. What the game learns
 from a drawing call is kept: each returns what Gfx3D's would, 1 if it drew something and 0 if its
@@ -301,26 +304,50 @@ The file `<game>\time` measures the GPU's time for 10 s (timestamp queries): a f
 and at worst, by stage (the operations into the GPU buffers, the scene shown, the weather, the
 layers, the rest), and the first frame operation by operation, its dearest twelve logged.
 
+Where the process hangs, what its threads spend their time on and what its memory holds are asked of
+ProcDump, Windows Performance Recorder and VMMap, which need nothing in the DLL; the
+`ddraw.dll+offset` of an address is found in `build\dev\ddraw.map`.
+
 To come: a 1x 565 shadow of each GPU buffer executing the same operations with the game's own
 arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps), so that a
 difference names the operation that made it.
 
 ## 11. Code
 
-C++23 (clang, libc++, no exceptions, no RTTI), in `src/draw/`:
+C++23 (clang, libc++, no exceptions, no RTTI), built with CMake. What maintained libraries do is
+left to them, each at a fixed version (`CMakeLists.txt`): OpenAL Soft (sound), dr_wav (WAV),
+LodePNG (PNG), stb_image_resize (pictures made smaller), WIL (COM pointers and handles), MinHook
+(hooks); Windows' own DirectWrite draws the text and Media Foundation plays the videos.
+
+`src/draw/`, the drawing:
 
 * `ops.hpp`, `stream.cpp`: the operation records and the stream (game thread → render thread).
 * `gfx3d.hpp`, `gfx3d.cpp`: Gfx3D's object layout, taking its functions over at their thunks.
-* `follow.cpp`: the hooks on Gfx3D, the light painters and DirectDraw → operations; buffers → GPU buffers.
-* `pictures.cpp`: picture entries, hashes, redrawn versions (packs, own files), lifetime.
-* `text.cpp`: lines of text from the characters painted.
-* `ui.cpp`: the window manager, routes, layers, the UI scale, the mouse over scaled windows.
+* `follow.cpp`: the hooks on Gfx3D → operations; buffers → GPU buffers; the results the game is given.
 * `light.cpp`: the light painters followed, the light grid and its factors.
-* `gpu.cpp`, `gpu.hlsl`: the render thread's executor: GPU buffers, shaders, present, layers; the
-  `time` measurement (development).
+* `text.cpp`, `font.cpp`: lines of text from the characters painted; the font in place of the game's.
+* `ui.cpp`: the window manager, routes, layers, the UI scale, the mouse over scaled windows.
+* `pictures.cpp`: picture entries, hashes, redrawn versions (packs, own files), lifetime.
 * `check.cpp` (development): the comparison.
+* `gpu/`, the render thread: `render.cpp` executes the stream and composes the frame, `buffers.cpp`
+  the GPU buffers, `paint.cpp` the drawing operations, `textures.cpp` the pictures' textures,
+  `type.cpp` the glyphs, `device.cpp` the Direct3D 11 device and its swap chain, `gpu.hlsl` the
+  shaders, `measure.cpp` (development) `trace` and `time`.
 
-The DirectDraw emulation, audio, video, settings and the menus' layout stay C.
+The rest of `src/`:
+
+* `main.cpp`, `game/game.cpp`: the DLL's start, and the moment POQ.exe's code is there to be changed.
+* `ddraw/`: DirectDraw as far as the game uses it.
+* `window/`: the game's window, its modes, and the system functions replaced for the game's modules.
+* `game/`: the game's other parts changed: its picture's size, the menus' layout, the settings
+  panel, the files it reads and their mistakes, thumbnails, weather, pacing, camera, GBK text, the
+  closed multiplayer, 4 GB of address space.
+* `sound/` (`docs/audio.md`), `video/`.
+* `base/`: settings, log, files, text, images, patching.
+* `dev/` (development): the pictures saved for the art scripts.
+* `third_party.cpp`: the libraries that are a header.
+
+`tools/hlslc.cpp` compiles the shaders while building: the DLL carries their bytecode.
 
 Removed with this design: record lists and everything around them (carrying, covering, pruning,
 losing, patch pictures, joined pieces), the squares the game's frame showed through, the frame
@@ -353,7 +380,7 @@ original). Each correction:
   counter / 3, a level every three ticks; its last two ticks to black are a Clear. On the GPU the
   level is counter / 3 itself, the shade's two tables around it mixed (`fade_tables`): a step every
   tick, on to black.
-* **Light.** Per cell in the original; per pixel, bilinear between cell centres (`light_smooth=2`).
+* **Light.** Per cell in the original; per pixel, bilinear between cell centres.
 * **Banding.** 16-bit colour steps are smoothed at present (deband).
 * **Silhouettes (flags 0x12).** The game softens a silhouette's edge pixels by hand; the GPU draws
   the silhouette smooth at K.

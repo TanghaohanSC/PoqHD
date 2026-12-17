@@ -1,14 +1,15 @@
 /*
- * PoqHD sound: what is too long to keep whole, played while it is read or
+ * What is too long to keep whole, played while it is read or
  * decoded. With the engine's lock held (engine.hpp).
  */
 #pragma once
 
-#include "engine.hpp"
+#include "sound/engine.hpp"
 
 #include <dr_wav.h>
 
 #include <array>
+#include <filesystem>
 
 namespace sound
 {
@@ -45,7 +46,7 @@ private:
 class Track
 {
 public:
-    bool play(const char* path);
+    bool play(const std::filesystem::path& file);
     void stop();
     bool playing() const;
     void gain(float g) { out_.gain(g); }
@@ -70,7 +71,7 @@ struct Tracks
     Track voice;        /* the dialogues and the chapters' narration */
 };
 
-extern Tracks& g_tracks;
+extern Tracks g_tracks;
 
 bool feed_tracks();
 void stop_tracks();

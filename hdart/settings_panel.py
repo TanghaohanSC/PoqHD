@@ -12,7 +12,7 @@ copied from the 血腥开关 one, the box's bottom edge), then the panel's botto
 band with the buttons. The labels and values are the game's text controls,
 not part of the picture.
 
-The geometry is read from src/poqhd_settings.c and inc/poqhd.h (SETTINGS_* defines); the
+The geometry is read from src/game/settings.hpp (namespace settings::panel); the
 places of the boxes and emblems follow the same rules as the controls there.
 
 usage: python settings_panel.py   (out/ and relayout_work/ in the working folder, see common.py)
@@ -22,22 +22,19 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import WORK, REPO, SRC
+from common import WORK, SRC
 
 OUT = os.path.join(WORK, "out")
 PREVIEW = os.path.join(WORK, "relayout_work")
-SRCS = [os.path.join(SRC, "poqhd_settings.c"), os.path.join(REPO, "inc", "poqhd.h")]
+SETTINGS_HPP = os.path.join(SRC, "game", "settings.hpp")
 HASH = "DBF1DEC0"
 K = 4           # the redrawn panel's scale
 S = 3           # the page file's scale
 
 
-def defines():
-    d = {}
-    for path in SRCS:
-        src = open(path, encoding="utf-8").read()
-        d.update({k: int(v) for k, v in re.findall(r"#define (?:POQHD_)?(SETTINGS_\w+)\s+(-?\d+)", src)})
-    return d
+def geometry():
+    src = open(SETTINGS_HPP, encoding="utf-8").read()
+    return {k: int(v) for k, v in re.findall(r"constexpr int (\w+) = (-?\d+);", src)}
 
 
 def tile_rows(img, y0, y1, n):
@@ -84,8 +81,8 @@ def stone(h, w, ref, seed=1):
 
 
 def main():
-    d = defines()
-    Y0, ADD = d["SETTINGS_Y0"], d["SETTINGS_ADD"]
+    d = geometry()
+    Y0, ADD = d["section_y"], d["section_rows"]
     hd = np.array(Image.open(os.path.join(OUT, HASH + ".png")).convert("RGBA")).astype(np.float32)
     W, H = hd.shape[1] // K, hd.shape[0] // K
     assert (W, H) == (568, 373), (W, H)
@@ -106,7 +103,7 @@ def main():
         sec[:, x0 * K:x1 * K] = tile_rows(hd[:, x0 * K:x1 * K], 240, 322, ADD * K)
 
     # the title strip: the clean right part of the 自动暂停设置 strip, along the box
-    t0, t1 = d["SETTINGS_TITLE_Y"], d["SETTINGS_TITLE_Y"] + 14
+    t0, t1 = d["title_y"], d["title_y"] + 14
     strip = tile_cols(hd, 452, 530, (W - 2 * 34) * K, slice(219 * K, 233 * K))
     sec[(t0 - Y0) * K:(t1 - Y0) * K, 34 * K:(W - 34) * K] = strip
 
@@ -118,19 +115,19 @@ def main():
     # value boxes (the 光影效果 box) and check emblems (the 血腥开关 one)
     box = hd[82 * K:118 * K, 115 * K:279 * K]
     emblem = hd[258 * K:280 * K, 57 * K:79 * K]
-    cols, count = d["SETTINGS_CHOICE_COLS"], d["SETTINGS_CHOICE_COUNT"]
+    cols, count = d["choice_cols"], d["choice_count"]
     for i in range(count):
-        # as poqhd_settings.c: a last row not full is centred
+        # as settings.cpp: a last row not full is centred
         r, first = i // cols, i // cols * cols
         in_row = min(cols, count - first)
-        x = d["SETTINGS_CHOICE_X"] + (i - first) * d["SETTINGS_CHOICE_DX"] + (cols - in_row) * d["SETTINGS_CHOICE_DX"] // 2
-        bx = x + d["SETTINGS_BOX_DX"]
-        by = d["SETTINGS_CHOICE_Y"] + r * d["SETTINGS_CHOICE_DY"] + d["SETTINGS_BOX_DY"] - Y0
+        x = d["choice_x"] + (i - first) * d["choice_dx"] + (cols - in_row) * d["choice_dx"] // 2
+        bx = x + d["box_dx"]
+        by = d["choice_y"] + r * d["choice_dy"] + d["box_dy"] - Y0
         sec[by * K:by * K + box.shape[0], bx * K:bx * K + box.shape[1]] = box
-    for r in range(d["SETTINGS_TOGGLE_ROWS"]):
-        for c in range(d["SETTINGS_TOGGLE_COLS"]):
-            ex = d["SETTINGS_TOGGLE_X"] + c * d["SETTINGS_TOGGLE_DX"]
-            ey = d["SETTINGS_TOGGLE_Y"] + r * d["SETTINGS_TOGGLE_DY"] - Y0
+    for r in range(d["toggle_rows"]):
+        for c in range(d["toggle_cols"]):
+            ex = d["toggle_x"] + c * d["toggle_dx"]
+            ey = d["toggle_y"] + r * d["toggle_dy"] - Y0
             sec[ey * K:ey * K + emblem.shape[0], ex * K:ex * K + emblem.shape[1]] = emblem
 
     page[Y0 * K:(Y0 + ADD) * K] = sec

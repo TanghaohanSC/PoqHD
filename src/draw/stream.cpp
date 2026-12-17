@@ -4,12 +4,15 @@
  * waits when the render thread is far behind (as a GPU's queue holds back a
  * program that draws faster than it).
  */
-#include "ops.hpp"
-
-#include "draw.h"
+#include "draw/ops.hpp"
 
 #include <algorithm>
-#include <cstdlib>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <vector>
 
 namespace draw
 {
@@ -17,23 +20,24 @@ namespace draw
 namespace
 {
 
-constexpr int max_waiting = 256;    /* chunks handed over, not executed: 64 MB */
+constexpr size_t max_waiting = 256;     /* chunks handed over, not executed: 64 MB */
 
-SRWLOCK g_lock = SRWLOCK_INIT;
-CONDITION_VARIABLE g_ready = CONDITION_VARIABLE_INIT;      /* a chunk handed over */
-CONDITION_VARIABLE g_room = CONDITION_VARIABLE_INIT;       /* one executed */
-Chunk* g_head;                      /* handed over, oldest first */
-Chunk* g_tail;
-int g_waiting;
-bool g_woken;                       /* draw_wake: take() returns at once */
-Chunk* g_pool;                      /* given back */
-Chunk* g_fill;                      /* being filled (game thread) */
+std::mutex g_lock;
+std::condition_variable g_ready;        /* a chunk handed over, or wake() */
+std::condition_variable g_room;         /* one executed (the game thread is its only waiter) */
+std::deque<std::unique_ptr<Chunk>> g_waiting;
+size_t g_unfinished;                    /* those waiting and the one being executed */
+std::vector<std::unique_ptr<Chunk>> g_pool;     /* given back */
+bool g_woken;
+std::atomic<u32> g_done;
+
+/* the game thread's */
+std::unique_ptr<Chunk> g_fill;          /* being filled */
 u32 g_seq = 1;
-volatile LONG g_done;
-Route g_route[max_buffers];         /* where operations into a buffer go (game thread) */
-u32 g_changes[max_buffers];         /* operations put into a buffer (game thread) */
-Head* g_last;                       /* the last operation put with a route: its extent not counted yet */
-Rect16 g_extent[max_routes];
+std::array<Route, max_buffers> g_route;     /* where operations into a buffer go */
+std::array<u32, max_buffers> g_changes;     /* operations put into a buffer */
+Head* g_last;                           /* the last operation put with a route: its extent not counted yet */
+std::array<Rect16, max_routes> g_extent;
 
 Rect16 unite(Rect16 a, Rect16 b)
 {
@@ -60,26 +64,25 @@ void settle()
     g_last = nullptr;
 }
 
-Chunk* chunk_new()
+std::unique_ptr<Chunk> chunk_new()
 {
-    AcquireSRWLockExclusive(&g_lock);
-    Chunk* c = g_pool;
+    std::unique_ptr<Chunk> c;
 
-    if (c)
-        g_pool = c->next;
-
-    ReleaseSRWLockExclusive(&g_lock);
-
-    if (!c)
-        c = static_cast<Chunk*>(std::malloc(sizeof(Chunk)));
-
-    if (c)
     {
-        c->next = nullptr;
-        c->seq = g_seq;
-        c->used = 0;
+        std::scoped_lock lock(g_lock);
+
+        if (!g_pool.empty())
+        {
+            c = std::move(g_pool.back());
+            g_pool.pop_back();
+        }
     }
 
+    if (!c)
+        c = std::make_unique_for_overwrite<Chunk>();
+
+    c->seq = g_seq;
+    c->used = 0;
     return c;
 }
 
@@ -89,7 +92,7 @@ void* put(Kind kind, Buf dst, size_t bytes)
 {
     bytes = (bytes + 7) & ~size_t(7);
 
-    if (bytes > chunk_bytes || bytes > 0xFFFF)
+    if (bytes > 0xFFFF)
         return nullptr;
 
     settle();
@@ -97,8 +100,8 @@ void* put(Kind kind, Buf dst, size_t bytes)
     if (g_fill && g_fill->used + bytes > chunk_bytes)
         flush();
 
-    if (!g_fill && !(g_fill = chunk_new()))
-        return nullptr;
+    if (!g_fill)
+        g_fill = chunk_new();
 
     auto* h = reinterpret_cast<Head*>(g_fill->data + g_fill->used);
 
@@ -128,9 +131,7 @@ Rect16 route_extent(Route r)
 void routes_clear()
 {
     settle();
-
-    for (Rect16& e : g_extent)
-        e = {};
+    g_extent.fill({});
 }
 
 Rect16 extent(const Head* h)
@@ -186,60 +187,37 @@ void flush()
 {
     settle();
 
-    Chunk* c = g_fill;
-
-    if (!c || !c->used)
+    if (!g_fill)
         return;
 
-    g_fill = nullptr;
     g_seq++;
-    AcquireSRWLockExclusive(&g_lock);
 
-    while (g_waiting >= max_waiting)
-        SleepConditionVariableSRW(&g_room, &g_lock, INFINITE, 0);
+    {
+        std::unique_lock lock(g_lock);
 
-    if (g_tail)
-        g_tail->next = c;
-    else
-        g_head = c;
+        g_room.wait(lock, [] { return g_unfinished < max_waiting; });
+        g_waiting.push_back(std::move(g_fill));
+        g_unfinished++;
+    }
 
-    g_tail = c;
-    g_waiting++;
-    ReleaseSRWLockExclusive(&g_lock);
-    WakeConditionVariable(&g_ready);
+    g_ready.notify_one();
 }
 
 u32 seq_now()
 {
-    return g_fill ? g_fill->seq : g_seq;
+    return g_seq;
 }
 
 u32 seq_done()
 {
-    return static_cast<u32>(g_done);
+    return g_done;
 }
 
-/* woken by done() (g_room: the game thread is its only waiter) */
-bool wait_done(u32 seq, DWORD ms)
+bool wait_done(u32 seq, std::chrono::milliseconds most)
 {
-    DWORD start = GetTickCount();
+    std::unique_lock lock(g_lock);
 
-    AcquireSRWLockExclusive(&g_lock);
-
-    while (seq_done() < seq)
-    {
-        DWORD spent = GetTickCount() - start;
-
-        if (spent >= ms)
-            break;
-
-        SleepConditionVariableSRW(&g_room, &g_lock, ms - spent, 0);
-    }
-
-    bool done = seq_done() >= seq;
-
-    ReleaseSRWLockExclusive(&g_lock);
-    return done;
+    return g_room.wait_for(lock, most, [&] { return g_done >= seq; });
 }
 
 u32 changes(Buf b)
@@ -247,120 +225,51 @@ u32 changes(Buf b)
     return g_changes[b];
 }
 
-Chunk* take(DWORD ms)
+std::unique_ptr<Chunk> take(std::chrono::milliseconds most)
 {
-    AcquireSRWLockExclusive(&g_lock);
+    std::unique_lock lock(g_lock);
 
-    if (!g_head && ms && !g_woken)
-        SleepConditionVariableSRW(&g_ready, &g_lock, ms, 0);
-
+    g_ready.wait_for(lock, most, [] { return g_woken || !g_waiting.empty(); });
     g_woken = false;
 
-    Chunk* c = g_head;
+    if (g_waiting.empty())
+        return nullptr;
 
-    if (c)
-    {
-        g_head = c->next;
+    auto c = std::move(g_waiting.front());
 
-        if (!g_head)
-            g_tail = nullptr;
-    }
-
-    ReleaseSRWLockExclusive(&g_lock);
+    g_waiting.pop_front();
     return c;
 }
 
-void done(Chunk* c)
+void done(std::unique_ptr<Chunk> c)
 {
-    InterlockedExchange(&g_done, static_cast<LONG>(c->seq));
-    AcquireSRWLockExclusive(&g_lock);
-    c->next = g_pool;
-    g_pool = c;
-    g_waiting--;
-    ReleaseSRWLockExclusive(&g_lock);
-    WakeConditionVariable(&g_room);
+    {
+        std::scoped_lock lock(g_lock);
+
+        g_done = c->seq;
+        g_pool.push_back(std::move(c));
+        g_unfinished--;
+    }
+
+    g_room.notify_one();
+}
+
+void wake()
+{
+    {
+        std::scoped_lock lock(g_lock);
+
+        g_woken = true;
+    }
+
+    g_ready.notify_one();
 }
 
 bool more_waiting()
 {
-    AcquireSRWLockShared(&g_lock);
-    bool more = g_head != nullptr;
-    ReleaseSRWLockShared(&g_lock);
-    return more;
+    std::scoped_lock lock(g_lock);
+
+    return !g_waiting.empty();
 }
 
-/* blobs: in this process, a table of allocations (a shared heap's offsets if the executor moves out) */
-namespace
-{
-
-constexpr int max_blobs = 4096;
-
-SRWLOCK g_blob_lock = SRWLOCK_INIT;
-void* g_blob[max_blobs];        /* [0] unused: blob 0 is none */
-int g_blob_free[max_blobs];
-int g_blob_free_n;
-int g_blob_n = 1;
-
-}
-
-void* blob_new(size_t bytes, Blob* b)
-{
-    void* p = std::malloc(bytes ? bytes : 1);
-
-    *b = 0;
-
-    if (!p)
-        return nullptr;
-
-    AcquireSRWLockExclusive(&g_blob_lock);
-    int i = g_blob_free_n ? g_blob_free[--g_blob_free_n] : g_blob_n < max_blobs ? g_blob_n++ : 0;
-
-    if (i)
-        g_blob[i] = p;
-
-    ReleaseSRWLockExclusive(&g_blob_lock);
-
-    if (!i)
-    {
-        std::free(p);
-        return nullptr;
-    }
-
-    *b = static_cast<Blob>(i);
-    return p;
-}
-
-const void* blob_get(Blob b)
-{
-    AcquireSRWLockShared(&g_blob_lock);
-    const void* p = b && b < static_cast<Blob>(max_blobs) ? g_blob[b] : nullptr;
-    ReleaseSRWLockShared(&g_blob_lock);
-    return p;
-}
-
-void blob_free(Blob b)
-{
-    if (!b || b >= static_cast<Blob>(max_blobs))
-        return;
-
-    AcquireSRWLockExclusive(&g_blob_lock);
-    void* p = g_blob[b];
-
-    g_blob[b] = nullptr;
-
-    if (p)
-        g_blob_free[g_blob_free_n++] = static_cast<int>(b);
-
-    ReleaseSRWLockExclusive(&g_blob_lock);
-    std::free(p);
-}
-
-}
-
-extern "C" void draw_wake()
-{
-    AcquireSRWLockExclusive(&draw::g_lock);
-    draw::g_woken = true;
-    ReleaseSRWLockExclusive(&draw::g_lock);
-    WakeAllConditionVariable(&draw::g_ready);
 }

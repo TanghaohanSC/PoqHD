@@ -1,10 +1,10 @@
 """
 PoqHD redrawn menu pages laid out for 16:9.
 
-  out/<hash>.png (the 800x600 page, 4x) + its layout in poqhd_menus.c
+  out/<hash>.png (the 800x600 page, 4x) + its layout in src/game/pages.hpp
   -> out/<hash>_page.png   (the 1280x720 page, 3x: 3840x2160)
 
-The page's layout (BLOCK tables in src/poqhd_menus.c, read from there) cuts
+The page's layout (the Block tables of src/game/pages.hpp, read from there) cuts
 the 800x600 picture into blocks around its controls and moves each to its
 place on the 1280x720 page; bands are repeated across the page. The blocks
 are kept exactly as they are (the controls drawn over them carry what was
@@ -26,7 +26,7 @@ from common import WORK, SRC, TOOLS, esrgan
 
 OUT = os.path.join(WORK, "out")
 TRIES = os.path.join(WORK, "relayout_work")
-MENUS_C = os.path.join(SRC, "poqhd_menus.c")
+PAGES_HPP = os.path.join(SRC, "game", "pages.hpp")
 os.environ.setdefault("HF_HOME", os.path.join(TOOLS, "flux", "hf"))
 
 PAGE_W, PAGE_H = 1280, 720
@@ -38,11 +38,11 @@ STONE = ("Ancient Chinese Qin dynasty game screen background: a wide panel of da
          "mottled texture, carved frame with key pattern at its edges, same lighting and colours, highly detailed, "
          "plain empty stone in the middle, no text")
 PAGES = {
-    "2E43D9EE": ("g_logo_blocks", None, []),        # title page: the logo on black (the space black, nothing painted)
-    "B5593A4C": ("g_scene_blocks", None, []),       # credits: a palace room fading to black at its sides, on black
-    "3BC55AFA": ("g_frame_blocks", STONE, []),      # two dragons
-    "C694CA72": ("g_frame_blocks", STONE, []),      # two phoenixes
-    "723954C2": ("g_main_blocks",
+    "2E43D9EE": ("logo", None, []),        # title page: the logo on black (the space black, nothing painted)
+    "B5593A4C": ("credits", None, []),       # credits: a palace room fading to black at its sides, on black
+    "3BC55AFA": ("framed", STONE, []),      # two dragons
+    "C694CA72": ("framed", STONE, []),      # two phoenixes
+    "723954C2": ("main_menu",
         "Ancient Chinese Qin dynasty game main menu background: one large dark bronze relief plate, bold engraved gold "
         "inlaid scroll lines, large clear cloud spirals, big running tigers, deer, horses and birds in Warring States style, green "
         "patina, worn dark stone patches, the same engraving continued seamlessly, same lighting and colours, highly "
@@ -54,11 +54,10 @@ PAGES = {
 
 
 def blocks(table):
-    src = open(MENUS_C, encoding="utf-8").read()
-    m = re.search(r"static const BLOCK " + table + r"\[\] =\s*\{(.*?)\};", src, re.S)
-    kinds = {k: int(v) for k, v in re.findall(r"#define (BLOCK_\w+)\s+(\d+)", src)}
-    rows = re.findall(r"\{\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(BLOCK_\w+)\s*\}", m.group(1))
-    return [tuple(int(v) for v in r[:6]) + (kinds[r[6]],) for r in rows]
+    src = open(PAGES_HPP, encoding="utf-8").read()
+    m = re.search(r"constexpr Block " + table + r"\[\] =\s*\{(.*?)\n\};", src, re.S)
+    rows = re.findall(r"\{\s*" + r"(-?\d+),\s*" * 6 + r"Part::(\w+)\s*\}", m.group(1))
+    return [tuple(int(v) for v in r[:6]) + (r[6],) for r in rows]
 
 
 def seam(strip, extra):
@@ -80,10 +79,10 @@ def compose(h):
     page = np.zeros((PAGE_H * S, PAGE_W * S, 4), np.float32)
     known = np.zeros((PAGE_H * S, PAGE_W * S), bool)
     bands = []
-    for x0, y0, x1, y1, dx, dy, kind in blocks(table):
-        if kind == 2:
+    for x0, y0, x1, y1, dx, dy, part in blocks(table):
+        if part == "controls":
             continue
-        if kind == 1:
+        if part == "band":
             if (y0, y1, dy) not in bands:
                 bands.append((y0, y1, dy))
             continue

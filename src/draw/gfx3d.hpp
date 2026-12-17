@@ -10,12 +10,10 @@
  */
 #pragma once
 
-#include <windows.h>
-#include <cstdint>
+#include "base/build.hpp"
+#include "base/patch.hpp"
 
-extern "C" {
-#include "poqhd.h"
-}
+#include <cstdint>
 
 namespace gfx3d
 {
@@ -46,9 +44,12 @@ inline constexpr int pitch = 0x5C;
 inline constexpr int pixels = 0x68;     /* SBMP only */
 inline constexpr int cdd_surface = 0x74;    /* CDD: its IDirectDrawSurface7* */
 
-inline int width(const BYTE* o) { return *reinterpret_cast<const int*>(o + area_w); }
-inline int height(const BYTE* o) { return *reinterpret_cast<const int*>(o + area_h); }
-inline void* vtbl(const BYTE* o) { return *reinterpret_cast<void* const*>(o); }
+inline int width(const BYTE* o) { return at<int>(o, area_w); }
+inline int height(const BYTE* o) { return at<int>(o, area_h); }
+inline void* vtbl(const BYTE* o) { return at<void*>(o); }
+
+/* an object let go (its vtable's deleting destructor) */
+inline void destroy(BYTE* o) { call_virtual<void*>(o, 0, 1); }
 
 /* the classes, by their vtables (exported: ??_7<class>@@6B@) */
 struct Classes
@@ -63,19 +64,19 @@ extern HMODULE g_module;
 
 bool init();
 
-/*
- * The exported function name's thunk sent to hook; the original (the thunk's
- * old target) in *orig. false: not there, or not a thunk.
- */
-bool take(const char* name, void* hook, void** orig);
+void* take_thunk(const char* name, void* hook);
+void* original_of(const char* name);
+
+/* the exported function name's thunk sent to hook: the original (the thunk's old target), null: not there, or not a thunk */
+template <class F> F* take(const char* name, F* hook)
+{
+    return reinterpret_cast<F*>(take_thunk(name, reinterpret_cast<void*>(hook)));
+}
 
 /* the exported function itself, past its thunk whether taken or not: a call of PoqHD's own, not followed */
-void* original(const char* name);
-
-template <class F>
-bool take(const char* name, F hook, F* orig)
+template <class F> F* original(const char* name)
 {
-    return take(name, reinterpret_cast<void*>(hook), reinterpret_cast<void**>(orig));
+    return reinterpret_cast<F*>(original_of(name));
 }
 
 /*
@@ -95,9 +96,6 @@ private:
 };
 
 bool inside();      /* in a call being followed (or PoqHD's own) */
-
-/* the game's own drawing carried out (POQHD_GAME_DRAWS: the development build) */
-inline constexpr bool game_draws = POQHD_GAME_DRAWS != 0;
 
 /*
  * PoqHD's own calls into Gfx3D (a picture's pixels, its alpha channel's, onto

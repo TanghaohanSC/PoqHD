@@ -1,16 +1,14 @@
-/*
- * PoqHD sound: the effects of snd.lib (effects.hpp).
- */
-#include "effects.hpp"
-#include "poqhd.h"
-#include "poqhd_com.h"
+#include "sound/effects.hpp"
+
+#include "base/log.hpp"
+#include "base/text.hpp"
 
 #include <dr_wav.h>
+#include <wil/resource.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <memory>
 #include <string_view>
 #include <unordered_map>
 
@@ -64,20 +62,15 @@ struct Box
     size_t next = 0;        /* the voice */
 };
 
-struct Closer
-{
-    void operator()(FILE* f) const { fclose(f); }
-};
-
 struct Library
 {
-    std::unique_ptr<FILE, Closer> file;
+    wil::unique_file file;
     std::vector<Wave> waves;
     std::vector<Box> boxes;
     int volume = 100;
 };
 
-Library& g = poqhd_static<Library>();
+Library g;
 
 template <class T> bool read(T* to, size_t n)
 {
@@ -138,15 +131,16 @@ bool read_wave(Wave& w)
 
 }
 
-bool load(const char* path)
+bool load(const std::filesystem::path& library)
 {
+    const std::string path = utf8(library.native());
     FileHeader header{};
 
-    g.file.reset(fopen(path, "rb"));
+    g.file.reset(_wfopen(library.c_str(), L"rb"));
 
     if (!g.file || !read(&header, 1) || header.version != 2)
     {
-        poqhd_log("sound: %s %s\n", path, g.file ? "is not a sound library" : "not found");
+        log_line("sound: {} {}", path, g.file ? "is not a sound library" : "not found");
         return false;
     }
 
@@ -155,7 +149,7 @@ bool load(const char* path)
 
     if (!read(boxes.data(), boxes.size()) || !read(waves.data(), waves.size()))
     {
-        poqhd_log("sound: %s is cut short\n", path);
+        log_line("sound: {} is cut short", path);
         return false;
     }
 
@@ -183,7 +177,7 @@ bool load(const char* path)
         }
     }
 
-    poqhd_log("sound: %s, %zu sounds\n", path, static_cast<size_t>(std::ranges::count_if(g.boxes, [](const Box& b) { return !b.waves.empty(); })));
+    log_line("sound: {}, {} sounds", path, std::ranges::count_if(g.boxes, [](const Box& b) { return !b.waves.empty(); }));
     return true;
 }
 

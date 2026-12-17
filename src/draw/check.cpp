@@ -7,95 +7,59 @@
  * the smooth light explain, counts. A buffer with such pixels, or every one
  * when the file says so (keep), is saved as <game>\poqhd_check\<buffer>_{gpu,game}.png.
  */
-#ifdef POQHD_DEV
+#include "draw/draw.hpp"
 
-#include "draw.hpp"
+#include "base/config.hpp"
+#include "base/log.hpp"
 
-#include <cstdio>
 #include <cstdlib>
-
-extern "C" {
-#include "core.h"
-#include "poqhd.h"
-unsigned lodepng_encode32_file(const char* filename, const unsigned char* image, unsigned w, unsigned h);
-}
+#include <format>
 
 namespace draw::check
 {
 
-namespace
+void compare(Buf b, const Image& gpu, const u16* game, bool keep)
 {
-
-constexpr int colour_off = 48;      /* a channel this far off (of 255) */
-
-void save(const char* kind, Buf b, int w, int h, const u8* rgba)
-{
-    char path[MAX_PATH];
-
-    std::snprintf(path, sizeof(path), "%spoqhd_check", g_config.game_path);
-    CreateDirectoryA(path, nullptr);
-    std::snprintf(path, sizeof(path), "%spoqhd_check\\%04d_%dx%d_%s.png", g_config.game_path, b, w, h, kind);
-    lodepng_encode32_file(path, rgba, w, h);
-}
-
-}
-
-void compare(Buf b, const u8* gpu, const u16* game, int w, int h, int s, bool keep)
-{
+    constexpr int colour_off = 48;      /* a channel this far off (of 255) */
+    Image drawn(gpu.w, gpu.h);          /* the game's */
     int keyed = 0, bare = 0, colour = 0;
 
-    for (int i = 0; i < w * h; i++)
+    for (int y = 0; y < gpu.h; y++)
     {
-        const u8* g = gpu + i * 4;
-        u16 v = game[i];
-
-        if (v == key565)
+        for (int x = 0; x < gpu.w; x++)
         {
-            keyed += g[3] >= 128;
-            continue;
+            u16 v = *game++;
+            Rgb8 c = rgb8(v);
+            const u8* g = gpu.at(x, y);
+            u8* o = drawn.at(x, y);
+
+            o[0] = c.r;
+            o[1] = c.g;
+            o[2] = c.b;
+            o[3] = v == key565 ? 0 : 255;
+
+            if (v == key565)
+                keyed += g[3] >= 128;
+            else if (g[3] < 128)
+                bare++;
+            else
+                colour += std::abs(c.r - g[0]) > colour_off || std::abs(c.g - g[1]) > colour_off || std::abs(c.b - g[2]) > colour_off;
         }
-
-        if (g[3] < 128)
-        {
-            bare++;
-            continue;
-        }
-
-        Rgb8 c = rgb8(v);
-
-        colour += std::abs(c.r - g[0]) > colour_off || std::abs(c.g - g[1]) > colour_off || std::abs(c.b - g[2]) > colour_off;
     }
 
-    int off = keyed + bare + colour;
+    int off = keyed + bare + colour, all = gpu.w * gpu.h;
 
-    poqhd_log("check: buffer %d %dx%d at %dx: %.2f%% off (covered where keyed %d, see-through where drawn %d, colour %d)\n", b, w,
-        h, s, 100.0 * off / (w * h), keyed, bare, colour);
+    log_line("check: buffer {} {}x{}: {:.2f}% off (covered where keyed {}, see-through where drawn {}, colour {})", b, gpu.w, gpu.h,
+        100.0 * off / all, keyed, bare, colour);
 
-    if (off * 1000 < w * h && !keep)
+    if (off * 1000 < all && !keep)
         return;
 
-    auto* rgba = static_cast<u8*>(std::malloc(size_t(w) * h * 4));
+    std::filesystem::path folder = g_config.game / L"poqhd_check";
 
-    if (!rgba)
-        return;
-
-    for (int i = 0; i < w * h; i++)
-    {
-        u16 v = game[i];
-        Rgb8 c = rgb8(v);
-        u8* o = rgba + i * 4;
-
-        o[0] = c.r;
-        o[1] = c.g;
-        o[2] = c.b;
-        o[3] = v == key565 ? 0 : 255;
-    }
-
-    save("game", b, w, h, rgba);
-    save("gpu", b, w, h, gpu);
-    std::free(rgba);
+    CreateDirectoryW(folder.c_str(), nullptr);
+    png_write(folder / std::format(L"{:04}_{}x{}_game.png", b, gpu.w, gpu.h), drawn);
+    png_write(folder / std::format(L"{:04}_{}x{}_gpu.png", b, gpu.w, gpu.h), gpu);
 }
 
 }
-
-#endif
