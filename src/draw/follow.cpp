@@ -13,6 +13,7 @@
 #include "pictures.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +35,8 @@ struct Info
     SURFACE* surface;       /* that surface */
     u16 w, h;
     bool live;
-    float scale;            /* relative to the world's (OpScale) */
+    float scale;            /* relative to the world's (OpHold) */
+    bool remade;            /* what it holds the game makes again (OpHold) */
 };
 
 Info g_buf[max_buffers];
@@ -55,7 +57,7 @@ Buf buf_new(int w, int h, Pic pic, BYTE* obj)
         return 0;
     }
 
-    g_buf[b] = { obj, nullptr, static_cast<u16>(w), static_cast<u16>(h), true, 1.0f };
+    g_buf[b] = { obj, nullptr, static_cast<u16>(w), static_cast<u16>(h), true, 1.0f, false };
 
     if (auto* op = put<OpCreate>(Kind::create, b))
     {
@@ -397,6 +399,13 @@ bool mode_rtbmp(BYTE* src, DWORD flags, Mode* m)
         m->cover = *reinterpret_cast<void**>(src + gfx3d::alpha_data) ? Cover::alpha : Cover::key;
         return true;
 
+    case 0x140:
+        /* an item dragged where it cannot go: the cursor's icon through the mask */
+        m->cover = *reinterpret_cast<void**>(src + gfx3d::alpha_data) ? Cover::alpha : Cover::key;
+        m->colour = Colour::mask;
+        m->c1 = static_cast<u16>(field(src, gfx3d::rt_mask));
+        return true;
+
     case 0x280:
         m->blend = Blend::level;
         m->level = static_cast<u8>(std::clamp(field(src, gfx3d::level16), 0, 16));
@@ -477,16 +486,17 @@ void stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
     if (c.empty())
         return;
 
-    /* 0 keyed, 1 opaque; RTBMP 0x100 with its alpha channel; any other draws nothing */
-    Cover cover = flags == 0 ? Cover::key : flags == 1 ? Cover::all : Cover::key;
+    /*
+     * 0 keyed, 1 opaque; an RTBMP's other flags as its Paint has them (Gfx3D's
+     * StretchPaint draws only 0x100 of them, nothing for the others the effects
+     * and the text's icons ask for: drawn, a correction); a buffer's: nothing.
+     */
+    Mode m;
 
-    if (flags > 1)
-    {
-        if (cls_of(src) != Cls::rtbmp || flags != 0x100)
-            return;
-
-        not_yet("RTBMP stretch", flags, src);
-    }
+    if (flags == 1)
+        m.cover = Cover::all;
+    else if (flags && (cls_of(src) != Cls::rtbmp || !mode_rtbmp(src, flags, &m)))
+        return;
 
     auto* op = put<OpStretch>(Kind::stretch, d);
 
@@ -495,10 +505,14 @@ void stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
 
     op->src = s.buf;
     op->pic = s.buf ? no_pic : s.pic;
-    op->cover = cover;
-    op->colour = Colour::source;
-    op->blend = Blend::replace;
+    op->cover = m.cover;
+    op->colour = m.colour;
+    op->blend = m.blend;
     op->light = Light::none;
+    op->level = m.level;
+    op->c0 = m.c0;
+    op->c1 = m.c1;
+    op->table = m.table;
     op->from = { static_cast<i16>(sx), static_cast<i16>(sy), static_cast<i16>(sx + sw), static_cast<i16>(sy + sh) };
     op->to = { static_cast<i16>(x), static_cast<i16>(y), static_cast<i16>(x + dw), static_cast<i16>(y + dh) };
     op->clip = c;
@@ -763,7 +777,8 @@ void TC make_555(BYTE* self, int i, u16* table)
  * 1..3) paints the scene it saved through a CPixelShade's levels (0x500) at
  * counter / 3, in mode 2 at 7 - that (7: a Clear, black): a level every three
  * ticks. On the GPU the level is counter / 3 itself, the shade's two tables
- * around it mixed: a step every tick.
+ * around it mixed: a step every tick. Its two buffers (+0, +4) are made anew
+ * for each fade: not kept.
  */
 constexpr DWORD rva_fade_thunk = 0x7509, rva_fade = 0xA6770;
 
@@ -774,6 +789,9 @@ int TC fade(BYTE* self, BYTE* dst)
 {
     int& counter = *reinterpret_cast<int*>(self + 0x08);
     int mode = *reinterpret_cast<int*>(self + 0x14), was = counter;
+
+    remade(*reinterpret_cast<BYTE**>(self));
+    remade(*reinterpret_cast<BYTE**>(self + 4));
 
     if (mode < 1 || mode > 3 || counter < 0)
         return g_fade(self, dst);
@@ -1483,17 +1501,36 @@ u16 table_of(const u16* lut)
     return static_cast<u16>(i);
 }
 
-void scale(BYTE* dbuf, float ui)
+void hold(Buf b)
+{
+    if (auto* op = put<OpHold>(Kind::hold, b))
+    {
+        op->ui = g_buf[b].scale;
+        op->remade = g_buf[b].remade;
+    }
+}
+
+bool scale(BYTE* dbuf, float ui)
 {
     Buf b = dst_of(dbuf);
 
     if (!b || g_buf[b].scale == ui)
-        return;
+        return false;
 
     g_buf[b].scale = ui;
+    hold(b);
+    return true;
+}
 
-    if (auto* op = put<OpScale>(Kind::scale, b))
-        op->ui = ui;
+void remade(BYTE* dbuf)
+{
+    Buf b = dst_of(dbuf);
+
+    if (!b || g_buf[b].remade)
+        return;
+
+    g_buf[b].remade = true;
+    hold(b);
 }
 
 void uses(Pic p)
@@ -1653,6 +1690,44 @@ void check_all()
 using namespace draw;
 using namespace draw::follow;
 
+/* ---- the game drawing again what the GPU buffers hold (docs/architecture.md, 8) ---- */
+
+namespace
+{
+
+std::atomic<bool> g_repaint;
+
+constexpr DWORD rva_scene = 0x262C4C;                   /* the scene; its view at +0x34 while +0x5C */
+constexpr DWORD rva_view_invalidate_thunk = 0x1BB8;     /* CViewPort::Invalidate(const GRECT*), ret 4 */
+constexpr DWORD rva_view_invalidate = 0x5AE10;
+constexpr int view_buffers[] = { 0xC8, 0xD0, 0xD4, 0xD8 };   /* the view's world buffers and its scratch */
+
+/* the scene's view (CViewPort), none between scenes */
+BYTE* view_now()
+{
+    BYTE* scn = *reinterpret_cast<BYTE**>(reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr)) + rva_scene);
+
+    return scn && *reinterpret_cast<int*>(scn + 0x5C) ? *reinterpret_cast<BYTE**>(scn + 0x34) : nullptr;
+}
+
+/* the world's whole view (its next paint draws every cell) and every window (game thread, between frames) */
+void repaint_now()
+{
+    BYTE* exe = reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr));
+    BYTE* view = view_now();
+
+    if (view && poqhd_jump_target(exe + rva_view_invalidate_thunk) == exe + rva_view_invalidate)
+        reinterpret_cast<void(TC*)(BYTE*, const void*)>(exe + rva_view_invalidate_thunk)(view, nullptr);
+
+    ui::repaint();
+    poqhd_log("draw: the world%s and the windows drawn again\n", view ? "" : " (none)");
+}
+
+}
+void draw::repaint()
+{
+    g_repaint.store(true);
+}
 /* ---- DirectDraw ---- */
 
 extern "C" void draw_surface_made(SURFACE* s)
@@ -1715,6 +1790,7 @@ extern "C" void draw_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* 
     op->colour = Colour::source;
     op->blend = Blend::replace;
     op->light = Light::none;
+    op->table = 0xFFFF;
     op->from = rect16(s);
     op->to = rect16(d);
     op->clip = c;
@@ -1741,6 +1817,14 @@ extern "C" void draw_frame(SURFACE* src, const RECT* s)
 {
     if (!src->gpu)
         return;
+
+    if (g_repaint.exchange(false))
+        repaint_now();
+
+    /* the world's buffers the game draws again when asked */
+    if (BYTE* view = view_now())
+        for (int at : view_buffers)
+            remade(*reinterpret_cast<BYTE**>(view + at));
 
     if (auto* op = put<OpPresent>(Kind::present, src->gpu))
     {

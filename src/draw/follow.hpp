@@ -54,8 +54,11 @@ struct Mode
     u8 flip = 0;
 };
 
-/* dbuf's GPU buffer kept at ui x the world's scale (a window's, shown at the UI size) */
-void scale(BYTE* dbuf, float ui);
+/* dbuf's GPU buffer kept at ui x the world's scale (a window's, shown at the UI size); true: ui changed */
+bool scale(BYTE* dbuf, float ui);
+
+/* what dbuf holds the game makes again (drawn again when asked, or made anew each time it is used): its GPU buffer not kept in memory */
+void remade(BYTE* dbuf);
 
 /* src (its top left at dx, dy) drawn into dst within x, y, w, h and clip */
 void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, const int* clip, Mode m);

@@ -39,7 +39,7 @@ enum class Kind : u8
 {
     create,         /* a GPU buffer for a w x h game buffer, black or a picture */
     release,        /* its game buffer is gone */
-    scale,          /* a buffer kept larger than the world (a window's, shown at the UI size) */
+    hold,           /* how a buffer is held: larger than the world (a window's, at the UI size), drawn again by the game when asked */
     draw,           /* a picture or a buffer drawn into a buffer */
     stretch,        /* the same, scaled */
     fill,           /* a rectangle of one colour */
@@ -137,11 +137,12 @@ struct OpRelease
     Head h;
 };
 
-/* from now on dst at ui x the world's scale, what it shows resampled */
-struct OpScale
+/* from now on dst at ui x the world's scale (what it shows resampled); remade: what it holds the game makes again (not kept) */
+struct OpHold
 {
     Head h;
     float ui;
+    bool remade;
 };
 
 struct OpDraw
@@ -172,6 +173,8 @@ struct OpStretch
     Colour colour;
     Blend blend;
     Light light;
+    u8 level;
+    u16 c0, c1, table;          /* as OpDraw's */
     Rect16 from;                /* in the source */
     Rect16 to;                  /* in dst, scaled into */
     Rect16 clip;

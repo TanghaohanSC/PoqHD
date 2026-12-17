@@ -83,7 +83,41 @@ struct Buffer
     float ui;                   /* its scale relative to the world's */
     int s;                      /* texels a pixel */
     bool live;
+    bool remade;                /* what it holds the game makes again: not kept */
     Tex t;
+    u32 drawn;                  /* the frame (+ 1) it was last drawn into, 0: not yet */
+
+    /* what it holds, kept in memory once it stops changing (a lost device loses the texture) */
+    heap_array<u8> kept;
+    int kept_w, kept_h;         /* its texels */
+    bool kept_now;              /* what the texture holds */
+    u32 copied;                 /* the frame (+ 1) the copy on its way was asked for */
+    com_ptr<ID3D11Texture2D> copy;
+
+    /* drawn into: what is kept no longer what it holds */
+    void touched(u32 frame)
+    {
+        drawn = frame + 1;
+        kept_now = false;
+    }
+
+    /* nothing kept */
+    void unkeep()
+    {
+        copy.reset();
+        kept.reset();
+        kept_w = kept_h = 0;
+        kept_now = false;
+    }
+
+    /* a new buffer, or none */
+    void clear()
+    {
+        t.reset();
+        unkeep();
+        remade = false;
+        drawn = 0;
+    }
 };
 
 /* a picture's textures, while the picture is this entry (gen) */
@@ -605,7 +639,7 @@ void exec_stretch(const OpStretch* op, const Target& t)
     float ky = static_cast<float>(op->from.y1 - op->from.y0) / (op->to.y1 - op->to.y0);
     float map[4] = { kx, ky, op->from.x0 - op->to.x0 * kx, op->from.y0 - op->to.y0 * ky };
 
-    draw_with(t, op->clip, s, op->cover, op->colour, op->blend, op->light, 0, 0, 0, 0, 0xFFFF, map);
+    draw_with(t, op->clip, s, op->cover, op->colour, op->blend, op->light, op->level, op->c0, op->c1, 0, op->table, map);
 }
 
 /* c (565; the key colour: see-through) premultiplied */
@@ -711,35 +745,61 @@ void exec_table(const OpTable* op)
     blob_free(op->lut);
 }
 
+/* the light as last sent, kept to be made again with the device */
+struct LightNow
+{
+    heap_array<u8> levels;
+    int cols, rows, cap;
+    float k[light_levels][4];
+};
+
+LightNow g_light;
+
+/* the light's grid and factors onto the GPU */
+void light_upload()
+{
+    g_grid_ok = false;
+
+    if (g_light.cols > 0 && tex_make(&g.grid, g_light.cols, g_light.rows, DXGI_FORMAT_R8_UINT, false))
+    {
+        g.ctx->UpdateSubresource(g.grid.tex, 0, nullptr, g_light.levels.get(), g_light.cols, 0);
+        g.ctx->PSSetShaderResources(2, 1, g.grid.srv.addr());
+        g_grid_ok = true;
+    }
+
+    g.ctx->UpdateSubresource(g.cb_k, 0, nullptr, g_light.k, 0, 0);
+}
+
 void exec_grid(const OpGrid* op)
 {
     const void* levels = blob_get(op->levels);
+    int n = op->cols * op->rows;
 
-    g_grid_ok = false;
+    g_light.cols = 0;
 
-    if (levels && op->cols > 0 && op->rows > 0 && tex_make(&g.grid, op->cols, op->rows, DXGI_FORMAT_R8_UINT, false))
+    if (levels && op->cols > 0 && op->rows > 0 && n > g_light.cap)
+        g_light.cap = g_light.levels.alloc(n) ? n : 0;
+
+    if (levels && op->cols > 0 && op->rows > 0 && n <= g_light.cap)
     {
-        g.ctx->UpdateSubresource(g.grid.tex, 0, nullptr, levels, op->cols, 0);
-        g.ctx->PSSetShaderResources(2, 1, g.grid.srv.addr());
-        g_grid_ok = true;
+        std::memcpy(g_light.levels.get(), levels, n);
+        g_light.cols = op->cols;
+        g_light.rows = op->rows;
         g_grid_cell = std::max<int>(op->cell, 1);
     }
 
-    float k[light_levels][4] = {};
-
     for (int l = 0; l < light_levels; l++)
         for (int ch = 0; ch < 3; ch++)
-            k[l][ch] = op->k[l][ch];
+            g_light.k[l][ch] = op->k[l][ch];
 
-    g.ctx->UpdateSubresource(g.cb_k, 0, nullptr, k, 0, 0);
+    light_upload();
     blob_free(op->levels);
 }
-
 void exec_create(const OpCreate* op)
 {
     Buffer& f = g_buf[op->h.dst];
 
-    f.t.reset();
+    f.clear();
     f.w = op->w;
     f.h = op->h_;
     f.ui = 1;
@@ -753,7 +813,10 @@ void exec_create(const OpCreate* op)
     float map[4] = { 1, 1, 0, 0 };
 
     if (t.t && src_of(0, op->pic, t, &s))
+    {
         draw_with(t, { 0, 0, op->w, op->h_ }, s, Cover::all, Colour::source, Blend::replace, Light::none, 0, 0, 0, 0, 0xFFFF, map);
+        f.touched(g_frame);
+    }
 }
 
 /* a buffer at another scale: what it shows resampled */
@@ -769,6 +832,7 @@ void rescale(Buf b, float ui)
     Tex old = f.t;
 
     f.t = Tex();
+    f.touched(g_frame);
 
     Target t = buf_target(b);
 
@@ -780,6 +844,113 @@ void rescale(Buf b, float ui)
 
     draw_with(t, { 0, 0, static_cast<i16>(f.w), static_cast<i16>(f.h) }, s, Cover::all, Colour::source, Blend::replace, Light::none,
         0, 0, 0, 0, 0xFFFF, map);
+}
+
+void exec_hold(const OpHold* op)
+{
+    Buffer& f = g_buf[op->h.dst];
+
+    rescale(op->h.dst, op->ui);
+    f.remade = op->remade;
+
+    if (f.remade)
+        f.unkeep();
+}
+
+/*
+ * What the buffers hold kept in memory once they stop changing (settle frames
+ * not drawn into), a copy or two a frame: the device lost, they are made
+ * again from it, as the original's buffers in memory outlived a lost screen.
+ * The buffers that change go on (the world, a window in use) the game draws
+ * again (repaint).
+ */
+constexpr u32 settle = 30;
+
+void keep_settled()
+{
+    int asked = 0;
+
+    for (int b = 1; b < max_buffers; b++)
+    {
+        Buffer& f = g_buf[b];
+
+        if (f.copy)
+        {
+            D3D11_MAPPED_SUBRESOURCE m;
+            HRESULT hr = g.ctx->Map(f.copy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+                continue;
+
+            if (SUCCEEDED(hr))
+            {
+                int w = f.t.w, h = f.t.h;
+
+                /* not drawn into since it was asked for */
+                if (f.drawn <= f.copied && ((w == f.kept_w && h == f.kept_h) || f.kept.alloc(static_cast<size_t>(w) * h * 4)))
+                {
+                    for (int y = 0; y < h; y++)
+                        std::memcpy(f.kept.get() + static_cast<size_t>(y) * w * 4, static_cast<const u8*>(m.pData) + static_cast<size_t>(y) * m.RowPitch,
+                            static_cast<size_t>(w) * 4);
+
+                    f.kept_w = w;
+                    f.kept_h = h;
+                    f.kept_now = true;
+                }
+
+                g.ctx->Unmap(f.copy, 0);
+            }
+
+            f.copy.reset();
+            continue;
+        }
+
+        if (!f.live || f.remade || !f.t.tex || !f.drawn || f.kept_now || g_frame + 1 - f.drawn < settle || asked == 2)
+            continue;
+
+        D3D11_TEXTURE2D_DESC d = {};
+
+        d.Width = f.t.w;
+        d.Height = f.t.h;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = bgra;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        if (SUCCEEDED(g.device->CreateTexture2D(&d, nullptr, f.copy.put())))
+        {
+            g.ctx->CopyResource(f.copy, f.t.tex);
+            f.copied = g_frame + 1;
+            asked++;
+        }
+    }
+}
+
+/* the device made again: the buffers that had stopped changing as they were */
+void restore_kept()
+{
+    int n = 0;
+    size_t bytes = 0;
+
+    for (int b = 1; b < max_buffers; b++)
+    {
+        Buffer& f = g_buf[b];
+
+        if (f.live && f.kept_now && tex_make(&f.t, f.kept_w, f.kept_h, bgra, true))
+        {
+            g.ctx->UpdateSubresource(f.t.tex, 0, nullptr, f.kept.get(), static_cast<UINT>(f.kept_w) * 4, 0);
+            n++;
+#ifdef POQHD_DEV
+            poqhd_log("gpu: buffer %d (%dx%d) as it was kept\n", b, f.w, f.h);
+#endif
+        }
+
+        bytes += static_cast<size_t>(f.kept_w) * f.kept_h * 4;
+    }
+
+    poqhd_log("gpu: %d buffers made again as they were kept (%u MB kept)\n", n, static_cast<unsigned>(bytes >> 20));
 }
 
 /* ---- text ---- */
@@ -1403,12 +1574,12 @@ void exec(const Head* h)
         break;
 
     case Kind::release:
-        g_buf[h->dst].t.reset();
+        g_buf[h->dst].clear();
         g_buf[h->dst].live = false;
         break;
 
-    case Kind::scale:
-        rescale(h->dst, reinterpret_cast<const OpScale*>(h)->ui);
+    case Kind::hold:
+        exec_hold(reinterpret_cast<const OpHold*>(h));
         break;
 
     case Kind::table:
@@ -1437,6 +1608,7 @@ void exec(const Head* h)
 
     default:
         exec_on(h, buf_target(h->dst));
+        g_buf[h->dst].touched(g_frame);
         break;
     }
 }
@@ -1462,6 +1634,9 @@ void k_update(int game_w, int game_h, const VIEWPORT& vp)
     for (int b = 1; b < max_buffers; b++)
         if (g_buf[b].live && g_buf[b].t.tex)
             rescale(static_cast<Buf>(b), g_buf[b].ui);
+
+    /* shown resampled until the game draws them again */
+    repaint();
 }
 
 /* the frame's rain and snow, in the shown buffer's game pixels */
@@ -1766,6 +1941,14 @@ void present(const OpPresent* op)
         g_trace.frames--;
 
     trace_start();
+
+    /* the device lost, as a driver's reset loses it: the file <game>\lost */
+    char lost[MAX_PATH];
+
+    std::snprintf(lost, sizeof(lost), "%slost", g_config.game_path);
+
+    if (DeleteFileA(lost))
+        device_lost(DXGI_ERROR_DEVICE_RESET);
 #endif
 
     auto* over = static_cast<const Over*>(blob_get(op->over));
@@ -1778,6 +1961,7 @@ void present(const OpPresent* op)
     show(op->h.dst, op->r, over, static_cast<const POQHD_PARTICLE*>(blob_get(op->weather)), op->weather_n, true);
     blob_free(op->over);
     blob_free(op->weather);
+    keep_settled();
     g_routed_n = 0;
     g_frame++;
     pic_trim();
@@ -1977,6 +2161,15 @@ void device_lost(HRESULT hr)
         gpu_release();
         Sleep(250);
     }
+
+    if (!g.device)
+        return;
+
+    restore_kept();
+    light_upload();
+
+    /* the others the game draws again */
+    repaint();
 }
 
 }
@@ -2028,7 +2221,10 @@ extern "C" BOOL gpu_release()
     }
 
     for (Buffer& b : g_buf)
+    {
         b.t.reset();
+        b.copy.reset();
+    }
 
     for (PicTex& p : g_pic)
         if (p.made)

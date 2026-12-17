@@ -149,6 +149,41 @@ float outline_alpha(float2 uv)
 }
 
 /*
+ * The source over a target pixel: at uv (bilinear), or where the source is
+ * shrunk (more than a texel and a half a pixel) the mean over the pixel's
+ * footprint duv, up to 8 x 8 samples (StretchPaint drawn small: the map,
+ * a window opening). outline: the original's alpha the same way (mask.y).
+ */
+float4 src_over(float2 uv, float2 duv, out float outline, out bool shrunk)
+{
+    float2 dim;
+    tsrc.GetDimensions(dim.x, dim.y);
+
+    float2 ft = duv * dim;
+    shrunk = max(ft.x, ft.y) > 1.5;
+
+    uint2 n = shrunk ? (uint2)clamp(ceil(ft), 1, 8) : 1;
+    float4 sum = 0;
+    float o = 0;
+
+    [loop] for (uint y = 0; y < n.y; y++)
+    {
+        [loop] for (uint x = 0; x < n.x; x++)
+        {
+            float2 t = uv + ((float2(x, y) + 0.5) / n - 0.5) * duv;
+
+            sum += tsrc.SampleLevel(s_lin, t, 0);
+
+            if (mask.y)
+                o += outline_alpha(t);
+        }
+    }
+
+    outline = o / (n.x * n.y);
+    return sum / (n.x * n.y);
+}
+
+/*
  * A source drawn: which of its pixels cover (alpha: the source's, or within
  * the original's outline, as outline_alpha has it, so that a redrawn picture
  * meets the others as the original did), in which
@@ -157,17 +192,19 @@ float outline_alpha(float2 uv)
  */
 float4 ps_draw(DV i) : SV_Target
 {
-    float4 s = tsrc.Sample(s_lin, i.uv);
+    float outline;
+    bool shrunk;
+    float4 s = src_over(i.uv, fwidth(i.uv), outline, shrunk);
     float a = s.a;
     float3 c = straight(s);
     uint colour = mode.y, blend = mode.z;
 
     if (mask.y)
     {
-        a = outline_alpha(i.uv);
+        a = outline;
 
-        /* drawn by the key or whole: every pixel in it */
-        if (mode.x != 1)
+        /* drawn by the key or whole: every pixel in it (shrunk: its share of the pixel) */
+        if (mode.x != 1 && !shrunk)
             a = a > 0;
     }
 

@@ -114,8 +114,12 @@ form (shader `kind`), and for the check a 1x 565 form that is the loop's own ari
 
 Lookup tables the game builds (CPixelShade, the declined tables, the light painters' 18 remap
 tables) are read when they are built and turned into per-channel curves for the GPU; the check uses
-the tables themselves. Modes still to be decoded from the disassembly (0x12's edge, 0x908, 0x2000,
-RotatePaint's arguments, 8-bit sources) are decoded before they are implemented, not guessed.
+the tables themselves.
+
+What the game reaches (`analysis/paint_modes_used.md`, every paint call of POQ.exe traced): of the
+modes above, not RTBMP 4, 0x104, 0x184, 0x2000, nor 0x908 of either (its light is POQ's own loops,
+the light painters), nor RotatePaint, nor an 8-bit source (every picture in the game's files is 16-bit
+565). They are not implemented: a paint in one of them is logged (development) and draws nothing.
 
 ## 5. Pictures
 
@@ -201,18 +205,29 @@ the view into for it, at K.
 
 ## 8. The scale K, and GPU buffers made again
 
-K = ⌈the screen's pixels per game pixel⌉, 2 to 4. When the window changes size so that K changes,
-or the device is lost, the GPU buffers are made again by the game drawing again:
+K = ⌈the screen's pixels per game pixel⌉, 1 to 4. When the window changes size so that K changes,
+every GPU buffer is resampled to the new K at once, and the game is asked to draw again what it can
+(`draw::repaint`; done on the game thread before its next frame):
 
-* the world: the scene's `Invalidate(NULL)` (the game's own whole-world repaint);
-* the back buffer, dialogue and tooltip buffers: drawn again every frame or every use;
-* UI windows: the window manager's repaint of all windows (to be found), also when the UI size
-  changes their scale;
-* a lost device: the primary reported lost, so the game restores and repaints as DirectDraw games do.
+* the world: the view's `Invalidate(NULL)` (CViewPort, POQ.exe `0x5AE10`): its next paint draws
+  every cell, object and fog strip of the view;
+* the UI: every top-level window's `Invalidate(NULL, FALSE)` (CUIObject, `0x181590`; the game has
+  no repaint of all windows), hidden ones drawn when they are shown. A window whose scale changes
+  (the UI size, a window of another size) is invalidated as its scale changes.
 
-Until a GPU buffer is made again at the new K, the old one is drawn scaled. The development build logs a
-GPU buffer still at an old K after a second: a buffer nothing makes the game draw again.
+A **lost device** (a driver reset) is made again with everything on it. Of the GPU buffers:
 
+* what the game makes again — the world's buffers, the windows', and the scratch buffers it fills
+  anew each time it uses them (the scene fade's two, the tooltips') — the game thread marks
+  (`follow::remade`, an `OpHold`), and the game draws it again as above;
+* the others (a panel's buffer drawn once, the weather's drops, a speech bubble) are kept in memory
+  once they have not changed for 30 frames (read back, two a frame at most), and made again from
+  that copy, as the original's buffers in system memory outlived a lost screen. In the village:
+  six buffers, 2 MB at K = 2;
+* the light's grid and factors are kept as last sent and uploaded again; pictures and glyphs are
+  uploaded again as they are next drawn.
+
+The game is not told: its own buffers are intact, so nothing of its restoring runs.
 ## 9. Pixels the game reads
 
 Without the game's own drawing (release), its buffers hold nothing; the places it reads them are as
@@ -237,6 +252,9 @@ The file `<game>\trace`, `buffer x0 y0 x1 y1 [frames]`, logs every operation exe
 rectangle of that buffer for that many frames (1): what drew a pixel, in order, with its picture's
 hash and whether its redrawn version was used; a line of text with its characters, their places and
 advances.
+
+The file `<game>\lost` loses the device as a driver's reset does (section 8): the buffers made
+again from their kept copies are logged.
 
 To come: a 1x 565 shadow of each GPU buffer executing the same operations with the game's own
 arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps), so that a
@@ -294,3 +312,8 @@ original). Each correction:
   blanks (a tooltip line's leading tabs) are not text.
 * **The UI at its own size.** Windows, tooltips, the cursor and a dragged item at the UI size.
 * **Frames.** The newest frame at each refresh, at most a frame late (section 7).
+* **Scaled paints.** Gfx3D's StretchPaint draws an RTBMP only with flags 0, 1 and 0x100: the others
+  the scaled effects (their data's flags) and the text's inline icons (`&2`, `&3`) ask for drew
+  nothing. The GPU draws them in their modes. A paint drawn smaller (the map) is averaged over each
+  pixel's footprint, not sampled at one point.
+* **Lost devices.** Buffers the game drew once are kept and come back (section 8).

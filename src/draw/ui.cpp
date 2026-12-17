@@ -46,6 +46,8 @@ constexpr DWORD rva_dlg_isshow = 0x7072;
 constexpr DWORD rva_dlg_style = 0x2E00;
 constexpr DWORD rva_xmouse_thunk = 0x65EB;          /* XMOUSE::Paint(DBUF* dst), ret 4 */
 constexpr DWORD rva_xmouse = 0xA05E0;
+constexpr DWORD rva_invalidate_thunk = 0x4381;     /* CUIObject::Invalidate(const GRECT*, BOOL), ret 8 */
+constexpr DWORD rva_invalidate = 0x181590;
 
 /* the windows' Paint(device, pass) (vtable + D8h): CDialogBox's, and the two that override it */
 constexpr struct
@@ -66,6 +68,7 @@ constexpr int dev_dbuf = 0x04;                          /* CGfxRenderDevice: its
 
 /* CToolTipManager: its tooltips (a list: +0 next, +8 the tooltip); a tooltip's Paint(device, pass) at vtable + D4h */
 constexpr int tips_list = 0x20;
+constexpr int tips_device = 0x18;     /* its scratch (screen size): what is under a tooltip darkened in it */
 constexpr int tip_paint = 0xD4;
 
 constexpr int max_windows = 32;
@@ -78,6 +81,7 @@ using DevPaint = int(TC*)(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
 using TipPaint = int(TC*)(BYTE* self, BYTE* dev, int pass);
 using XmousePaint = int(TC*)(BYTE* self, BYTE* dst);
 using DlgGet = int(TC*)(BYTE* self);
+using Invalidate = void(TC*)(BYTE* self, const void* rect, BOOL parent);
 
 BYTE* g_base;
 bool g_on;
@@ -87,6 +91,7 @@ TipPaint g_tips_paint;
 XmousePaint g_xmouse_paint;
 MgrPaint g_dlg_paint[3];
 DlgGet g_isshow, g_style;
+Invalidate g_invalidate;
 
 /* where a piece of UI is shown: p -> p x k + o */
 struct Place
@@ -213,44 +218,57 @@ BYTE* dbuf_of(BYTE* dev)
     return dev ? *reinterpret_cast<BYTE**>(dev + dev_dbuf) : nullptr;
 }
 
-/* the visible top-level windows that are not full screen, bottom first */
-void collect()
+/* the top-level windows open (dlg_shown; hidden ones among them) that have a buffer, bottom first */
+template <class F>
+void each_window(F f)
 {
     BYTE* mgr = *reinterpret_cast<BYTE**>(g_base + rva_mgr_instance);
+    BYTE* head = mgr ? *reinterpret_cast<BYTE**>(mgr + 0x1C) : nullptr;
 
-    g_f.n = 0;
-
-    if (!mgr)
-        return;
-
-    BYTE* head = *reinterpret_cast<BYTE**>(mgr + 0x1C);
-
-    for (BYTE* node = *reinterpret_cast<BYTE**>(head); node && node != head && g_f.n < max_windows;
-         node = *reinterpret_cast<BYTE**>(node))
+    for (BYTE* node = head ? *reinterpret_cast<BYTE**>(head) : nullptr; node && node != head; node = *reinterpret_cast<BYTE**>(node))
     {
         BYTE* dlg = *reinterpret_cast<BYTE**>(node + 8);
 
-        if (!dlg || !*reinterpret_cast<BYTE**>(dlg + dlg_device) || !*reinterpret_cast<int*>(dlg + dlg_shown))
-            continue;
+        if (dlg && *reinterpret_cast<BYTE**>(dlg + dlg_device) && *reinterpret_cast<int*>(dlg + dlg_shown) && !f(dlg))
+            return;
+    }
+}
 
+/* a window's buffer: drawn again when asked, as sharp as it is shown (at another scale: drawn again now) */
+void hold(BYTE* dlg, float k)
+{
+    BYTE* dbuf = dbuf_of(*reinterpret_cast<BYTE**>(dlg + dlg_device));
+
+    follow::remade(dbuf);
+
+    if (follow::scale(dbuf, k) && g_invalidate)
+        g_invalidate(dlg, nullptr, FALSE);
+}
+
+/* the visible top-level windows that are not full screen, bottom first */
+void collect()
+{
+    g_f.n = 0;
+
+    each_window([](BYTE* dlg) {
         int x = *reinterpret_cast<int*>(dlg + dlg_x), y = *reinterpret_cast<int*>(dlg + dlg_y);
         int w = *reinterpret_cast<int*>(dlg + dlg_w), h = *reinterpret_cast<int*>(dlg + dlg_h);
 
-        if (w <= 0 || h <= 0 || (w >= screen_w() * 9 / 10 && h >= screen_h() * 8 / 10))
-            continue;
-
-        if (!g_isshow(dlg) || (g_style(dlg) & 0x200))
-            continue;
+        if (w <= 0 || h <= 0 || (w >= screen_w() * 9 / 10 && h >= screen_h() * 8 / 10) || !g_isshow(dlg) || (g_style(dlg) & 0x200))
+        {
+            follow::remade(dbuf_of(*reinterpret_cast<BYTE**>(dlg + dlg_device)));
+            return true;
+        }
 
         Window& win = g_f.win[g_f.n++];
 
         win = { dlg, route_new(), x, y, w, h,
             anchor(w, h, *reinterpret_cast<int*>(dlg + dlg_rest_x), *reinterpret_cast<int*>(dlg + dlg_rest_y)) };
 
-        /* its buffer as sharp as it is shown */
-        follow::scale(dbuf_of(*reinterpret_cast<BYTE**>(dlg + dlg_device)), win.at.k);
-    }
+        hold(dlg, win.at.k);
 
+        return g_f.n < max_windows;
+    });
     AcquireSRWLockExclusive(&g_lock);
     std::memcpy(g_hit, g_f.win, sizeof(Window) * g_f.n);
     g_hit_n = g_f.n;
@@ -259,8 +277,19 @@ void collect()
 
 int TC mgr_paint(BYTE* self, BYTE* dev, int pass)
 {
-    if (!active() || !dev || !(pass & 2))
+    if (!dev || !(pass & 2))
         return g_mgr_paint(self, dev, pass);
+
+    if (!active())
+    {
+        /* the UI at the world's scale */
+        each_window([](BYTE* dlg) {
+            hold(dlg, 1.0f);
+            return true;
+        });
+
+        return g_mgr_paint(self, dev, pass);
+    }
 
     g_f.screen_dev = dev;
     g_f.screen = follow::dst_of(dbuf_of(dev));
@@ -382,6 +411,9 @@ Place tip_place(Rect16 e)
 /* CToolTipManager::Paint, as the game has it, each tooltip on its route */
 int TC tips_paint(BYTE* self, BYTE* dev, int pass)
 {
+    /* made anew for each tooltip */
+    follow::remade(dbuf_of(*reinterpret_cast<BYTE**>(self + tips_device)));
+
     Buf screen = active() && dev ? follow::dst_of(dbuf_of(dev)) : 0;
 
     if (!screen)
@@ -438,6 +470,16 @@ int TC xmouse_paint(BYTE* self, BYTE* dst)
 
 }
 
+/* every window drawn again at its next paint, a hidden one when shown (the game has no such call: each window's Invalidate) */
+void repaint()
+{
+    if (g_invalidate)
+        each_window([](BYTE* dlg) {
+            g_invalidate(dlg, nullptr, FALSE);
+            return true;
+        });
+}
+
 /* the frame's list of routes (OpPresent's over), and a new frame begun (game thread) */
 Blob frame()
 {
@@ -477,6 +519,9 @@ void init()
         poqhd_log("ui: POQ.exe not as expected, the UI is not shown at its own size\n");
         return;
     }
+
+    if (poqhd_jump_target(g_base + rva_invalidate_thunk) == g_base + rva_invalidate)
+        g_invalidate = reinterpret_cast<Invalidate>(g_base + rva_invalidate_thunk);
 
     g_isshow = reinterpret_cast<DlgGet>(g_base + rva_dlg_isshow);
     g_style = reinterpret_cast<DlgGet>(g_base + rva_dlg_style);

@@ -26,7 +26,11 @@ namespace ui
 {
 void init();
 Blob frame();               /* the frame's routes (an Over), a new frame begun */
+void repaint();             /* every window drawn again into its buffer at its next paint, a hidden one when shown (game thread) */
 }
+
+/* everything the GPU buffers hold drawn again by the game, between its next frames: K changed, the device was lost (any thread) */
+void repaint();
 
 #ifdef POQHD_DEV
 namespace check
