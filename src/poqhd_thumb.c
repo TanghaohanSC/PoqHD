@@ -17,6 +17,8 @@
  *   save written over without it is not shown with an old one).
  * - A dialog reading a .scn makes the PNG beside it with its picture's hash
  *   that picture's redrawn version (poqhd_hdart_redrawn_file).
+ * - Saving over a save deletes the old PNGs; deleting one (the dialogs' 删除,
+ *   DeleteFileA on each of its files) deletes them with its .scn.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -51,6 +53,7 @@ static BYTE* g_base;
 static CREATESBMPPROC g_create_sbmp;
 static SAVEXBMPROC g_save_orig;
 static FOPENPROC g_fopen;
+static BOOL(WINAPI* g_delete)(const char* name);
 
 /* the thumbnail made, until it is written: what its redrawn version is drawn from */
 typedef struct
@@ -157,6 +160,24 @@ static FILE* __cdecl thumb_fopen(const char* name, const char* mode)
     }
 
     return f;
+}
+
+/* a save deleted (the dialogs' 删除 deletes its files one by one): its redrawn thumbnails with its .scn */
+static BOOL WINAPI thumb_delete(const char* name)
+{
+    BOOL ok = g_delete(name);
+    size_t n = name ? strlen(name) : 0;
+    char full[MAX_PATH];
+
+    if (n > 4 && _stricmp(name + n - 4, ".scn") == 0)
+    {
+        DWORD len = GetFullPathNameA(name, sizeof(full), full, NULL);
+
+        if (len && len < sizeof(full))
+            thumb_pngs(full, TRUE);
+    }
+
+    return ok;
 }
 
 /* reduced to the size it is shown at, written and given to hdart */
@@ -389,6 +410,11 @@ void poqhd_thumb_init()
         poqhd_log("thumb: fopen import not found, the game's own\n");
         return;
     }
+
+    g_delete = (BOOL(WINAPI*)(const char*))poqhd_patch_import((HMODULE)g_base, "KERNEL32.dll", "DeleteFileA", (void*)thumb_delete);
+
+    if (!g_delete)
+        poqhd_log("thumb: DeleteFileA import not found, a deleted save's redrawn thumbnails stay\n");
 
     DWORD old_protect;
 
