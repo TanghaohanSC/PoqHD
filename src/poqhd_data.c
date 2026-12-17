@@ -29,8 +29,9 @@
  *    Swapped. attribT's notes of Unique26_6b / 7a / 8a (札甲, 连环锁子甲,
  *    鱼鳞甲, as the items using them) were one off.
  *  - item_22, item_8: 普通短戈's Tcon_50 and 龙鳞刀's Tmpmax_150 have no
- *    chance (empty: 0), so they never came. 20 as 巴蜀柳叶刀's Tcon_50, 8 as
- *    the other grade 6-7 blades.
+ *    chance (empty: 0), so they never came. 20 as 巴蜀柳叶刀's Tcon_50; 龙鳞刀
+ *    alone has Tmpmax_150: 8, as the second affix of the blades next to it
+ *    (吴越金钩, 百炼刀 8; 烈焰锯 10).
  *  - npc_jr: 宋季's life is 210 with the factor 140; everywhere else the
  *    factor is 0.35 (or 0.25) of the life, 140 always of 400. 400.
  *  - npc_jr, npc_bxw: the column 移动速度 is a move speed bonus (POQ.exe:
