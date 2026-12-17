@@ -33,6 +33,11 @@
  *    the other grade 6-7 blades.
  *  - npc_jr: 宋季's life is 210 with the factor 140; everywhere else the
  *    factor is 0.35 (or 0.25) of the life, 140 always of 400. 400.
+ *  - npc_jr, npc_bxw: the column 移动速度 is a move speed bonus (POQ.exe:
+ *    speed x (100 + v*150/(v+150)) / 100); 391 fighters have 6 (+5%). The
+ *    bosses, the story people and five monsters have planning notes there
+ *    instead (lv35, 秦法师, team...), read as 0: 5% slower than their kind.
+ *    6, as all the others.
  *  - music: 赵高府邸's three levels (zgfd_level1..3) come twice; the first
  *    rows (its own music, fights 1 / 2 / 4) are the ones read, the later
  *    ones (no music, fight 1) a leftover that only misleads: left out.
@@ -53,7 +58,8 @@ typedef enum
     FIX_CELL,       /* row whose cell `key_col` is `key`: cell `col` from `from` to `to` */
     FIX_ID,         /* the first row whose first cell is `from`: named `to` (when `to` is not a row yet) */
     FIX_ROW,        /* a row as the row whose first cell is `key`, named `to`, its cells `from` made `value` */
-    FIX_DROP        /* a later row whose first cell is `key` again, its cell `col` `from`: left out (the first is the one read) */
+    FIX_DROP,       /* a later row whose first cell is `key` again, its cell `col` `from`: left out (the first is the one read) */
+    FIX_TEXT        /* cells of column `col` (below the header, `key_col` rows) that are text, not a number: made `to` */
 } FIX_KIND;
 
 typedef struct
@@ -85,6 +91,8 @@ static const FIX g_fixes[] = {
     { "item_22.txt", FIX_CELL, 2, "putongduange", 24, "", "20", NULL },
     { "item_8.txt", FIX_CELL, 2, "longlindao", 24, "", "8", NULL },
     { "npc_jr.txt", FIX_CELL, 2, "songji", 5, "210", "400", NULL },
+    { "npc_jr.txt", FIX_TEXT, 4, NULL, 3, NULL, "6", NULL },
+    { "npc_bxw.txt", FIX_TEXT, 4, NULL, 3, NULL, "6", NULL },
     { "music.txt", FIX_DROP, 0, "zgfd_level1", 2, "fight1", NULL, NULL },
     { "music.txt", FIX_DROP, 0, "zgfd_level2", 2, "fight1", NULL, NULL },
     { "music.txt", FIX_DROP, 0, "zgfd_level3", 2, "fight1", NULL, NULL },
@@ -218,8 +226,12 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
 
             if (r >= 0 && f->col < t->cells[r] && strcmp(t->rows[r][f->col], from) == 0)
             {
-                t->rows[r][f->col] = _strdup(to);
-                ok = t->rows[r][f->col] != NULL;
+                char* d = _strdup(to);
+
+                if (d)
+                    t->rows[r][f->col] = d;
+
+                ok = d != NULL;
             }
         }
         else if (f->kind == FIX_ID)
@@ -237,8 +249,12 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
 
                 if (again >= 0)
                 {
-                    t->rows[r][0] = _strdup(to);
-                    ok = t->rows[r][0] != NULL;
+                    char* d = _strdup(to);
+
+                    if (d)
+                        t->rows[r][0] = d;
+
+                    ok = d != NULL;
                 }
             }
         }
@@ -298,6 +314,29 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
                 t->n -= n;
                 ok = TRUE;
             }
+        }
+        else if (f->kind == FIX_TEXT)
+        {
+            int made = 0;
+
+            for (int r = f->key_col; r < t->n; r++)
+            {
+                const char* s = f->col < t->cells[r] ? t->rows[r][f->col] : "";
+                char* end;
+
+                strtod(s, &end);
+
+                char* d = *s && *end ? _strdup(to) : NULL;
+
+                if (d)
+                {
+                    t->rows[r][f->col] = d;
+                    made++;
+                }
+            }
+
+            poqhd_log("data: %s column %d: %d notes made %s\n", table, f->col, made, f->to);
+            ok = made > 0;
         }
 
         if (ok)
