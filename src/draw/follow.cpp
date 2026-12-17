@@ -41,6 +41,24 @@ struct Info
 };
 
 Info g_buf[max_buffers];
+
+/* its game buffer's pixels (16 bits), *pitch their row's bytes; nullptr: none */
+BYTE* game_pixels(const Info& f, int* pitch)
+{
+    /* a surface with a GPU buffer is 16 bits (ddraw_obj.c) */
+    if (f.surface)
+    {
+        *pitch = f.surface->pitch;
+        return f.surface->surface;
+    }
+
+    if (!f.obj || f.obj[gfx3d::bpp] != 16)
+        return nullptr;
+
+    *pitch = *reinterpret_cast<int*>(f.obj + gfx3d::pitch);
+    return *reinterpret_cast<BYTE**>(f.obj + gfx3d::pixels);
+}
+
 Buf g_free[max_buffers];
 int g_free_n;
 int g_next = 1;
@@ -79,6 +97,7 @@ void buf_free(Buf b)
         return;
 
     put<OpRelease>(Kind::release, b);
+    route(b, 0);
     g_buf[b].live = false;
     g_free[g_free_n++] = b;
 }
@@ -449,6 +468,60 @@ bool mode_rtbmp(BYTE* src, DWORD flags, Mode* m)
 /* ---- a paint ---- */
 
 /* a paint, followed if follow (the outermost call); true: it draws anything */
+/* s (its top left at dx, dy) drawn into d within clip, as m has it */
+void put_draw(Buf d, const Source& s, const Mode& m, int dx, int dy, Rect16 clip)
+{
+    auto* op = put<OpDraw>(Kind::draw, d);
+
+    if (!op)
+        return;
+
+    op->src = s.buf;
+    op->pic = s.buf ? no_pic : s.pic;
+    op->cover = m.cover;
+    op->colour = m.colour;
+    op->blend = m.blend;
+    op->light = m.light;
+    op->flip = m.flip;
+    op->level = m.level;
+    op->c0 = m.c0;
+    op->c1 = m.c1;
+    op->dx = static_cast<i16>(dx);
+    op->dy = static_cast<i16>(dy);
+    op->clip = clip;
+    op->lv = m.lv;
+    op->table = m.table;
+    op->grid = m.grid;
+
+    if (!s.buf)
+        uses(s.pic);
+}
+
+/* from of s drawn over to of d within clip, as m has it (unlit) */
+void put_stretch(Buf d, const Source& s, const Mode& m, Rect16 from, Rect16 to, Rect16 clip)
+{
+    auto* op = put<OpStretch>(Kind::stretch, d);
+
+    if (!op)
+        return;
+
+    op->src = s.buf;
+    op->pic = s.buf ? no_pic : s.pic;
+    op->cover = m.cover;
+    op->colour = m.colour;
+    op->blend = m.blend;
+    op->light = Light::none;
+    op->level = m.level;
+    op->c0 = m.c0;
+    op->c1 = m.c1;
+    op->table = m.table;
+    op->from = from;
+    op->to = to;
+    op->clip = clip;
+
+    if (!s.buf)
+        uses(s.pic);
+}
 bool paint(BYTE* src, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip, u8 flip, bool follow)
 {
     if (!src || !dst || IsBadReadPtr(src, 0x70) || IsBadReadPtr(dst, 0x78))
@@ -500,42 +573,38 @@ bool stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
         return true;
 
     /*
-     * 0 keyed, 1 opaque; an RTBMP's other flags as its Paint has them (Gfx3D's
-     * StretchPaint draws only 0x100 of them, nothing for the others the effects
-     * and the text's icons ask for: drawn, a correction); a buffer's: nothing.
+     * A buffer's 0 keyed, 1 opaque, nothing for the others. An RTBMP's as its
+     * Paint has them, 0 and 1 both keyed (its RLE copy): Gfx3D's StretchPaint
+     * draws only 0x100 of the others, nothing for those the effects and the
+     * text's icons ask for (drawn, a correction).
      */
     Mode m;
+    bool rtbmp = cls_of(src) == Cls::rtbmp;
 
-    if (flags == 1)
+    if (rtbmp ? !mode_rtbmp(src, flags, &m) : flags > 1)
+        return true;
+
+    if (!rtbmp && flags == 1)
         m.cover = Cover::all;
-    else if (flags && (cls_of(src) != Cls::rtbmp || !mode_rtbmp(src, flags, &m)))
-        return true;
 
-    auto* op = put<OpStretch>(Kind::stretch, d);
+    /* with its alpha channel: the entry of the alpha the part shown has */
+    if (m.cover == Cover::alpha)
+    {
+        int cx = std::max(sx, 0), cy = std::max(sy, 0);
 
-    if (!op)
-        return true;
+        s.pic = pictures::of_alpha(s.pic, src, cx, cy, std::min(sx + sw, s.w) - cx, std::min(sy + sh, s.h) - cy);
 
-    op->src = s.buf;
-    op->pic = s.buf ? no_pic : s.pic;
-    op->cover = m.cover;
-    op->colour = m.colour;
-    op->blend = m.blend;
-    op->light = Light::none;
-    op->level = m.level;
-    op->c0 = m.c0;
-    op->c1 = m.c1;
-    op->table = m.table;
-    op->from = { static_cast<i16>(sx), static_cast<i16>(sy), static_cast<i16>(sx + sw), static_cast<i16>(sy + sh) };
-    op->to = { static_cast<i16>(x), static_cast<i16>(y), static_cast<i16>(x + dw), static_cast<i16>(y + dh) };
-    op->clip = c;
+        if (s.pic == no_pic)
+        {
+            not_yet("RTBMP", 0x100 | 0x4000000, src);
+            return true;
+        }
+    }
 
-    if (!s.buf)
-        uses(s.pic);
-
+    put_stretch(d, s, m, { static_cast<i16>(sx), static_cast<i16>(sy), static_cast<i16>(sx + sw), static_cast<i16>(sy + sh) },
+        { static_cast<i16>(x), static_cast<i16>(y), static_cast<i16>(x + dw), static_cast<i16>(y + dh) }, c);
     return true;
 }
-
 void fill(Buf d, Rect16 r, u16 colour)
 {
     if (!d || r.empty())
@@ -769,7 +838,7 @@ void table_send(u16 id)
 }
 
 using MakeTable = void(TC*)(BYTE* self, int i, u16* table);
-MakeTable g_make_565, g_make_555;
+MakeTable g_make_565;
 
 void TC make_565(BYTE* self, int i, u16* table)
 {
@@ -778,11 +847,6 @@ void TC make_565(BYTE* self, int i, u16* table)
     for (int k = 0; k < g_tables; k++)
         if (g_table[k].lut == table)
             g_table[k].dirty = true;
-}
-
-void TC make_555(BYTE* self, int i, u16* table)
-{
-    g_make_555(self, i, table);
 }
 
 /* ---- the scene fade (POQ.exe) ---- */
@@ -931,70 +995,34 @@ CreateSbmpF g_create_sbmp;
  */
 #define RESULT(...) result(drawn, [&] { return __VA_ARGS__; }, __builtin_return_address(0))
 
-int TC dbuf_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
+/* a part of a buffer or picture: DBUF, SBMP, RTBMP, CDD */
+template <PaintLong* orig>
+int TC paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
     bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
 
-    return RESULT(g_dbuf_paint(self, dst, x, y, w, h, sx, sy, flags, clip));
+    return RESULT((*orig)(self, dst, x, y, w, h, sx, sy, flags, clip));
 }
 
-int TC sbmp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
-{
-    gfx3d::Inside in;
-    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
-
-    return RESULT(g_sbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip));
-}
-
-int TC rtbmp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
-{
-    gfx3d::Inside in;
-    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
-
-    return RESULT(g_rtbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip));
-}
-
-int TC cdd_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
-{
-    gfx3d::Inside in;
-    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
-
-    return RESULT(g_cdd_paint(self, dst, x, y, w, h, sx, sy, flags, clip));
-}
-
-int TC sbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, const int* clip)
+/* all of a picture: SBMP, RTBMP */
+template <PaintShort* orig>
+int TC paint_short(BYTE* self, BYTE* dst, int x, int y, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
     bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, clip, 0, in.outermost());
 
-    return RESULT(g_sbmp_paint(self, dst, x, y, flags, clip));
+    return RESULT((*orig)(self, dst, x, y, flags, clip));
 }
 
-int TC rtbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, const int* clip)
-{
-    gfx3d::Inside in;
-    bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, clip, 0, in.outermost());
-
-    return RESULT(g_rtbmp_paint(self, dst, x, y, flags, clip));
-}
-
-int TC sbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
+template <PaintNoClip* orig>
+int TC paint_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     gfx3d::Inside in;
     bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, nullptr, 0, in.outermost());
 
-    return RESULT(g_sbmp_noclip(self, dst, x, y, flags));
+    return RESULT((*orig)(self, dst, x, y, flags));
 }
-
-int TC rtbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
-{
-    gfx3d::Inside in;
-    bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, nullptr, 0, in.outermost());
-
-    return RESULT(g_rtbmp_noclip(self, dst, x, y, flags));
-}
-
 /* direction 1: mirrored left to right, 2: top to bottom (the mirrored axis' source offset unused) */
 int TC rtbmp_inverse(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, int dir, const int* clip)
 {
@@ -1005,22 +1033,15 @@ int TC rtbmp_inverse(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, 
     return RESULT(g_rtbmp_inverse(self, dst, x, y, w, h, sx, sy, flags, dir, clip));
 }
 
-int TC dbuf_stretch(BYTE* self, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip)
+/* DBUF, RTBMP */
+template <PaintStretch* orig>
+int TC paint_stretch(BYTE* self, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip)
 {
     gfx3d::Inside in;
     bool drawn = stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip, in.outermost());
 
-    return RESULT(g_dbuf_stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip));
+    return RESULT((*orig)(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip));
 }
-
-int TC rtbmp_stretch(BYTE* self, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip)
-{
-    gfx3d::Inside in;
-    bool drawn = stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip, in.outermost());
-
-    return RESULT(g_rtbmp_stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip));
-}
-
 /* not reached (analysis/paint_modes_used.md): logged, nothing drawn */
 int TC rtbmp_rotate(BYTE* self, BYTE* dst, int x, int y, float a, float b, const int* clip)
 {
@@ -1086,17 +1107,15 @@ void TC line(BYTE* self, int c, int x1, int y1, int x2, int y2, const int* clip)
         r.colour = static_cast<u16>(c);
         r.clip = clip_of(self, clip);
 
-        /* Bresenham, the pixels of a row as one run */
+        /* Bresenham, the pixels of a row as one run; a line outside the clip draws nothing */
         int dx = std::abs(x2 - x1), dy = -std::abs(y2 - y1);
         int ix = x1 < x2 ? 1 : -1, iy = y1 < y2 ? 1 : -1;
         int e = dx + dy, x = x1, y = y1;
+        Rect16 box = meet(r.clip, std::min(x1, x2), std::min(y1, y2), dx + 1, 1 - dy);
 
-        for (int guard = 0; guard < 8192; guard++)
+        for (int n = box.empty() ? 0 : std::max(dx, -dy) + 1; n > 0; n--)
         {
             r.add(x, y, 1);
-
-            if (x == x2 && y == y2)
-                break;
 
             int e2 = 2 * e;
 
@@ -1389,32 +1408,8 @@ void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, cons
         }
     }
 
-    auto* op = put<OpDraw>(Kind::draw, d);
-
-    if (!op)
-        return;
-
-    op->src = s.buf;
-    op->pic = s.buf ? no_pic : s.pic;
-    op->cover = m.cover;
-    op->colour = m.colour;
-    op->blend = m.blend;
-    op->light = m.light;
-    op->flip = m.flip;
-    op->level = m.level;
-    op->c0 = m.c0;
-    op->c1 = m.c1;
-    op->dx = static_cast<i16>(dx);
-    op->dy = static_cast<i16>(dy);
-    op->clip = c;
-    op->lv = m.lv;
-    op->table = m.table;
-    op->grid = m.grid;
-
-    if (!s.buf)
-        uses(s.pic);
+    put_draw(d, s, m, dx, dy, c);
 }
-
 bool covers(BYTE* dst, int x, int y, int w, int h, int dx, int dy, int sw, int sh, const int* clip)
 {
     return !meet(meet(clip_of(dst, clip), x, y, w, h), dx, dy, sw, sh).empty();
@@ -1427,42 +1422,21 @@ void pull(BYTE* dbuf)
     if constexpr (gfx3d::game_draws)
         return;
 
-    Buf b = 0;
-    BYTE* px = nullptr;
-    int pitch = 0;
-
     if (!dbuf || IsBadReadPtr(dbuf, 0x78))
         return;
 
-    switch (cls_of(dbuf))
-    {
-    case Cls::cdd:
-        if (SURFACE* s = surface_of(dbuf); s && s->bpp == 16)
-        {
-            b = of_surface(s);
-            px = s->surface;
-            pitch = s->pitch;
-        }
+    Buf b = 0;
 
-        break;
-
-    case Cls::sbmp:
-        if (Obj* o = obj_find(dbuf); o && dbuf[gfx3d::bpp] == 16)
-        {
-            b = o->buf;
-            px = *reinterpret_cast<BYTE**>(dbuf + gfx3d::pixels);
-            pitch = *reinterpret_cast<int*>(dbuf + gfx3d::pitch);
-        }
-
-        break;
-
-    default:
-        break;
-    }
+    if (Cls c = cls_of(dbuf); c == Cls::cdd)
+        b = of_surface(surface_of(dbuf));
+    else if (Obj* o = c == Cls::sbmp ? obj_find(dbuf) : nullptr)
+        b = o->buf;
 
     Info& f = g_buf[b];
+    int pitch;
+    BYTE* px = b ? game_pixels(f, &pitch) : nullptr;
 
-    if (!b || !f.live || !px || f.pulled == changes(b))
+    if (!px || !f.live || f.pulled == changes(b))
         return;
 
     Blob blob = 0;
@@ -1569,11 +1543,14 @@ bool source_of(BYTE* paper, Source* s)
 
 Rect16 meet(Rect16 r, int x, int y, int w, int h)
 {
-    r.x0 = static_cast<i16>(std::max<int>(r.x0, x));
-    r.y0 = static_cast<i16>(std::max<int>(r.y0, y));
-    r.x1 = static_cast<i16>(std::min<int>(r.x1, x + w));
-    r.y1 = static_cast<i16>(std::min<int>(r.y1, y + h));
-    return r;
+    int x0 = std::max<int>(r.x0, x), y0 = std::max<int>(r.y0, y);
+    int x1 = std::min<int>(r.x1, x + w), y1 = std::min<int>(r.y1, y + h);
+
+    /* within r when not empty */
+    if (x0 >= x1 || y0 >= y1)
+        return {};
+
+    return { static_cast<i16>(x0), static_cast<i16>(y0), static_cast<i16>(x1), static_cast<i16>(y1) };
 }
 
 Rect16 clip_of(BYTE* dbuf, const int* clip)
@@ -1717,28 +1694,32 @@ void differs(void* caller, int game, bool drawn)
 /* development: the game reads a buffer's pixels (none without its drawing: section 9) or a picture's */
 void reads(const char* what, BYTE* dbuf, void* caller)
 {
+#ifdef POQHD_DEV
     Obj* o = cls_of(dbuf) == Cls::sbmp ? obj_find(dbuf) : nullptr;
     bool drawn = cls_of(dbuf) == Cls::cdd || (o && o->buf);
 
     noted(what, dbuf, caller, drawn ? "read, a buffer drawn into" : "read, a picture");
+#else
+    (void)what, (void)dbuf, (void)caller;
+#endif
 }
 
 void init()
 {
     int n = 0;
 
-    n += gfx3d::take("?Paint@DBUF@@UAEHPAV1@HHHHHHKPBVGRECT@@@Z", dbuf_paint, &g_dbuf_paint);
-    n += gfx3d::take("?Paint@SBMP@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z", sbmp_paint_long, &g_sbmp_paint_long);
-    n += gfx3d::take("?Paint@SBMP@@UAEHPAVDBUF@@HHKPBVGRECT@@@Z", sbmp_paint, &g_sbmp_paint);
-    n += gfx3d::take("?PaintNoClip@SBMP@@UAEHPAVDBUF@@HHK@Z", sbmp_noclip, &g_sbmp_noclip);
-    n += gfx3d::take("?Paint@RTBMP@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z", rtbmp_paint_long, &g_rtbmp_paint_long);
-    n += gfx3d::take("?Paint@RTBMP@@UAEHPAVDBUF@@HHKPBVGRECT@@@Z", rtbmp_paint, &g_rtbmp_paint);
-    n += gfx3d::take("?PaintNoClip@RTBMP@@UAEHPAVDBUF@@HHW4PAINT_TYPE@@@Z", rtbmp_noclip, &g_rtbmp_noclip);
+    n += gfx3d::take("?Paint@DBUF@@UAEHPAV1@HHHHHHKPBVGRECT@@@Z", paint_long<&g_dbuf_paint>, &g_dbuf_paint);
+    n += gfx3d::take("?Paint@SBMP@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z", paint_long<&g_sbmp_paint_long>, &g_sbmp_paint_long);
+    n += gfx3d::take("?Paint@SBMP@@UAEHPAVDBUF@@HHKPBVGRECT@@@Z", paint_short<&g_sbmp_paint>, &g_sbmp_paint);
+    n += gfx3d::take("?PaintNoClip@SBMP@@UAEHPAVDBUF@@HHK@Z", paint_noclip<&g_sbmp_noclip>, &g_sbmp_noclip);
+    n += gfx3d::take("?Paint@RTBMP@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z", paint_long<&g_rtbmp_paint_long>, &g_rtbmp_paint_long);
+    n += gfx3d::take("?Paint@RTBMP@@UAEHPAVDBUF@@HHKPBVGRECT@@@Z", paint_short<&g_rtbmp_paint>, &g_rtbmp_paint);
+    n += gfx3d::take("?PaintNoClip@RTBMP@@UAEHPAVDBUF@@HHW4PAINT_TYPE@@@Z", paint_noclip<&g_rtbmp_noclip>, &g_rtbmp_noclip);
     n += gfx3d::take("?InversePaint@RTBMP@@UAEHPAVDBUF@@HHHHHHKW4PAINT_DIRECTION@@PBVGRECT@@@Z", rtbmp_inverse, &g_rtbmp_inverse);
-    n += gfx3d::take("?StretchPaint@DBUF@@UAEHPAV1@HHHHHHKHHPBVGRECT@@@Z", dbuf_stretch, &g_dbuf_stretch);
-    n += gfx3d::take("?StretchPaint@RTBMP@@UAEHPAVDBUF@@HHHHHHKHHPBVGRECT@@@Z", rtbmp_stretch, &g_rtbmp_stretch);
+    n += gfx3d::take("?StretchPaint@DBUF@@UAEHPAV1@HHHHHHKHHPBVGRECT@@@Z", paint_stretch<&g_dbuf_stretch>, &g_dbuf_stretch);
+    n += gfx3d::take("?StretchPaint@RTBMP@@UAEHPAVDBUF@@HHHHHHKHHPBVGRECT@@@Z", paint_stretch<&g_rtbmp_stretch>, &g_rtbmp_stretch);
     n += gfx3d::take("?RotatePaint@RTBMP@@UAEHPAVDBUF@@HHMMPBVGRECT@@@Z", rtbmp_rotate, &g_rtbmp_rotate);
-    n += gfx3d::take("?Paint@CDD@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z", cdd_paint, &g_cdd_paint);
+    n += gfx3d::take("?Paint@CDD@@UAEHPAVDBUF@@HHHHHHKPBVGRECT@@@Z", paint_long<&g_cdd_paint>, &g_cdd_paint);
     n += gfx3d::take("?Clear@DBUF@@UAEXHHHHH@Z", clear, &g_clear);
     n += gfx3d::take("?FastClear16@DBUF@@UAEXHHHHH@Z", fast_clear, &g_fast_clear);
     n += gfx3d::take("?SetPixel@DBUF@@UAEXHHH@Z", set_pixel, &g_set_pixel);
@@ -1759,7 +1740,6 @@ void init()
     n += gfx3d::take("?Convet565To555@DBUF@@UAEXXZ", to555, &g_to555);
     n += gfx3d::take("?Convet555To565@DBUF@@UAEXXZ", to565, &g_to565);
     n += gfx3d::take("?CreateTableLinear565@CPixelShade@@AAEXHPAG@Z", make_565, &g_make_565);
-    n += gfx3d::take("?CreateTableLinear555@CPixelShade@@AAEXHPAG@Z", make_555, &g_make_555);
 #ifdef POQHD_DEV
     n += gfx3d::take("?Prepare@CDD@@UAEPAXPAVGRECT@@@Z", cdd_prepare, &g_cdd_prepare);
     n += gfx3d::take("?Prepare@SBMP@@UAEPAXPAVGRECT@@@Z", sbmp_prepare, &g_sbmp_prepare);
@@ -1804,23 +1784,8 @@ void check_all()
     for (int b = 1; b < g_next; b++)
     {
         Info& f = g_buf[b];
-        const BYTE* px = nullptr;
-        int pitch = 0;
-
-        if (!f.live)
-            continue;
-
-        if (f.surface)
-        {
-            px = f.surface->surface;
-            pitch = f.surface->pitch;
-        }
-        else if (f.obj && f.obj[gfx3d::bpp] == 16)
-        {
-            px = *reinterpret_cast<BYTE**>(f.obj + gfx3d::pixels);
-            pitch = *reinterpret_cast<int*>(f.obj + gfx3d::pitch);
-        }
-
+        int pitch;
+        const BYTE* px = f.live ? game_pixels(f, &pitch) : nullptr;
         Blob blob = 0;
         auto* copy = px ? static_cast<u16*>(blob_new(size_t(f.w) * f.h * 2, &blob)) : nullptr;
 
@@ -1914,60 +1879,34 @@ extern "C" void draw_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* 
     if (gfx3d::inside() || !dst->gpu || !src || !src->gpu)
         return;
 
-    Rect16 c = meet(Rect16{ 0, 0, static_cast<i16>(dst->width), static_cast<i16>(dst->height) }, d->left, d->top,
-        d->right - d->left, d->bottom - d->top);
+    Rect16 to = rect16(d), from = rect16(s);
+    Rect16 c = meet(Rect16{ 0, 0, static_cast<i16>(dst->width), static_cast<i16>(dst->height) }, to.x0, to.y0, to.x1 - to.x0, to.y1 - to.y0);
+    Source source = { src->gpu, no_pic, src->width, src->height };
+    Mode m;
+
+    m.cover = keyed ? Cover::key : Cover::all;
 
     if (c.empty())
         return;
 
-    int sw = s->right - s->left, sh = s->bottom - s->top;
-
-    if (sw == d->right - d->left && sh == d->bottom - d->top)
+    if (from.x1 - from.x0 == to.x1 - to.x0 && from.y1 - from.y0 == to.y1 - to.y0)
     {
-        auto* op = put<OpDraw>(Kind::draw, dst->gpu);
+        int dx = to.x0 - from.x0, dy = to.y0 - from.y0;
 
-        if (!op)
-            return;
-
-        op->src = src->gpu;
-        op->pic = no_pic;
-        op->cover = keyed ? Cover::key : Cover::all;
-        op->dx = static_cast<i16>(d->left - s->left);
-        op->dy = static_cast<i16>(d->top - s->top);
-        op->clip = meet(c, op->dx + s->left, op->dy + s->top, sw, sh);
-        op->table = 0xFFFF;
-        return;
+        put_draw(dst->gpu, source, m, dx, dy, meet(c, dx + from.x0, dy + from.y0, from.x1 - from.x0, from.y1 - from.y0));
     }
-
-    auto* op = put<OpStretch>(Kind::stretch, dst->gpu);
-
-    if (!op)
-        return;
-
-    op->src = src->gpu;
-    op->pic = no_pic;
-    op->cover = keyed ? Cover::key : Cover::all;
-    op->colour = Colour::source;
-    op->blend = Blend::replace;
-    op->light = Light::none;
-    op->table = 0xFFFF;
-    op->from = rect16(s);
-    op->to = rect16(d);
-    op->clip = c;
+    else
+        put_stretch(dst->gpu, source, m, from, to, c);
 }
-
 extern "C" void draw_fill(SURFACE* dst, const RECT* d, DWORD colour)
 {
     if (gfx3d::inside() || !dst->gpu)
         return;
 
-    /* a 32-bit surface's colour as 565 */
-    u16 c = dst->bpp == 16 ? static_cast<u16>(colour)
-                           : static_cast<u16>(((colour >> 19) & 31) << 11 | ((colour >> 10) & 63) << 5 | ((colour >> 3) & 31));
-
+    /* a surface with a GPU buffer is 16 bits (ddraw_obj.c) */
     if (auto* op = put<OpFill>(Kind::fill, dst->gpu))
     {
-        op->colour = c;
+        op->colour = static_cast<u16>(colour);
         op->r = meet(Rect16{ 0, 0, static_cast<i16>(dst->width), static_cast<i16>(dst->height) }, d->left, d->top,
             d->right - d->left, d->bottom - d->top);
     }
@@ -2035,9 +1974,31 @@ extern "C" void draw_shot(BYTE* dbuf, const RECT* r, DWORD hash, int scale, cons
         blob_free(path);
 }
 
-extern "C" void draw_pull(BYTE* dbuf)
+extern "C" const BYTE* draw_pixels(BYTE* dbuf, int* pitch)
 {
     pull(dbuf);
+
+    switch (cls_of(dbuf))
+    {
+    case Cls::cdd:
+        if (SURFACE* s = surface_of(dbuf); s && s->bpp == 16)
+        {
+            *pitch = s->pitch;
+            return s->surface;
+        }
+
+        return nullptr;
+
+    case Cls::sbmp:
+        if (dbuf[gfx3d::bpp] != 16)
+            return nullptr;
+
+        *pitch = *reinterpret_cast<int*>(dbuf + gfx3d::pitch);
+        return *reinterpret_cast<BYTE**>(dbuf + gfx3d::pixels);
+
+    default:
+        return nullptr;
+    }
 }
 
 /* ---- the drawing core started ---- */

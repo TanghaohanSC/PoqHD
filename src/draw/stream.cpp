@@ -103,7 +103,7 @@ void* put(Kind kind, Buf dst, size_t bytes)
     auto* h = reinterpret_cast<Head*>(g_fill->data + g_fill->used);
 
     h->kind = kind;
-    h->route = g_route[dst];
+    h->route = draws(kind) ? g_route[dst] : 0;
     h->size = static_cast<u16>(bytes);
     h->dst = dst;
     h->pad2 = 0;

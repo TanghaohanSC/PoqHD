@@ -56,9 +56,6 @@ struct Classes
     void* sbmp;
     void* rtbmp;
     void* cdd;
-    void* dbuf;
-    void* windbuf;
-    void* vpaper;
 };
 
 extern Classes g_class;

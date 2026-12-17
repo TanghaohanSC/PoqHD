@@ -110,21 +110,6 @@ BOOL poqhd_patch_size_imms(const DWORD* rvas, const DWORD* old, const DWORD* now
 #define DBUF_ROWS       0x60    /* of its pixels */
 #define DBUF_PIXELS     0x68
 
-/*
- * A drawing buffer's (DBUF, VPaper) pixels made ready to read and write (its
- * Prepare, vtable 0x44: a rectangle, NULL for all of it), and given back
- * (Unprepare, 0x48).
- */
-static inline BYTE* poqhd_dbuf_lock(BYTE* buf)
-{
-    return ((BYTE* (__attribute__((thiscall))*)(BYTE*, void*))(*(void***)buf)[0x44 / 4])(buf, NULL);
-}
-
-static inline void poqhd_dbuf_unlock(BYTE* buf)
-{
-    ((int(__attribute__((thiscall))*)(BYTE*))(*(void***)buf)[0x48 / 4])(buf);
-}
-
 void poqhd_log(const char* fmt, ...);
 
 /* a line in the log of the development build only */

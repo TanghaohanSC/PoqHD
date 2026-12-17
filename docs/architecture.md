@@ -89,7 +89,7 @@ Each operation is one draw call (a quad, or its runs and glyphs as rectangles of
 nor what is there, nor the original's outline is drawn by the shader without them (`ps_draw_one`,
 one sample); one that is a copy texel for texel (opaque, unlit, the source at the target's density
 on whole pixels) is the GPU's copy (CopySubresourceRegion); a fill is a clear of its rectangle
-(ClearView). Each gives the pixels the general form gives (the check, run with them and without,
+(ClearView, where the driver has it; a solid quad otherwise). Each gives the pixels the general form gives (the check, run with them and without,
 finds the same). A quad's pixels and its scissor are the same set: those whose centres the
 rectangle holds.
 
@@ -239,7 +239,13 @@ A **lost device** (a driver reset) is made again with everything on it. Of the G
 * the light's grid and factors are kept as last sent and uploaded again; pictures and glyphs are
   uploaded again as they are next drawn.
 
-The game is not told: its own buffers are intact, so nothing of its restoring runs.
+The game is not told: its own buffers are intact, so nothing of its restoring runs. Until a device
+is made again (the driver may refuse for a while), each frame tries once more; meanwhile the
+operations' bookkeeping (pictures made and let go, buffers held, tables, the light) goes on without
+a device, so that what is made again is what the game has now.
+
+A GPU buffer's or a picture's texture is at most the device's largest (8192 at feature level 10,
+16384 from 11): K is lowered for one that would be larger.
 ## 9. Pixels the game reads
 
 The release build carries out none of the game's drawing (`POQHD_GAME_DRAWS`): Gfx3D's drawing

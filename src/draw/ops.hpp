@@ -35,6 +35,17 @@ inline constexpr Pic no_pic = 0xFFFF;
 
 inline constexpr u16 key565 = 0xF81F;
 
+/* a 565 colour's channels, 0..255 */
+struct Rgb8
+{
+    u8 r, g, b;
+};
+
+constexpr Rgb8 rgb8(u16 c)
+{
+    return { static_cast<u8>((c >> 11) * 255 / 31), static_cast<u8>((c >> 5 & 63) * 255 / 63), static_cast<u8>((c & 31) * 255 / 31) };
+}
+
 enum class Kind : u8
 {
     create,         /* a GPU buffer for a w x h game buffer, black or a picture */
@@ -53,6 +64,9 @@ enum class Kind : u8
     pull,           /* a buffer read back at the game's size: the game reads it */
     check,          /* development: the game's buffer, to compare with */
 };
+
+/* it draws into its buffer (draw .. text): what a route sends elsewhere */
+constexpr bool draws(Kind k) { return k >= Kind::draw && k <= Kind::text; }
 
 /*
  * Where an operation into the screen goes while a piece of the UI is painted
@@ -84,7 +98,6 @@ enum class Colour : u8
     mask,           /* the source's AND c1 (RTBMP 0x40) */
     scale,          /* the source's x level / 16, saturated (RTBMP 8) */
     table,          /* through a lookup table (pixel shade): table, index */
-    palette,        /* 8-bit, through the picture's palette */
 };
 
 enum class Blend : u8
@@ -206,9 +219,8 @@ struct OpPixels
 
 enum class DimKind : u8
 {
-    shift,          /* each channel >> level (Decline 1..4) */
-    black,          /* Decline 5 */
-    table,          /* through a lookup table (DeclineByPixelShade) */
+    shift,          /* each channel >> level (Decline 1..4; 5, black, is a fill) */
+    table,        /* through a lookup table (DeclineByPixelShade) */
     map,            /* a light map, 0..8 eighths a pixel (Flat): bytes follow, w x h */
 };
 

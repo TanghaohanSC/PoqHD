@@ -232,7 +232,9 @@ void __fastcall scene(BYTE* mgr, void* edx, BYTE* dst, BYTE* src, BYTE* grid, GR
     follow::reference([&] { g_scene(mgr, edx, dst, src, grid, rect); });
 }
 
-int __fastcall opaque(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip)
+/* lit by the grid: opaque (Blend::replace) or a darkening 50% blend (Blend::half) */
+template <SpriteGrid* orig, Blend blend>
+int __fastcall gridded(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip)
 {
     gfx3d::Inside in;
     bool drawn = covers(dst, spr, x, y, clip);
@@ -241,32 +243,14 @@ int __fastcall opaque(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, in
     {
         follow::Mode m;
 
+        m.blend = blend;
         m.light = Light::grid;
         m.grid = grid_now(mgr, grid);
         sprite(dst, spr, x, y, clip, m);
     }
 
-    return RESULT(g_opaque(mgr, edx, dst, spr, grid, x, y, clip));
+    return RESULT((*orig)(mgr, edx, dst, spr, grid, x, y, clip));
 }
-
-int __fastcall blend(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip)
-{
-    gfx3d::Inside in;
-    bool drawn = covers(dst, spr, x, y, clip);
-
-    if (in.outermost() && drawn)
-    {
-        follow::Mode m;
-
-        m.blend = Blend::half;
-        m.light = Light::grid;
-        m.grid = grid_now(mgr, grid);
-        sprite(dst, spr, x, y, clip, m);
-    }
-
-    return RESULT(g_blend(mgr, edx, dst, spr, grid, x, y, clip));
-}
-
 /* lit along the grid row under the object's base; outside the grid at the ambient level */
 int __fastcall row(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip, int base_y)
 {
@@ -379,7 +363,8 @@ void init()
 {
     g_base = reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr));
 
-    void* hook[] = { reinterpret_cast<void*>(scene), reinterpret_cast<void*>(opaque), reinterpret_cast<void*>(blend),
+    void* hook[] = { reinterpret_cast<void*>(scene), reinterpret_cast<void*>(gridded<&g_opaque, Blend::replace>),
+        reinterpret_cast<void*>(gridded<&g_blend, Blend::half>),
         reinterpret_cast<void*>(row), reinterpret_cast<void*>(level) };
 
     for (const auto& h : hooks_at)

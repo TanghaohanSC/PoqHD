@@ -17,9 +17,9 @@ cbuffer draw : register(b0)
     float4 map;         /* the source's game pixels = p * map.xy + map.zw */
     float4 src;         /* the source's size in game pixels, 1 / it */
     uint4 mode;         /* cover, colour, blend, light; ps_dim: x the kind */
-    float4 c0;          /* colours, straight; c1 premultiplied for ps_solid */
+    float4 c0;          /* colours, straight */
     float4 c1;
-    float4 lv;          /* x: blend level 0..1 (ps_dim: the factor), y: colour scale, z: the light's row y or fixed level */
+    float4 lv;          /* x: the level / 16 (Blend::level's, Colour::scale's; ps_dim: the factor), z: the light's row y or fixed level */
     float4 m0, m1, m2;  /* a colour table's matrix, rows r, g, b, w the offset */
     float4 n0, n1, n2;  /* Blend::shade: the one for what is there */
     float4 grid;        /* the light grid: cols, rows, cell; ps_dim's map: its top left in zw */
@@ -44,6 +44,14 @@ struct DV
     float4 pos : SV_Position;
     float2 p : TEXCOORD0;               /* game pixels of the destination */
     float2 uv : TEXCOORD1;
+};
+
+/* a rectangle's: with its colour */
+struct RV
+{
+    float4 pos : SV_Position;
+    float2 p : TEXCOORD0;
+    float2 uv : TEXCOORD1;
     nointerpolation float4 col : COLOR0;
 };
 
@@ -59,17 +67,16 @@ DV vs_draw(uint id : SV_VertexID)
     o.p = lerp(rect.xy, rect.zw, t);
     o.pos = ndc(o.p * place.xy + place.zw);
     o.uv = (o.p * map.xy + map.zw) * src.zw;
-    o.col = c1;
     return o;
 }
 
-/* rectangles (a run of pixels, a glyph), 3 float4 each: the rectangle in game pixels, its uv (texels), its colour */
-DV vs_rects(uint id : SV_VertexID)
+/* rectangles (a run of pixels, a glyph, a fill), 3 float4 each: the rectangle in game pixels, its uv (texels), its colour (premultiplied) */
+RV vs_rects(uint id : SV_VertexID)
 {
     uint i = id / 6, k = quad_corner(id % 6);
     float2 t = float2(k & 1, k >> 1);
     float4 r = rects.Load(i * 3), u = rects.Load(i * 3 + 1);
-    DV o;
+    RV o;
     o.p = lerp(r.xy, r.zw, t);
     o.pos = ndc(o.p * place.xy + place.zw);
     o.uv = lerp(u.xy, u.zw, t);
@@ -77,7 +84,7 @@ DV vs_rects(uint id : SV_VertexID)
     return o;
 }
 
-float4 ps_solid(DV i) : SV_Target { return i.col; }
+float4 ps_solid(RV i) : SV_Target { return i.col; }
 
 /* ---- colour ---- */
 
@@ -230,7 +237,7 @@ float4 draw(DV i, uniform bool all)
     else if (colour == 4)
         c = from565(to565(c) & mask.x);
     else if (colour == 5)
-        c = saturate(c * lv.y);
+        c = saturate(c * lv.x);
     else if (colour == 6)
         c = tint(c, m0, m1, m2);
 
@@ -266,7 +273,7 @@ float4 draw(DV i, uniform bool all)
 float4 ps_draw(DV i) : SV_Target { return draw(i, true); }
 float4 ps_draw_one(DV i) : SV_Target { return draw(i, false); }
 
-/* what is there darkened: mode.x 0 by lv.x, 1 black, 2 through the table, 3 by a map (eighths a pixel, its top left at grid.zw) */
+/* what is there darkened (DimKind): mode.x 0 by lv.x, 1 through the table, 2 by a map (eighths a pixel, its top left at grid.zw) */
 float4 ps_dim(DV i) : SV_Target
 {
     float4 d = tdst.Load(int3(i.pos.xy, 0));
@@ -276,8 +283,6 @@ float4 ps_dim(DV i) : SV_Target
     if (k == 0)
         c *= lv.x;
     else if (k == 1)
-        c = 0;
-    else if (k == 2)
         c = tint(c, m0, m1, m2);
     else
         c *= tmap.Load(int3((int2)floor(i.p - grid.zw), 0)) / 8.0;
@@ -286,7 +291,7 @@ float4 ps_dim(DV i) : SV_Target
 }
 
 /* a glyph's coverage (its texels, one a target pixel) in its colour, lv.x of it */
-float4 ps_glyph(DV i) : SV_Target
+float4 ps_glyph(RV i) : SV_Target
 {
     float a = tglyph.Load(int3(i.uv, 0)) * lv.x;
     return float4(i.col.rgb * a, a);

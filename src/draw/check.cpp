@@ -61,9 +61,9 @@ void compare(Buf b, const u8* gpu, const u16* game, int w, int h, int s, bool ke
             continue;
         }
 
-        int r = (v >> 11) * 255 / 31, gg = (v >> 5 & 63) * 255 / 63, bl = (v & 31) * 255 / 31;
+        Rgb8 c = rgb8(v);
 
-        colour += std::abs(r - g[0]) > colour_off || std::abs(gg - g[1]) > colour_off || std::abs(bl - g[2]) > colour_off;
+        colour += std::abs(c.r - g[0]) > colour_off || std::abs(c.g - g[1]) > colour_off || std::abs(c.b - g[2]) > colour_off;
     }
 
     int off = keyed + bare + colour;
@@ -82,11 +82,12 @@ void compare(Buf b, const u8* gpu, const u16* game, int w, int h, int s, bool ke
     for (int i = 0; i < w * h; i++)
     {
         u16 v = game[i];
+        Rgb8 c = rgb8(v);
         u8* o = rgba + i * 4;
 
-        o[0] = static_cast<u8>((v >> 11) * 255 / 31);
-        o[1] = static_cast<u8>((v >> 5 & 63) * 255 / 63);
-        o[2] = static_cast<u8>((v & 31) * 255 / 31);
+        o[0] = c.r;
+        o[1] = c.g;
+        o[2] = c.b;
         o[3] = v == key565 ? 0 : 255;
     }
 

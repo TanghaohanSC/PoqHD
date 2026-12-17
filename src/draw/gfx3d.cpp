@@ -39,9 +39,6 @@ bool init()
     g_class.sbmp = class_vtbl("??_7SBMP@@6B@");
     g_class.rtbmp = class_vtbl("??_7RTBMP@@6B@");
     g_class.cdd = class_vtbl("??_7CDD@@6B@");
-    g_class.dbuf = class_vtbl("??_7DBUF@@6B@");
-    g_class.windbuf = class_vtbl("??_7WINDBUF@@6B@");
-    g_class.vpaper = class_vtbl("??_7VPaper@@6B@");
     return g_class.sbmp && g_class.rtbmp && g_class.cdd;
 }
 

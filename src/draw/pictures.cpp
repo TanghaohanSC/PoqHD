@@ -6,6 +6,7 @@
 #include "pictures.hpp"
 #include "gfx3d.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,7 @@ CreateXBmp g_create_xbmp;
 char g_dir[MAX_PATH];
 CRITICAL_SECTION g_cs;              /* the table */
 int g_scale = 2;
+int g_max_tex = 16384;
 
 void destroy(BYTE* o)
 {
@@ -225,15 +227,6 @@ void slot_taken(int i)
         InterlockedIncrement(&g_n);
 }
 
-bool all_opaque(const u16* px, int n)
-{
-    for (int i = 0; i < n; i++)
-        if (px[i] == key565)
-            return false;
-
-    return true;
-}
-
 /* ---- the packs: PoqHD\hdart\world.pak, ui.pak, sprite.pak ---- */
 
 /*
@@ -380,12 +373,12 @@ void fit_outline(u8* hd, int hw, int hh, const u16* orig, int w, int h)
     for (int k = 0; k < todo_n && state && todo; k++)
     {
         int i = todo[k];
-        u16 v = orig[((i / hw) * h / hh) * w + (i % hw) * w / hw];
+        Rgb8 c = rgb8(orig[((i / hw) * h / hh) * w + (i % hw) * w / hw]);
         u8* t = hd + i * 4;
 
-        t[0] = static_cast<u8>((v >> 11) * 255 / 31);
-        t[1] = static_cast<u8>((v >> 5 & 63) * 255 / 63);
-        t[2] = static_cast<u8>((v & 31) * 255 / 31);
+        t[0] = c.r;
+        t[1] = c.g;
+        t[2] = c.b;
         t[3] = 255;
     }
 
@@ -403,7 +396,9 @@ void pak_load(Picture& a)
     if (png && pak_read(g_paks[g_pak_of[a.pak - 1]].file, png, e.size, ULONGLONG(e.offset) << 4) &&
         lodepng_decode32(&px, &w, &h, png, e.size) == 0 && px && w % a.w == 0 && h % a.h == 0 && w / a.w == h / a.h)
     {
-        int s = g_scale;
+        a.pak_native = static_cast<u8>(std::min<unsigned>(w / a.w, 255));
+
+        int s = pak_scale(a);
 
         if (static_cast<int>(w / a.w) > s)
         {
@@ -737,7 +732,6 @@ Pic make(u16* px, int w, int h)
     a.w = w;
     a.h = h;
     a.orig = px;
-    a.opaque = all_opaque(px, w * h);
     a.pak = pak + 1;
     a.pak_outline = pak >= 0 && g_paks[g_pak_of[pak]].outline;
     a.state = avail >= 0 || own_file ? loading : pak >= 0 ? stream : orig;
@@ -856,7 +850,6 @@ BYTE* page_background(const u16* px, int w, int h)
         a.w = pw;
         a.h = ph;
         a.orig = page;
-        a.opaque = all_opaque(page, pw * ph);
         a.hd = hd;
         a.hd_w = static_cast<int>(hw);
         a.hd_h = static_cast<int>(hh);
@@ -1027,14 +1020,6 @@ Pic of_paper(BYTE* paper)
     if (p != no_pic)
         paper_set(paper, p);
 
-    LeaveCriticalSection(&g_cs);
-    return p;
-}
-
-Pic of_pixels(u16* px, int w, int h)
-{
-    EnterCriticalSection(&g_cs);
-    Pic p = make(px, w, h);
     LeaveCriticalSection(&g_cs);
     return p;
 }
@@ -1215,6 +1200,17 @@ void hd_uploaded(Pic p)
     }
 }
 
+void hd_unusable(Pic p)
+{
+    Picture* a = get(p);
+
+    if (a && a->state == decoded && InterlockedCompareExchange(&a->state, failed, decoded) == decoded)
+    {
+        std::free(a->hd);
+        a->hd = nullptr;
+    }
+}
+
 void hd_gone(Pic p, u16 gen)
 {
     Picture* a = get(p);
@@ -1248,7 +1244,12 @@ void collect()
 
         LONG s = a.state;
 
-        /* one being read is let go another time; the loaders let go of one let go while asked for */
+        /*
+         * One being read is let go another time; the loaders let go of one let
+         * go while asked for. One drawn by an operation done after its chunk (a
+         * routed one, at the frame's end) was drawn this frame: never as old as
+         * age.
+         */
         if (!a.orig || g_holders[i] || s == loading || tick - a.used < age || static_cast<u32>(a.last) > done ||
             InterlockedCompareExchange(&a.state, failed, s) != s)
             continue;
@@ -1291,6 +1292,18 @@ void collect()
 void set_scale(int k)
 {
     g_scale = k;
+}
+
+void set_max_texture(int n)
+{
+    g_max_tex = n;
+}
+
+int pak_scale(const Picture& a)
+{
+    int s = std::min<int>(g_scale, std::max<int>(a.pak_native, 1));
+
+    return std::clamp(g_max_tex / std::max({ a.w, a.h, 1 }), 1, s);
 }
 
 }

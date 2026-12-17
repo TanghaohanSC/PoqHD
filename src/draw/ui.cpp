@@ -341,9 +341,11 @@ int TC dlg_paint(BYTE* dlg, BYTE* dev, int pass)
 }
 
 /*
- * Within a window's paint: the screen copied into a scratch buffer (what it
- * then does there shown with the window, where its copy came from), and the
- * scratch pasted back (not drawn: the window's route has the darkening).
+ * Within a window's paint: the screen copied into a scratch buffer, the copy
+ * carried out on the scratch's GPU buffer (what the window draws from the
+ * scratch reads it); what it then does there shown with the window, where its
+ * copy came from; and the scratch pasted back (not drawn: the window's route
+ * has the darkening).
  */
 int TC device_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {

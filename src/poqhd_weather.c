@@ -56,20 +56,15 @@ static void sprite_colour(BYTE* sprite, float* rgb)
 {
     rgb[0] = rgb[1] = rgb[2] = 0.8f;
 
-    if (!sprite || sprite[DBUF_BPP] != 16)
-        return;
-
-    int w = *(int*)(sprite + DBUF_W), h = *(int*)(sprite + DBUF_H);
+    int pitch;
 
     /* the game fills it pixel by pixel (SetPixel): drawn on the GPU */
-    draw_pull(sprite);
-
-    BYTE* pixels = poqhd_dbuf_lock(sprite);
+    const BYTE* pixels = sprite ? draw_pixels(sprite, &pitch) : NULL;
 
     if (!pixels)
         return;
 
-    int pitch = *(int*)(sprite + DBUF_PITCH);
+    int w = *(int*)(sprite + DBUF_W), h = *(int*)(sprite + DBUF_H);
     float r = 0, g = 0, b = 0;
     int n = 0;
 
@@ -77,7 +72,7 @@ static void sprite_colour(BYTE* sprite, float* rgb)
     {
         for (int x = 0; x < w && x < 64; x++)
         {
-            WORD c = *(WORD*)(pixels + y * pitch + x * 2);
+            WORD c = *(const WORD*)(pixels + y * pitch + x * 2);
 
             /* black is the colour key */
             if (!c)
@@ -90,7 +85,6 @@ static void sprite_colour(BYTE* sprite, float* rgb)
         }
     }
 
-    poqhd_dbuf_unlock(sprite);
 
     if (n)
     {

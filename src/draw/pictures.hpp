@@ -33,12 +33,12 @@ struct Picture
     int w, h;
     u16* orig;                  /* 565, key565 where transparent */
     u8* alpha;                  /* per pixel alpha 0..255 (painted with its alpha channel), nullptr: none */
-    bool opaque;                /* no transparent pixel */
     volatile LONG state;        /* State */
     u8* hd;                     /* the redrawn version, RGBA (straight), hd_w x hd_h */
     int hd_w, hd_h;
     int pak;                    /* its entry in the packs + 1, 0: none */
     bool pak_outline;           /* that entry with its own outline (the sprites' pack) */
+    u8 pak_native;              /* that entry's scale, 0: not read yet */
     u16 gen;                    /* the slot's generation */
     volatile LONG last;         /* the stream chunk that last drew it */
     LONG used;                  /* the frame it was last drawn (game thread) */
@@ -55,8 +55,6 @@ int count();
 Pic of_paper(BYTE* paper);
 /* its entry if it has one, without making one */
 Pic known(BYTE* paper);
-/* the entry of these pixels (565, taken over) */
-Pic of_pixels(u16* px, int w, int h);
 /* paper painted with its alpha channel, as this paint shows its part cx, cy, vw, vh: an entry with that alpha */
 Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh);
 /* the game object is gone */
@@ -77,12 +75,15 @@ DWORD hash(const u16* px, int w, int h);
  */
 bool hd_ready(Pic p);
 void hd_uploaded(Pic p);
+void hd_unusable(Pic p);        /* it could not be uploaded: drawn from its pixels */
 void hd_gone(Pic p, u16 gen);
 
 /* once a frame (game thread): entries no longer needed let go */
 void collect();
 
-/* the scale redrawn versions are kept at (the GPU buffers' K) */
+/* the scale the packs' redrawn versions are kept at (the GPU buffers' K), each within the device's largest texture */
 void set_scale(int k);
+void set_max_texture(int n);
+int pak_scale(const Picture& a);
 
 }
