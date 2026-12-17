@@ -2988,7 +2988,7 @@ static void d3d11_draw_gpu()
  * squares drawn from them, no cover depth), twin_k times the buffer's size;
  * a part moved through twin_copy; pixels scaled up. Its scale is the redrawn
  * pictures' (hdart_pak_scale): the screen's pixels per game pixel, rounded
- * up, 2 to 4; when that changes it is scaled to it.
+ * up, 2 to 4; when that changes one is asked for anew.
  */
 static int d3d11_twin_scale(int w)
 {
@@ -3005,8 +3005,8 @@ static void d3d11_twin_target()
     d3d11_quad_state();
 }
 
-/* a twin of a w x h buffer, black, or the one there scaled to it (keep) */
-static BOOL d3d11_twin_make(int w, int h, BOOL keep)
+/* a twin of a w x h buffer, black */
+static BOOL d3d11_twin_make(int w, int h)
 {
     int k = d3d11_twin_scale(w), tw = GPU_SQUARES(w), th = GPU_SQUARES(h);
     com_ptr<ID3D11Texture2D> tex, copy;
@@ -3047,7 +3047,6 @@ static BOOL d3d11_twin_make(int w, int h, BOOL keep)
         return FALSE;
 
     static const float black[4] = { 0, 0, 0, 1 };
-    com_ptr<ID3D11ShaderResourceView> old = keep && g_d3d11.twin_ok ? std::move(g_d3d11.twin_srv) : com_ptr<ID3D11ShaderResourceView>();
 
     g_d3d11.ctx->ClearRenderTargetView(rtv, black);
     g_d3d11.twin = std::move(tex);
@@ -3057,18 +3056,11 @@ static BOOL d3d11_twin_make(int w, int h, BOOL keep)
     g_d3d11.twin_w = w;
     g_d3d11.twin_h = h;
     g_d3d11.twin_k = k;
-
-    if (old)
-    {
-        d3d11_twin_target();
-        d3d11_quad(old, g_d3d11.ps_copy, g_d3d11.linear, 0, 0, (float)(w * k), (float)(h * k), 0, 0, 1, 1, NULL, NULL);
-    }
-
 #ifdef POQHD_DEV
-    if (!keep && (!g_d3d11.twin_px.alloc((size_t)w * h) || !g_d3d11.twin_st.alloc((size_t)w * h) || !g_d3d11.twin_owner.alloc((size_t)w * h)))
+    if (!g_d3d11.twin_px.alloc((size_t)w * h) || !g_d3d11.twin_st.alloc((size_t)w * h) || !g_d3d11.twin_owner.alloc((size_t)w * h))
         g_d3d11.twin_px.reset();
 #endif
-    poqhd_log("d3d11: the world's twin %dx%d (%dx)%s\n", w * k, h * k, k, old ? ", scaled" : "");
+    poqhd_log("d3d11: the world's twin %dx%d (%dx)\n", w * k, h * k, k);
     return TRUE;
 }
 
@@ -3299,51 +3291,49 @@ static void d3d11_twin_redo(const POQHD_TWIN_STROKE* s)
 
 /*
  * The twin as the strokes up to seq make it (none drawn after: the frames
- * come in order). Strokes for a twin there is none of (the device was lost,
- * it could not be made): one is asked for, made anew from the buffer.
+ * come in order). With none (the device was lost) or another scale wanted,
+ * one made anew is asked for, once: its START comes with the strokes of the
+ * whole world painted again; the one there is drawn till then.
  */
 static void d3d11_twin_apply(LONG seq)
 {
-    BOOL rescale = g_d3d11.twin_ok && d3d11_twin_scale(g_d3d11.twin_w) != g_d3d11.twin_k;
     POQHD_TWIN_STROKE* s = seq > g_d3d11.twin_seq ? poqhd_twin_take(seq) : NULL;
 
-    if (!s && !rescale)
-        return;
-
-    int bb_w = g_d3d11.bb_w, bb_h = g_d3d11.bb_h;
-
-    if (rescale)
-        g_d3d11.twin_ok = d3d11_twin_make(g_d3d11.twin_w, g_d3d11.twin_h, TRUE);    /* could not be: made anew (asked for) */
-
-    while (s)
+    if (s)
     {
-        POQHD_TWIN_STROKE* next = s->next;
+        int bb_w = g_d3d11.bb_w, bb_h = g_d3d11.bb_h;
 
-        if (s->kind == POQHD_STROKE_START)
+        while (s)
         {
-            g_d3d11.twin_ok = d3d11_twin_make(s->w, s->h, FALSE);
-            g_d3d11.twin_asked = !g_d3d11.twin_ok;    /* could not be made: not asked for again */
-        }
-        else if (g_d3d11.twin_ok)
-            d3d11_twin_stroke(s);
-        else if (!g_d3d11.twin_asked)
-        {
-            poqhd_twin_lost();
-            g_d3d11.twin_asked = TRUE;
-        }
+            POQHD_TWIN_STROKE* next = s->next;
+
+            if (s->kind == POQHD_STROKE_START)
+            {
+                g_d3d11.twin_ok = d3d11_twin_make(s->w, s->h);
+                g_d3d11.twin_asked = !g_d3d11.twin_ok;    /* could not be made: not asked for again */
+            }
+            else if (g_d3d11.twin_ok)
+                d3d11_twin_stroke(s);
 
 #ifdef POQHD_DEV
-        if (g_d3d11.twin_ok)
-            d3d11_twin_redo(s);
+            if (g_d3d11.twin_ok)
+                d3d11_twin_redo(s);
 #endif
-        g_d3d11.twin_seq = s->seq;
-        poqhd_twin_free(s);
-        s = next;
+            g_d3d11.twin_seq = s->seq;
+            poqhd_twin_free(s);
+            s = next;
+        }
+
+        /* the back buffer drawn into again */
+        d3d11_target(g_d3d11.rtv, bb_w, bb_h);
+        memset(&g_view, 0, sizeof(g_view));
     }
 
-    /* the back buffer drawn into again */
-    d3d11_target(g_d3d11.rtv, bb_w, bb_h);
-    memset(&g_view, 0, sizeof(g_view));
+    if (seq && !g_d3d11.twin_asked && (!g_d3d11.twin_ok || d3d11_twin_scale(g_d3d11.twin_w) != g_d3d11.twin_k))
+    {
+        poqhd_twin_anew();
+        g_d3d11.twin_asked = TRUE;
+    }
 }
 
 /*

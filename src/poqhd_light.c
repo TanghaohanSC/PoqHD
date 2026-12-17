@@ -200,7 +200,7 @@ static BOOL light_sync(BYTE* mgr)
                 g_k_level[ch][l] = (short)k[l < LEVELS ? l : LEVELS - 1][ch];
 
 #ifdef POQHD_DEV
-        /* the whole SIMD scene pass against the original algorithm, with these factors, SSE2 and AVX2 */
+        /* the whole SIMD scene pass against the per pixel light, with these factors, SSE2 and AVX2 */
         BOOL avx2 = g_avx2;
         g_avx2 = FALSE;
         BOOL sse_same = scene_selftest();
@@ -209,17 +209,17 @@ static BOOL light_sync(BYTE* mgr)
         if (avx2 && sse_same && !scene_selftest())
         {
             g_avx2 = FALSE;
-            poqhd_log("light: AVX2 scene pass differs from the original, SSE2 used\n");
+            poqhd_log("light: AVX2 scene pass differs from the per pixel light, SSE2 used\n");
         }
 
         if (g_simd_ok && !sse_same)
         {
             g_simd_ok = FALSE;
-            poqhd_log("light: SIMD scene pass differs from the original, scalar used\n");
+            poqhd_log("light: SIMD scene pass differs from the per pixel light, scalar used\n");
         }
         else if (g_simd_ok)
         {
-            poqhd_log("light: SIMD scene pass identical to the original (%s)\n", g_avx2 ? "AVX2" : "SSE2");
+            poqhd_log("light: SIMD scene pass identical to the per pixel light (%s)\n", g_avx2 ? "AVX2" : "SSE2");
         }
 
         poqhd_log("light: factors level 0 = %.3f %.3f %.3f, level %d = %.3f %.3f %.3f\n",
@@ -435,7 +435,6 @@ typedef struct
     int dst_pitch;
     int x0, y0, w;
     GRID grid;
-    int r_max;
     SURFACE* lt;            /* GPU light: records of the destination, or NULL */
 } SCENEJOB;
 
@@ -702,27 +701,34 @@ static void scene_rows(void* ctx, int begin, int end)
 
     /*
      * x0 is a multiple of 4: pixel i lies between column entries j and j + 1 of
-     * P (the row's light per column, padded by one entry at both ends) with
-     * j = i / 4 + (i & 2 ? 1 : 0) and weight 160, 224, 32, 96 for i & 3 = 0..3,
-     * exactly the original's clamped interpolation (WEIGHT_PAIRS).
+     * P (the row's light per column, from the column before the first to the
+     * one after the last, the grid's edges repeated) with j = i / 4 + (i & 2 ?
+     * 1 : 0) and weight 160, 224, 32, 96 for i & 3 = 0..3 (WEIGHT_PAIRS):
+     * exactly grid_level, as the sprites and the GPU have it. (The original
+     * stops at the columns and rows of the part lit: its last pixels are lit
+     * as the cell before.)
      */
     for (int y = j->y0 + begin; y < j->y0 + end; y++)
     {
         int fy = 64 * y + 96;
         int r0 = fy >> 8, wy = fy & 255;
 
-        if (r0 >= j->r_max) { r0 = j->r_max; wy = 0; }
+        if (r0 >= j->grid.rows - 1) { r0 = j->grid.rows - 1; wy = 0; }
 
         const BYTE* la = j->grid.levels + r0 * j->grid.stride + c_min;
         const BYTE* lb = wy ? la + j->grid.stride : la;
 
         /* light of this pixel row at every column centre, level * 256 (at most 17 * 256) */
-        for (int c = 0; c < n; c++)
+        for (int c = c_min ? -1 : 0; c < n + (c_max + 1 < j->grid.cols); c++)
             P[c + 1] = (short)(la[c] * (256 - wy) + lb[c] * wy);
 
-        P[0] = P[1];
-        P[n + 1] = P[n];
-        P[n + 2] = P[n];
+        if (!c_min)
+            P[0] = P[1];
+
+        if (c_max + 1 >= j->grid.cols)
+            P[n + 1] = P[n];
+
+        P[n + 2] = P[n + 1];
 
         const WORD* s = (const WORD*)(j->src_base + (size_t)(j->src_pitch / 2) * y * 2) + j->x0;
         WORD* d = (WORD*)(j->dst_base + (size_t)(j->dst_pitch / 2) * y * 2) + j->x0;
@@ -773,35 +779,16 @@ static void scene_rows(void* ctx, int begin, int end)
 
 #ifdef POQHD_DEV
 /*
- * Self test of the whole scene pass: the original per pixel algorithm
- * (reference) against scene_rows on random light grids and pixels.
+ * Self test of the whole scene pass: the per pixel light (grid_level, the
+ * reference) against scene_rows on random light grids and pixels.
  */
 static void scene_reference(const SCENEJOB* j, int y, WORD* d, WORD* levels)
 {
-    int c_min = j->x0 / 4, c_max = (j->x0 + j->w - 1) / 4;
-    int fy = 64 * y + 96;
-    int r0 = fy >> 8, wy = fy & 255;
-
-    if (r0 >= j->r_max) { r0 = j->r_max; wy = 0; }
-
-    const BYTE* la = j->grid.levels + r0 * j->grid.stride;
-    const BYTE* lb = wy ? la + j->grid.stride : la;
     const WORD* s = (const WORD*)(j->src_base + (size_t)(j->src_pitch / 2) * y * 2) + j->x0;
 
     for (int i = 0; i < j->w; i++)
     {
-        int x = j->x0 + i;
-        int fx = 64 * x - 96;
-        int c0, wx;
-
-        if (fx < c_min * 256) { c0 = c_min; wx = 0; }
-        else { c0 = fx >> 8; wx = fx & 255; }
-
-        if (c0 >= c_max) { c0 = c_max; wx = 0; }
-
-        int c1 = c0 < c_max ? c0 + 1 : c_max;
-        int a = la[c0] * (256 - wy) + lb[c0] * wy, b = la[c1] * (256 - wy) + lb[c1] * wy;
-        int level = (a * (256 - wx) + b * wx) >> 8;
+        int x = j->x0 + i, level = grid_level(&j->grid, x, y);
 
         levels[i] = (WORD)level;
         d[i] = light_pixel(s[i], level_index(level), g_poqhd_bayer[y & 3][x & 3]);
@@ -810,7 +797,7 @@ static void scene_reference(const SCENEJOB* j, int y, WORD* d, WORD* levels)
 
 static BOOL scene_selftest()
 {
-    enum { W = 200, H = 12, GW = 64, GH = 8 };
+    enum { W = 200, H = 12, GW = 50, GH = 3 };    /* the grid's last column and row reached (and the one before) */
     static WORD src[W * H], dst[W * H], ref_d[W], ref_l[W];
     static BYTE grid[GW * GH];
     static SURFACE lt;
@@ -845,7 +832,6 @@ static BOOL scene_selftest()
         j.grid.stride = GW;
         j.grid.rows = GH;
         j.grid.cols = GW;
-        j.r_max = (H - 1 + 3) / 4;
         lt.pitch = W * 2;
         lt.lt_expect = lt_e;
         lt.lt_unlit = lt_u;
@@ -911,10 +897,7 @@ static void __fastcall light_scene(BYTE* mgr, void* edx, BYTE* dst, BYTE* src, B
 
         int h = min(min(rect.h, src_rect->h), dst_rect->h);
 
-        /* the last grid row the original reads */
-        j.r_max = (j.y0 + h - 1 + 3) / 4;
-
-        if (j.w > 0 && h > 0 && (j.x0 + j.w - 1) / 4 - j.x0 / 4 + 1 <= MAX_COLUMNS)
+        if (j.w > 0 && h > 0 && (j.x0 + j.w - 1) / 4 - j.x0 / 4 + 1 <= MAX_COLUMNS && (j.x0 + j.w - 1) / 4 < j.grid.cols)
         {
             core_parallel_for(h, scene_rows, &j);
             grid_snapshot(&j.grid);

@@ -378,12 +378,13 @@ void poqhd_hdart_surface_gone(struct SURFACE* s);
 /*
  * The world's twin (GPU drawing): the buffer the scene is lit from (the
  * ground and the map's objects) has a twin on the GPU, at the redrawn
- * pictures' scale. What is drawn into the buffer is drawn into the twin as it
+ * pictures' scale. It is made as the game paints the whole world into the
+ * buffer again; what is drawn into the buffer is drawn into the twin as it
  * comes, in strokes (poqhd_hdart.c makes them on the game thread, the
  * renderer draws them in order); a frame shows it as one record
  * (POQHD_REC_TWIN), as it was after the strokes its list names.
  */
-#define POQHD_STROKE_START 0        /* a twin of a w x h buffer, black */
+#define POQHD_STROKE_START 0        /* a twin of a w x h buffer, black (the whole world painted into it follows) */
 #define POQHD_STROKE_RECORDS 1      /* recs drawn in order */
 #define POQHD_STROKE_COPY 2         /* the twin's r moved by dx, dy (the map scrolled) */
 #define POQHD_STROKE_PIXELS 3       /* the buffer's pixels px in r (drawn in a way not followed) */
@@ -404,7 +405,7 @@ typedef struct POQHD_TWIN_STROKE
 /* the strokes made up to seq, in order (the renderer frees them with poqhd_twin_free); NULL: none */
 POQHD_TWIN_STROKE* poqhd_twin_take(LONG seq);
 void poqhd_twin_free(POQHD_TWIN_STROKE* k);
-void poqhd_twin_lost();             /* the renderer has no twin of the strokes coming: one is made anew from the buffer */
+void poqhd_twin_anew();             /* the renderer asks for the twin made anew (it has none, another scale is wanted) */
 
 void poqhd_laa_init();
 void poqhd_weather_frame();

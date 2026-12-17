@@ -1587,20 +1587,20 @@ static struct
 {
     SURFACE* s;                 /* NULL: none */
     LONG seq;                   /* strokes made */
+    BOOL dropped;               /* strokes were lost: none made until it is made anew */
+    volatile LONG anew;         /* the renderer asks for it made anew */
     CRITICAL_SECTION cs;
     POQHD_TWIN_STROKE* head;
     POQHD_TWIN_STROKE** tail;
     int waiting;
     size_t bytes;
-    volatile LONG lost;         /* the renderer has no twin of them: made anew */
 #ifdef POQHD_DEV
     DWORD checked;              /* when the buffer was last given to compare with */
     LONG check_seq;             /* the strokes then */
 #endif
 } g_twin;
 
-static void hdart_twin_hand();
-static void hdart_twin_pixels(RECT r);
+static BOOL hdart_twin_record(int art, RECT r, int mode);
 
 static int g_paint_flip;    /* the paint being followed is mirrored (InversePaint) */
 static POQHD_ART_LIST** g_divert_from;  /* records for this list go to g_diverted (poqhd_hdart_divert) */
@@ -1995,27 +1995,11 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
     }
 #endif
 
-    /* the world's buffer: drawn into its twin as it comes; what the twin does not follow, by its pixels */
+    /* the world's buffer: its records are its twin's next stroke */
     BOOL twin = g_twin.s && lp == &g_twin.s->hd;
 
-    if (twin)
-    {
-        int base = mode & ~POQHD_REC_LIT;
-
-        if (base == POQHD_REC_OTHER || base == POQHD_REC_TWIN || (mode & POQHD_REC_LIT))
-        {
-            hdart_twin_pixels(r);
-            return;
-        }
-
-        /* its redrawn version read from now on: the stroke is drawn when it is there */
-        if (art >= 0 && art < g_art_n && mode != POQHD_REC_TEXT && g_art[art].state == POQHD_ART_STREAM)
-            poqhd_art_hd_want(art);
-
-        /* a stroke holds as many records as a list */
-        if (*lp && (*lp)->n == POQHD_MAX_ART_REC)
-            hdart_twin_hand();
-    }
+    if (twin && !hdart_twin_record(art, r, mode))
+        return;
 
     if (!*lp)
     {
@@ -2027,32 +2011,13 @@ static void hdart_list_add(POQHD_ART_LIST** lp, int w, int h, int art, int dx, i
 
     POQHD_ART_LIST* l = *lp;
 
-    /* a line of text: kept in the list (where the record says); the twin's stroke out of room for it is handed over */
+    /* a line of text: kept in the list (where the record says) */
     if (mode == POQHD_REC_TEXT)
     {
         art = g_rec_text ? hdart_text_put(l, g_rec_text) : -1;
 
-        if (art < 0 && twin && g_rec_text && l->n)
-        {
-            hdart_twin_hand();
-
-            if (!(*lp = calloc(1, sizeof(POQHD_ART_LIST))))
-                return;
-
-            l = *lp;
-            art = hdart_text_put(l, g_rec_text);
-        }
-
         if (art < 0)
-        {
-            if (twin)
-            {
-                hdart_twin_pixels(r);
-                return;
-            }
-
             mode = POQHD_REC_OTHER;
-        }
     }
 
     POQHD_ART_REC n = { (short)art, (BYTE)mode, (BYTE)param, (short)dx, (short)dy,
@@ -2189,8 +2154,14 @@ void poqhd_hdart_list_other(POQHD_ART_LIST* l, int w, int h, RECT r)
 /*
  * ---- the world's twin: its strokes (game thread) ----
  *
- * Too many waiting (the renderer is stopped, minimized): those go, and the
- * twin starts anew from the buffer's pixels.
+ * The twin is made at the scene's paint, before anything is painted into its
+ * buffer (hdart_scene_paint): a START, then the game paints the whole world
+ * into it again, as it does itself when its world changed as a whole. So it
+ * is made anew when the renderer asks for it (it has none, another scale is
+ * wanted) and when strokes were lost (too many waiting: the renderer stopped;
+ * out of memory): those waiting go too then, and those made until the next
+ * paint. The records made meanwhile name a twin never drawn: the buffer's
+ * pixels are shown there.
  */
 #define TWIN_MAX_WAITING 4096
 #define TWIN_MAX_BYTES ((size_t)256 << 20)
@@ -2238,120 +2209,15 @@ POQHD_TWIN_STROKE* poqhd_twin_take(LONG seq)
     return last ? first : NULL;
 }
 
-void poqhd_twin_lost()
+void poqhd_twin_anew()
 {
-    InterlockedExchange(&g_twin.lost, TRUE);
+    InterlockedExchange(&g_twin.anew, TRUE);
 }
 
-static void hdart_twin_restart();
-
-/* a stroke made (it is taken over) */
-static void hdart_twin_put(POQHD_TWIN_STROKE* k)
-{
-    size_t bytes = hdart_stroke_bytes(k);
-    BOOL over;
-
-    k->w = g_twin.s->width;
-    k->h = g_twin.s->height;
-    k->next = NULL;
-    EnterCriticalSection(&g_twin.cs);
-    over = g_twin.waiting >= TWIN_MAX_WAITING || g_twin.bytes + bytes > TWIN_MAX_BYTES;
-
-    if (!over)
-    {
-        k->seq = ++g_twin.seq;
-        *g_twin.tail = k;
-        g_twin.tail = &k->next;
-        g_twin.waiting++;
-        g_twin.bytes += bytes;
-    }
-
-    LeaveCriticalSection(&g_twin.cs);
-
-    if (over)
-    {
-        poqhd_twin_free(k);
-        hdart_twin_restart();
-    }
-}
-
-static POQHD_TWIN_STROKE* hdart_twin_stroke(int kind, RECT r, int dx, int dy)
-{
-    POQHD_TWIN_STROKE* k = calloc(1, sizeof(*k));
-
-    if (k)
-    {
-        k->kind = kind;
-        k->r = r;
-        k->dx = dx;
-        k->dy = dy;
-    }
-
-    return k;
-}
-
-/* the buffer's pixels in r (a stroke of its own: kind) */
-static BOOL hdart_twin_pixels_put(RECT r, int kind)
-{
-    SURFACE* s = g_twin.s;
-    int w = r.right - r.left, h = r.bottom - r.top;
-    POQHD_TWIN_STROKE* k = hdart_twin_stroke(kind, r, 0, 0);
-    WORD* px = k ? malloc((size_t)w * h * 2) : NULL;
-
-    if (!px)
-    {
-        free(k);
-        return FALSE;
-    }
-
-    for (int y = 0; y < h; y++)
-        memcpy(px + (size_t)y * w, s->surface + (size_t)(r.top + y) * s->pitch + r.left * 2, (size_t)w * 2);
-
-    k->px = px;
-    hdart_twin_put(k);
-    return TRUE;
-}
-
-/* what was drawn since the last stroke: a stroke */
-static void hdart_twin_hand()
-{
-    POQHD_ART_LIST* l = g_twin.s->hd;
-
-    if (!l || !l->n)
-        return;
-
-    POQHD_TWIN_STROKE* k = hdart_twin_stroke(POQHD_STROKE_RECORDS, (RECT){ 0 }, 0, 0);
-
-    if (!k)
-    {
-        hdart_twin_restart();
-        return;
-    }
-
-    g_twin.s->hd = NULL;
-    k->recs = l;
-    hdart_twin_put(k);
-}
-
-/* drawn in a way the twin does not follow: the buffer's pixels there, after what was drawn before */
-static void hdart_twin_pixels(RECT r)
-{
-    hdart_twin_hand();
-
-    if (!hdart_twin_pixels_put(r, POQHD_STROKE_PIXELS))
-        hdart_twin_restart();
-}
-
-/*
- * The twin anew from the buffer's pixels (the strokes waiting are gone, the
- * renderer lost its twin): the drawing since is the redrawn pictures' again
- * as the game paints the places again. Out of memory: tried again at the
- * next frame.
- */
-static void hdart_twin_restart()
+/* a stroke lost: those waiting go too, and those made until the twin is made anew */
+static void hdart_twin_fail()
 {
     POQHD_TWIN_STROKE* k;
-    SURFACE* s = g_twin.s;
 
     EnterCriticalSection(&g_twin.cs);
     k = g_twin.head;
@@ -2369,79 +2235,137 @@ static void hdart_twin_restart()
         k = next;
     }
 
-    free(s->hd);
-    s->hd = NULL;
+    g_twin.seq++;               /* what the records name from now on: never drawn */
+    g_twin.dropped = TRUE;
+}
 
-    POQHD_TWIN_STROKE* start = hdart_twin_stroke(POQHD_STROKE_START, (RECT){ 0 }, 0, 0);
+/* a stroke to make (hdart_twin_put); NULL: none */
+static POQHD_TWIN_STROKE* hdart_twin_stroke(int kind, RECT r, int dx, int dy)
+{
+    if (g_twin.dropped)
+        return NULL;
 
-    if (!start)
+    POQHD_TWIN_STROKE* k = calloc(1, sizeof(*k));
+
+    if (!k)
     {
-        poqhd_twin_lost();
+        hdart_twin_fail();
+        return NULL;
+    }
+
+    k->kind = kind;
+    k->r = r;
+    k->dx = dx;
+    k->dy = dy;
+    return k;
+}
+
+/* a stroke made (it is taken over) */
+static void hdart_twin_put(POQHD_TWIN_STROKE* k)
+{
+    size_t bytes = hdart_stroke_bytes(k);
+    BOOL over;
+
+    k->w = g_twin.s->width;
+    k->h = g_twin.s->height;
+    EnterCriticalSection(&g_twin.cs);
+    over = g_twin.waiting >= TWIN_MAX_WAITING || g_twin.bytes + bytes > TWIN_MAX_BYTES;
+
+    if (!over)
+    {
+        k->seq = ++g_twin.seq;
+        *g_twin.tail = k;
+        g_twin.tail = &k->next;
+        g_twin.waiting++;
+        g_twin.bytes += bytes;
+    }
+
+    LeaveCriticalSection(&g_twin.cs);
+
+    if (over)
+    {
+        poqhd_twin_free(k);
+        hdart_twin_fail();
+    }
+}
+
+/* the buffer's pixels in r (a stroke of its own: kind) */
+static void hdart_twin_pixels_put(RECT r, int kind)
+{
+    SURFACE* s = g_twin.s;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    POQHD_TWIN_STROKE* k = hdart_twin_stroke(kind, r, 0, 0);
+
+    if (!k)
+        return;
+
+    if (!(k->px = malloc((size_t)w * h * 2)))
+    {
+        free(k);
+        hdart_twin_fail();
         return;
     }
 
-    hdart_twin_put(start);
+    for (int y = 0; y < h; y++)
+        memcpy(k->px + (size_t)y * w, s->surface + (size_t)(r.top + y) * s->pitch + r.left * 2, (size_t)w * 2);
 
-    if (!hdart_twin_pixels_put((RECT){ 0, 0, s->width, s->height }, POQHD_STROKE_PIXELS))
-        poqhd_twin_lost();
+    hdart_twin_put(k);
+}
 
-    poqhd_log("hdart: the world's twin made anew from its buffer's pixels\n");
+/* what was drawn since the last stroke: a stroke */
+static void hdart_twin_hand()
+{
+    POQHD_ART_LIST* l = g_twin.s->hd;
+
+    if (!l || !l->n)
+        return;
+
+    POQHD_TWIN_STROKE* k = hdart_twin_stroke(POQHD_STROKE_RECORDS, (RECT){ 0 }, 0, 0);
+
+    g_twin.s->hd = NULL;
+
+    if (!k)
+    {
+        free(l);
+        return;
+    }
+
+    k->recs = l;
+    hdart_twin_put(k);
+}
+
+/* drawn in a way the twin does not follow: the buffer's pixels there, after what was drawn before */
+static void hdart_twin_pixels(RECT r)
+{
+    hdart_twin_hand();
+    hdart_twin_pixels_put(r, POQHD_STROKE_PIXELS);
 }
 
 /*
- * s is the buffer the scene is lit from: the twin's, its records so far its
- * first strokes (those drawn in a way not followed by the pixels there now).
- * The buffer it was of before has its pixels shown. FALSE: s can have none.
+ * A record into the twin's buffer: FALSE drawn in a way the twin does not
+ * follow (its pixels taken instead). Its stroke is handed over first when it
+ * has no room for it (a new one has room for any line of text); its redrawn
+ * picture is read from now on (a stroke is drawn once, when its pictures are
+ * there).
  */
-static BOOL hdart_twin_of(SURFACE* s)
+static BOOL hdart_twin_record(int art, RECT r, int mode)
 {
-    if (g_twin.s == s)
-        return TRUE;
+    const POQHD_ART_LIST* l = g_twin.s->hd;
+    int base = mode & ~POQHD_REC_LIT;
+    BOOL text = base == POQHD_REC_TEXT;
 
-    if (!g_gpu || s->bpp != 16)
-        return FALSE;
-
-    SURFACE* old = g_twin.s;
-
-    if (old)
+    if (base == POQHD_REC_OTHER || base == POQHD_REC_TWIN || (mode & POQHD_REC_LIT) || (text && !g_rec_text))
     {
+        hdart_twin_pixels(r);
+        return FALSE;
+    }
+
+    if (l && (l->n == POQHD_MAX_ART_REC || (text && l->text_n + 1 + g_rec_text->h.n > POQHD_TEXT_POOL)))
         hdart_twin_hand();
-        g_twin.s = NULL;
-        hdart_list_add(&old->hd, old->width, old->height, -1, 0, 0, (RECT){ 0, 0, old->width, old->height }, POQHD_REC_OTHER, 0, 0);
-    }
 
-    POQHD_ART_LIST* seed = s->hd;
-    POQHD_TWIN_STROKE* start = hdart_twin_stroke(POQHD_STROKE_START, (RECT){ 0 }, 0, 0);
+    if (!text && art >= 0 && art < g_art_n && g_art[art].state == POQHD_ART_STREAM)
+        poqhd_art_hd_want(art);
 
-    if (!start)
-        return FALSE;
-
-    s->hd = NULL;
-    g_twin.s = s;
-    hdart_twin_put(start);
-
-    for (int i = 0; seed && i < seed->n; i++)
-    {
-        const POQHD_ART_REC* o = &seed->r[i];
-        int base = o->mode & ~POQHD_REC_LIT;
-        RECT r = { o->x0, o->y0, o->x1, o->y1 };
-
-        if (base == POQHD_REC_OTHER || base == POQHD_REC_TWIN || (o->mode & POQHD_REC_LIT) ||
-            (base <= POQHD_REC_LEVEL && !poqhd_rec_art(o)))
-        {
-            hdart_twin_pixels(r);
-            continue;
-        }
-
-        g_rec_flip = o->flip;
-        g_rec_text = base == POQHD_REC_TEXT ? &seed->text[o->art] : NULL;
-        hdart_list_add(&s->hd, s->width, s->height, o->art, o->dx, o->dy, r, o->mode, o->param, o->color);
-    }
-
-    g_rec_flip = 0;
-    g_rec_text = NULL;
-    free(seed);
-    poqhd_log("hdart: the world's twin: a %dx%d buffer\n", (int)s->width, (int)s->height);
     return TRUE;
 }
 
@@ -2452,11 +2376,9 @@ static void hdart_twin_check()
     if (g_twin.seq == g_twin.check_seq || GetTickCount() - g_twin.checked < 100)
         return;
 
-    if (hdart_twin_pixels_put((RECT){ 0, 0, g_twin.s->width, g_twin.s->height }, POQHD_STROKE_CHECK))
-    {
-        g_twin.checked = GetTickCount();
-        g_twin.check_seq = g_twin.seq;
-    }
+    hdart_twin_pixels_put((RECT){ 0, 0, g_twin.s->width, g_twin.s->height }, POQHD_STROKE_CHECK);
+    g_twin.checked = GetTickCount();
+    g_twin.check_seq = g_twin.seq;
 }
 #endif
 
@@ -2474,9 +2396,6 @@ static void hdart_twin_copy(POQHD_ART_LIST** to, int w, int h, int ox, int oy, R
     if (part.right <= part.left || part.bottom <= part.top)
         return;
 
-    if (InterlockedExchange(&g_twin.lost, FALSE))
-        hdart_twin_restart();
-
     if (to == &g_twin.s->hd)
     {
         if (mode != POQHD_REC_OPAQUE)
@@ -2485,14 +2404,12 @@ static void hdart_twin_copy(POQHD_ART_LIST** to, int w, int h, int ox, int oy, R
             return;
         }
 
-        POQHD_TWIN_STROKE* k = hdart_twin_stroke(POQHD_STROKE_COPY, part, ox, oy);
-
         hdart_twin_hand();
+
+        POQHD_TWIN_STROKE* k = hdart_twin_stroke(POQHD_STROKE_COPY, part, ox, oy);
 
         if (k)
             hdart_twin_put(k);
-        else
-            hdart_twin_restart();
 
         return;
     }
@@ -2523,6 +2440,68 @@ void poqhd_hdart_surface_gone(SURFACE* s)
 {
     if (g_twin.s == s)
         g_twin.s = NULL;
+}
+
+/*
+ * The world's scene (a class of the executable's): Paint(dst), thiscall,
+ * ret 4, through its vtable, paints into its buffer (+0C8h, a CDD) the parts
+ * of its world changed since, then lights that into dst (poqhd_light.c).
+ * Invalidate(part), thiscall, ret 4, with no part: its whole world is painted
+ * at the next Paint.
+ */
+#define RVA_SCENE_PAINT_SLOT    0x1ED560    /* the scene's vtable + 8 */
+#define RVA_SCENE_PAINT         0x5F200
+#define RVA_SCENE_INVALIDATE    0x5AE10
+#define SCENE_BUFFER            0xC8
+
+typedef void (__attribute__((thiscall)) *SCENEPAINTPROC)(BYTE* scene, BYTE* dst);
+typedef void (__attribute__((thiscall)) *SCENEINVALIDATEPROC)(BYTE* scene, const RECT* part);
+static SCENEPAINTPROC g_scene_paint;
+static SCENEINVALIDATEPROC g_scene_invalidate;
+
+/*
+ * The scene about to be painted, s its buffer: the twin made anew when s is
+ * not its buffer (the first, another), the renderer asked for it or strokes
+ * were lost. The strokes waiting are drawn before (the frames shown till then
+ * name them); what was drawn into s so far is painted again.
+ */
+static void hdart_twin_begin(BYTE* scene, SURFACE* s)
+{
+    BOOL asked = InterlockedExchange(&g_twin.anew, FALSE);
+
+    if (g_twin.s == s && !g_twin.dropped && !asked)
+        return;
+
+    /* the buffer it was of before: its pixels from now on */
+    if (g_twin.s)
+    {
+        free(g_twin.s->hd);
+        g_twin.s->hd = NULL;
+    }
+
+    free(s->hd);
+    s->hd = NULL;
+    g_twin.s = s;
+    g_twin.dropped = FALSE;
+
+    POQHD_TWIN_STROKE* start = hdart_twin_stroke(POQHD_STROKE_START, (RECT){ 0 }, 0, 0);
+
+    if (!start)
+        return;
+
+    hdart_twin_put(start);
+    g_scene_invalidate(scene, NULL);
+    poqhd_log("hdart: the world's twin made, its %dx%d buffer painted again\n", (int)s->width, (int)s->height);
+}
+
+static void __attribute__((thiscall)) hdart_scene_paint(BYTE* scene, BYTE* dst)
+{
+    SURFACE* s = g_gpu ? hdart_dst_surface(*(BYTE**)(scene + SCENE_BUFFER)) : NULL;
+
+    if (s && s->bpp == 16)
+        hdart_twin_begin(scene, s);
+
+    g_scene_paint(scene, dst);
 }
 
 /*
@@ -3733,7 +3712,7 @@ static void hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const in
     /* the scene, pixel to pixel: the world's buffer, which has the twin */
     SURFACE* s = hdart_dst_surface(src);
 
-    if (s && g_rec_light == POQHD_LIGHT_SCENE && hdart_twin_of(s))
+    if (s && s == g_twin.s)
         hdart_twin_copy(to, dw, dh, 0, 0, r, POQHD_REC_LIT);
     else
         hdart_list_add(to, dw, dh, -1, 0, 0, r, POQHD_REC_OTHER, 0, 0);
@@ -4582,8 +4561,19 @@ void poqhd_hdart_init()
         if (to == exe + RVA_DRAWLINE)
             g_drawline = (DRAWLINEPROC)poqhd_patch_ptr(&dev[0x64 / 4], (void*)hdart_drawline);
 
-        poqhd_log("hdart: %d drawing classes, %d drawing imports followed, text lines %s\n", g_vorig_n, imports,
-            g_drawline ? "by DrawLine" : "by character (DrawLine not where expected)");
+        /* the world's scene's Paint (its slot holds a jump to it): the twin made there */
+        void** scene = (void**)(exe + RVA_SCENE_PAINT_SLOT);
+        BYTE* paint = !IsBadReadPtr(scene, 4) ? (BYTE*)*scene : NULL;
+
+        if (paint && !IsBadReadPtr(paint, 5) && poqhd_jump_target(paint) == exe + RVA_SCENE_PAINT)
+        {
+            g_scene_invalidate = (SCENEINVALIDATEPROC)(exe + RVA_SCENE_INVALIDATE);
+            g_scene_paint = (SCENEPAINTPROC)poqhd_patch_ptr(scene, (void*)hdart_scene_paint);
+        }
+
+        poqhd_log("hdart: %d drawing classes, %d drawing imports followed, text lines %s, the world %s\n", g_vorig_n, imports,
+            g_drawline ? "by DrawLine" : "by character (DrawLine not where expected)",
+            g_scene_paint ? "by its twin" : "as the game drew it (its scene not where expected)");
     }
 
     g_create_xbmp = (CREATEXBMPPROC)poqhd_patch_import((HMODULE)exe, "Gfx3D.dll", "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z", (void*)hdart_create_xbmp);

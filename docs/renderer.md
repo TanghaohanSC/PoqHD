@@ -54,6 +54,13 @@ comparison.
 * **The world's twin.** The buffer the scene is lit from (`light.scene`: the world buffer, 1280x720)
   has a twin on the GPU, a texture k times its size (k: the screen's pixels per game pixel, rounded
   up, 2 to 4), drawn as the game draws the buffer (`poqhd_hdart.c`, `render_d3d11.cpp`):
+  * It is made at the scene's paint (the scene's `Paint`, its vtable at rva 0x1ED558, slot 2), before
+    anything is painted into its buffer (`+0C8h`): a START, and the game paints its whole world again
+    (the scene's `Invalidate` with no part, rva 0x5AE10, as the game does itself when its world
+    changed as a whole). So again when the renderer asks for one (device lost; the window resized: a
+    new k, the one there drawn till the new one comes) and when strokes were lost (4096, or 256 MB,
+    waiting: the renderer stopped; out of memory: those waiting go, and those made until the next
+    paint).
   * What is drawn into the buffer becomes strokes, in order (`POQHD_TWIN_STROKE`): the records since
     the last stroke; the buffer copied onto itself (the map scrolled: the twin's part moved, through a
     copy); what is drawn in a way not followed (the buffer's pixels there, scaled up).
@@ -63,11 +70,6 @@ comparison.
   * What is drawn into the twin stays: a stroke waits for the redrawn pictures it draws to be read
     (asked for when they are painted; at most 3 s, then the original), where a frame drawn anew
     would show them a frame later.
-  * The screen's scale changing (the window resized): the twin is scaled to the new k; places become
-    sharp again as the game paints them again.
-  * The renderer losing its twin (device lost) or strokes piling up (4096, or 256 MB): the twin is
-    made anew from the buffer's pixels, likewise sharp again as the game repaints. A way to make the
-    game repaint the whole map was not found.
   * Check (dev build): a CPU twin at 1x redone from the strokes, compared with the buffer at most ten
     times a second (`twin:` in the log; the first four differences saved as
     `poqhd_twin_diff_<n>.bmp`, the buffer | the redo).
