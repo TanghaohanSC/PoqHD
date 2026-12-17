@@ -134,6 +134,18 @@ void poqhd_log(const char* fmt, ...);
 #define POQHD_DEV_LOG(...) ((void)0)
 #endif
 
+/*
+ * The game's own drawing (Gfx3D's pixel loops, the light painters, DirectDraw's
+ * copies and fills) is carried out in the development build, the reference its
+ * check compares the GPU's with; not in the release build, where the GPU's is
+ * the only drawing (docs/architecture.md).
+ */
+#ifdef POQHD_DEV
+#define POQHD_GAME_DRAWS 1
+#else
+#define POQHD_GAME_DRAWS 0
+#endif
+
 void poqhd_video_init();
 void poqhd_video_early();
 void poqhd_audio_init();

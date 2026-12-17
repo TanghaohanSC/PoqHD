@@ -1,11 +1,13 @@
 /*
  * Following the game's drawing: Gfx3D's functions, DirectDraw's blits and
  * fills, made into operations (ops.hpp) on GPU buffers. The game's own drawing
- * runs as it always did (the check's reference; the release build will not
- * run it).
+ * is carried out only in the development build (gfx3d::game_draws), the check's
+ * reference; in the release build the game's buffers hold what the GPU drew
+ * only when the game reads them (pull).
  */
 #pragma once
 
+#include "gfx3d.hpp"
 #include "ops.hpp"
 
 #include "draw.h"
@@ -63,6 +65,51 @@ void remade(BYTE* dbuf);
 /* src (its top left at dx, dy) drawn into dst within x, y, w, h and clip */
 void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, const int* clip, Mode m);
 
+/* whether a sw x sh source at dx, dy drawn into dst within x, y, w, h and clip draws anything (Gfx3D returns 1) */
+bool covers(BYTE* dst, int x, int y, int w, int h, int dx, int dy, int sw, int sh, const int* clip);
+
+/*
+ * The game's own drawing in a call followed (game: the original): carried out
+ * where the game draws (the development build) and for PoqHD's own calls.
+ */
+template <class F>
+void reference(F game)
+{
+    if (gfx3d::game_draws || gfx3d::own())
+        game();
+}
+
+/* development: a call whose result is not drawn (Gfx3D's: 1 drawn, 0 not) */
+void differs(void* caller, int game, bool drawn);
+
+/*
+ * The same for a call that returns whether it drew anything (Gfx3D's paints,
+ * the light painters): drawn where the game does not draw; where it does, its
+ * own result, compared.
+ */
+template <class F>
+int result(bool drawn, F game, void* caller)
+{
+    if (!gfx3d::game_draws && !gfx3d::own())
+        return drawn;
+
+    int r = game();
+
+    if (gfx3d::game_draws && !gfx3d::own() && (r != 0) != drawn)
+        differs(caller, r, drawn);
+
+    return r;
+}
+
+/*
+ * dbuf's pixels as the GPU drew them, reduced to its size, put in the game's
+ * buffer: before the game reads them (GetPixel, a thumbnail written, the
+ * weather's colours). Nothing where the game draws itself, or for a buffer
+ * not drawn into (a picture's pixels are its own); a buffer read again
+ * unchanged is not read back again.
+ */
+void pull(BYTE* dbuf);
+
 /* where a paint into dbuf may draw: the clip given (a GRECT: x, y, w, h), its area, its size */
 Rect16 clip_of(BYTE* dbuf, const int* clip);
 
@@ -77,5 +124,8 @@ void uses(Pic p);
 
 /* development: a write into a buffer that is not followed */
 void unfollowed(const char* what, BYTE* dbuf, void* caller);
+
+/* development: the game reads a buffer's or a picture's pixels (logged once from each place) */
+void reads(const char* what, BYTE* dbuf, void* caller);
 
 }

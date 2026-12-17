@@ -8,8 +8,8 @@ game's own pixels are shown in place of drawing PoqHD did not do: a call not imp
 PoqHD, found by the development build's check, not a case the design allows.
 
 The development build also runs the game's own software drawing, as the reference the check compares
-with. The release build does not (the last stage): the game's buffers are not drawn, and the few
-places where the game reads pixels back (section 9) are given them from the GPU.
+with. The release build does not: the game's buffers are not drawn, and the few places where the
+game reads pixels back (section 9) are given them from the GPU.
 
 ## 1. The boundary (static analysis: `analysis/gfx3d_primitives.md`, `analysis/poq_pixel_access.md`)
 
@@ -63,13 +63,15 @@ An operation names its destination GPU buffer, a clip rectangle (game pixels), a
 | `draw` picture or GPU buffer, mode, flip, light | Paint, PaintNoClip, InversePaint, CDD Paint, Blt/BltFast, the light painters | a quad per piece, in batches |
 | `stretch` picture or GPU buffer | StretchPaint, a stretched Blt | a quad, scaled |
 | `rotate` picture | RotatePaint | a rotated quad |
-| `fill` colour | Clear, FastClear16, Rectangle (filled), colour-fill Blt | a solid quad |
+| `fill` colour | Clear, FastClear16, Rectangle (filled), colour-fill Blt | a clear of the rectangle |
 | `pixels` runs of one colour | SetPixel, Line, Rectangle (outline) | solid quads, one per run |
 | `dim` kind | Decline (level 1–4: >> level, 5: black), DeclineFast, DeclineByPixelShade (table), Flat/Flat3232 (light map n/8) | a multiply over what is there |
 | `text` line | DrawLine, CTextDevice::Out/OutInt (characters painted through CFontBuffer; control characters, a tooltip line's leading tabs, are not text) | DirectWrite glyph runs |
 | `picture` | SBMP::Build, the picture constructors drawn into a GPU buffer | the picture drawn opaque |
 | `present` buffer, rect, overlays | the Blt to the primary | the GPU buffer to the swap chain, then the overlays |
 | `create` / `free` GPU buffer | first use, CreateSurface; Release, destructor | allocate / release |
+| `shot` buffer, rect | a save's thumbnail | read back at K (section 7) |
+| `pull` buffer | before the game reads a buffer (release) | read back, 1x 565, into its memory (section 9) |
 | `check` (development) | every so often | compare with a copy of the game's buffer |
 
 Operations are small fixed records in chunks (no allocation per call); a text line's characters and
@@ -80,8 +82,16 @@ process, only buffer and picture numbers and data of their own: the executor can
 64-bit process of its own (the stream over shared memory, pictures in a shared heap), taking the
 redrawn pictures and the GPU buffers out of the game's 32-bit address space.
 
-Consecutive draws into the same GPU buffer with the same state are one batch on the render thread
-(instanced quads, atlas pages).
+Each operation is one draw call (a quad, or its runs and glyphs as rectangles of one call): about
+50 a frame in the village, too few for batching to pay.
+
+**The cheapest exact form.** A draw that needs neither the mean over a shrunk source's footprint,
+nor what is there, nor the original's outline is drawn by the shader without them (`ps_draw_one`,
+one sample); one that is a copy texel for texel (opaque, unlit, the source at the target's density
+on whole pixels) is the GPU's copy (CopySubresourceRegion); a fill is a clear of its rectangle
+(ClearView). Each gives the pixels the general form gives (the check, run with them and without,
+finds the same). A quad's pixels and its scissor are the same set: those whose centres the
+rectangle holds.
 
 ## 4. Drawing modes (Gfx3D's flags, each with its GPU form)
 
@@ -198,7 +208,9 @@ then it is not shown, but its operations are executed (the GPU buffers are persi
 newest frame is shown at each refresh, at most a frame late: at 62.5 game frames a second on a 60 Hz
 display, 2.5 a second are not shown. (Skipping every frame the swap chain could not take at once
 dropped a third of them: the frame shown is released a little after the next refresh, often after
-the next game frame.) Measured on the iGPU in the village: about 7 ms of GPU time a frame.
+the next game frame.) Measured on the iGPU (AMD Radeon, two compute units) in the village with the
+`time` file (section 10): 6.2 ms of GPU time a frame, of which the scene's light pass 2.1 ms and the
+present 1.9 ms.
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, at K.
@@ -230,12 +242,35 @@ A **lost device** (a driver reset) is made again with everything on it. Of the G
 The game is not told: its own buffers are intact, so nothing of its restoring runs.
 ## 9. Pixels the game reads
 
-Without the game's own drawing (release), its buffers hold nothing; the places it reads them are as
-closed a set as the places it writes them: Gfx3D's `GetPixel` (through CGfxRenderDevice),
-`SaveToXBmpFile` / `SaveBMP` (a save's thumbnail file), `BMP_CopyScreen` (the screenshot key), and
-GetDC on a surface. Each is given the pixels from the GPU buffer, read back and reduced to 1x 565.
-Who calls GetPixel, and what for, is found before the game's drawing is turned off, so that what it
-reads means what it meant (a redrawn picture's edge is not the original's).
+The release build carries out none of the game's drawing (`POQHD_GAME_DRAWS`): Gfx3D's drawing
+functions and the light painters are not called (`follow::reference`), and DirectDraw's copies and
+fills are not done in the surfaces' memory. Its buffers hold nothing it drew. What the game learns
+from a drawing call is kept: each returns what Gfx3D's would, 1 if it drew something and 0 if its
+clip left nothing (`follow::result`, from the clip and the sizes); the development build, which runs
+both, logs a call where the two differ (none in the village).
+
+The places the game reads its buffers are as closed a set as the places it writes them:
+
+* Gfx3D's `GetPixel`, reached only through CGfxRenderDevice (its vtable at +0xC); not reached in the
+  village;
+* `SaveToXBmpFile` / `SaveBMP` of a buffer: a save's thumbnail (the `.scn` picture);
+* PoqHD's weather, which takes a sprite's colour from its pixels;
+* `BMP_CopyScreen`: only the Print Screen key's poll, which PoqHD turns off (it saves the screenshot
+  itself, as PNG); its other wrapper has no callers;
+* GetDC on a surface: only the game's debug overlay, not reached; logged if it is ("GDI on a
+  surface: not followed").
+
+Before each of the first three reads, the buffer is **pulled**: an `OpPull` has the render thread
+read its GPU buffer back, reduce it to 1x and turn it into 565 (alpha under a half: the key colour; a
+colour equal to the key moved off it by one green step), and the game thread waits for it (2 s at
+most, logged) and copies it into the buffer's memory. A buffer is pulled again only if operations
+have gone into it since (a count per GPU buffer).
+
+PoqHD's own uses of Gfx3D (`pictures.cpp`: a picture's pixels, an alpha picture composed on a canvas
+of its own) read what they draw, and run the original in either build (`gfx3d::Own`).
+
+Measured in the village, the release build against the previous one (which still drew in software
+as well): the game's CPU time 10.5% of a core standing, 14.4% walking, against 17.8% and 23.6%.
 
 ## 10. The check (development build)
 
@@ -256,6 +291,10 @@ advances.
 The file `<game>\lost` loses the device as a driver's reset does (section 8): the buffers made
 again from their kept copies are logged.
 
+The file `<game>\time` measures the GPU's time for 10 s (timestamp queries): a frame's on average
+and at worst, by stage (the operations into the GPU buffers, the scene shown, the weather, the
+layers, the rest), and the first frame operation by operation, its dearest twelve logged.
+
 To come: a 1x 565 shadow of each GPU buffer executing the same operations with the game's own
 arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps), so that a
 difference names the operation that made it.
@@ -270,8 +309,10 @@ C++23 (clang, libc++, no exceptions, no RTTI), in `src/draw/`:
 * `pictures.cpp`: picture entries, hashes, redrawn versions (packs, own files), lifetime.
 * `text.cpp`: lines of text from the characters painted.
 * `ui.cpp`: the window manager, routes, layers, the UI scale, the mouse over scaled windows.
-* `gpu.cpp`: the render thread's executor: GPU buffers, batches, atlas, shaders, present, layers.
-* `check.cpp` (development): shadows, the 1x forms, the comparison.
+* `light.cpp`: the light painters followed, the light grid and its factors.
+* `gpu.cpp`, `gpu.hlsl`: the render thread's executor: GPU buffers, shaders, present, layers; the
+  `time` measurement (development).
+* `check.cpp` (development): the comparison.
 
 The DirectDraw emulation, audio, video, settings and the menus' layout stay C.
 
@@ -290,7 +331,9 @@ and the cursor, PoqHD's CPU lighting and glow in the game's pixels, `gpu_draw=0`
 2. Every remaining mode and primitive of section 4, decoded and checked; glow; thumbnails.
 3. K and UI size changes, lost devices.
 4. The release build without the game's own drawing (section 9); the iGPU's and the CPU's load
-   measured and tuned.
+   measured and tuned: in the village the CPU's down by 40% (section 9), the GPU's from 8.7 to
+   6.2 ms a frame (section 3, the cheapest exact form); the save and load windows and the overwrite
+   question at 59–60 frames a second, were 30–43.
 
 Sound is taken over the same way, on its own (`docs/audio.md`): the game's sound library (Mfx), its
 music and the videos' sound on one engine.

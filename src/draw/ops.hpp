@@ -50,6 +50,7 @@ enum class Kind : u8
     grid,           /* the light grid and the light levels' factors */
     present,        /* a buffer shown */
     shot,           /* a part of a buffer read back (a save's thumbnail) */
+    pull,           /* a buffer read back at the game's size: the game reads it */
     check,          /* development: the game's buffer, to compare with */
 };
 
@@ -332,6 +333,16 @@ struct OpShot
     Blob path;                  /* the PNG to write, a string */
 };
 
+/* the buffer read back, reduced to its game buffer's size, into pixels as 565 (key where nothing covers): filled, not freed */
+struct OpPull
+{
+    Head h;
+    i16 w, h_;
+    Blob pixels;                /* w x h */
+    u16 key;
+    u16 pad;
+};
+
 struct OpCheck
 {
     Head h;
@@ -382,6 +393,8 @@ T* put(Kind kind, Buf dst, size_t extra = 0)
 void flush();                   /* the chunk being filled handed over (game thread) */
 u32 seq_now();                  /* the chunk being filled (game thread) */
 u32 seq_done();                 /* the last chunk the render thread has finished (any thread) */
+bool wait_done(u32 seq, DWORD ms);  /* until chunk seq is finished, at most ms; false: it is not (game thread) */
+u32 changes(Buf b);             /* operations put into b so far (game thread) */
 
 Chunk* take(DWORD ms);          /* the next chunk, nullptr after ms without one (render thread) */
 void done(Chunk* c);            /* executed: given back */

@@ -16,7 +16,7 @@
 #include "pictures.hpp"
 
 #include <initguid.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_5.h>
 
 #include <algorithm>
@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 
 extern "C" {
 #include "core.h"
@@ -141,6 +142,7 @@ struct Device
     HWND hwnd;
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> ctx;
+    com_ptr<ID3D11DeviceContext1> ctx1;   /* ClearView */
     com_ptr<IDXGISwapChain1> swapchain;
     win_handle frame_wait;
     UINT sc_flags;
@@ -148,7 +150,7 @@ struct Device
     int bb_w, bb_h;
 
     com_ptr<ID3D11VertexShader> vs_draw, vs_rects, vs_particle;
-    com_ptr<ID3D11PixelShader> ps_solid, ps_draw, ps_dim, ps_glyph, ps_present, ps_image, ps_video, ps_particle;
+    com_ptr<ID3D11PixelShader> ps_solid, ps_draw, ps_draw_one, ps_dim, ps_glyph, ps_present, ps_image, ps_video, ps_particle;
     com_ptr<ID3D11Buffer> cb, cb_k;
     com_ptr<ID3D11SamplerState> s_lin, s_pt;
     com_ptr<ID3D11BlendState> over;
@@ -254,13 +256,22 @@ void target_set(const Target& t)
     g.ctx->RSSetViewports(1, &vp);
 }
 
-/* a rectangle of game pixels in the target's pixels (rounded to whole ones); false: nothing of it */
+/* the first pixel whose centre is at or past an edge */
+long pixel_at(float edge)
+{
+    return static_cast<long>(std::ceil(edge - 0.5f));
+}
+
+/*
+ * A rectangle of game pixels in the target's pixels: those whose centres it
+ * holds, as a quad of it covers them; false: nothing of it
+ */
 bool to_pixels(const Target& t, Rect16 r, D3D11_RECT* out)
 {
-    out->left = std::max(0L, std::lround(r.x0 * t.ax + t.bx));
-    out->top = std::max(0L, std::lround(r.y0 * t.ay + t.by));
-    out->right = std::min(static_cast<long>(t.t->w), std::lround(r.x1 * t.ax + t.bx));
-    out->bottom = std::min(static_cast<long>(t.t->h), std::lround(r.y1 * t.ay + t.by));
+    out->left = std::max(0L, pixel_at(r.x0 * t.ax + t.bx));
+    out->top = std::max(0L, pixel_at(r.y0 * t.ay + t.by));
+    out->right = std::min(static_cast<long>(t.t->w), pixel_at(r.x1 * t.ax + t.bx));
+    out->bottom = std::min(static_cast<long>(t.t->h), pixel_at(r.y1 * t.ay + t.by));
     return out->right > out->left && out->bottom > out->top;
 }
 
@@ -414,7 +425,7 @@ bool upload(Tex* t, int w, int h, const u32* px)
  * meets other pictures as it did), nullptr: the redrawn version's own alpha
  * (the sprites stand alone).
  */
-ID3D11ShaderResourceView* pic_srv(Pic id, int* w, int* h, ID3D11ShaderResourceView** outline)
+const Tex* pic_tex(Pic id, int* w, int* h, ID3D11ShaderResourceView** outline)
 {
     pictures::Picture* p = id < max_pictures ? pictures::get(id) : nullptr;
 
@@ -475,7 +486,7 @@ ID3D11ShaderResourceView* pic_srv(Pic id, int* w, int* h, ID3D11ShaderResourceVi
     }
 
     *outline = c.hd.tex && p->pak_outline ? nullptr : c.orig.srv.get();
-    return c.hd.tex ? c.hd.srv.get() : c.orig.srv.get();
+    return c.hd.tex ? &c.hd : &c.orig;
 }
 
 /* textures of pictures not drawn for a while let go when they take too much */
@@ -500,7 +511,7 @@ void pic_trim()
 /* a source: its texture and its size in game pixels (the texture's, at its scale) */
 struct Src
 {
-    ID3D11ShaderResourceView* srv;
+    const Tex* tex;             /* the texture drawn from */
     float w, h;                 /* the texture in the source's game pixels */
     int gw, gh;                 /* the source's own size */
     ID3D11ShaderResourceView* outline;  /* what it covers by (pic_srv), nullptr: its own alpha */
@@ -529,13 +540,13 @@ bool src_of(Buf b, Pic pic, const Target& t, Src* s)
                 return false;
 
             g.ctx->CopySubresourceRegion(g.copy_src.tex, 0, 0, 0, 0, st->tex, 0, nullptr);
-            s->srv = g.copy_src.srv;
+            s->tex = &g.copy_src;
             s->w = g.copy_src.w / k;
             s->h = g.copy_src.h / k;
             return true;
         }
 
-        s->srv = st->srv;
+        s->tex = st;
         s->w = st->w / k;
         s->h = st->h / k;
         return true;
@@ -543,18 +554,42 @@ bool src_of(Buf b, Pic pic, const Target& t, Src* s)
 
     int w, h;
 
-    s->srv = pic_srv(pic, &w, &h, &s->outline);
+    s->tex = pic_tex(pic, &w, &h, &s->outline);
     s->w = static_cast<float>(w);
     s->h = static_cast<float>(h);
     s->gw = w;
     s->gh = h;
-    return s->srv != nullptr;
+    return s->tex != nullptr;
 }
 
 void table_into(float (*m)[4], u16 id)
 {
     if (id < max_tables)
         std::memcpy(m, g_table[id], sizeof(g_table[id]));
+}
+
+/*
+ * A source copied into px texel for texel, as the shader would draw it
+ * (the source at the target's density, unflipped, on whole pixels, all of
+ * px within it); false: not such a draw, nothing done.
+ */
+bool copy_texels(const Target& t, const D3D11_RECT& px, const Src& s, const float* map)
+{
+    /* target pixel X of source texel X + o */
+    float ox = map[2] * t.ax - t.bx, oy = map[3] * t.ay - t.by;
+
+    if (map[0] != 1 || map[1] != 1 || t.bx != std::floor(t.bx) || t.by != std::floor(t.by) || ox != std::floor(ox) ||
+        oy != std::floor(oy) || s.tex->tex == t.t->tex)
+        return false;
+
+    if (px.left + ox < 0 || px.top + oy < 0 || px.right + ox > s.tex->w || px.bottom + oy > s.tex->h)
+        return false;
+
+    D3D11_BOX box = { static_cast<UINT>(px.left + ox), static_cast<UINT>(px.top + oy), 0, static_cast<UINT>(px.right + ox),
+        static_cast<UINT>(px.bottom + oy), 1 };
+
+    g.ctx->CopySubresourceRegion(t.t->tex, 0, px.left, px.top, 0, s.tex->tex, 0, &box);
+    return true;
 }
 
 /* the parts of a draw both OpDraw and OpStretch have */
@@ -602,6 +637,20 @@ void draw_with(const Target& t, Rect16 clip, const Src& s, Cover cover, Colour c
     /* what is there read: a copy */
     bool reads = blend == Blend::shade || blend == Blend::glow;
 
+    /*
+     * The source's texels a target pixel: above 1.5 the shader takes the mean
+     * over the pixel's footprint. A draw that needs neither that, nor what is
+     * there, nor the original's outline, takes the shader without them
+     * (ps_draw_one, the same result); a copy texel for texel is the GPU's copy.
+     */
+    float fx = std::abs(map[0]) * static_cast<float>(s.tex->w) / (s.w * t.ax);
+    float fy = std::abs(map[1]) * static_cast<float>(s.tex->h) / (s.h * t.ay);
+    bool one = !reads && !s.outline && std::max(fx, fy) <= 1.49f;
+
+    if (one && cover == Cover::all && blend == Blend::replace && colour == Colour::source && c.mode[3] == 0 && fx == 1 && fy == 1 &&
+        copy_texels(t, px, s, map))
+        return;
+
     if (reads && !copy_target(t, px))
         return;
 
@@ -609,7 +658,7 @@ void draw_with(const Target& t, Rect16 clip, const Src& s, Cover cover, Colour c
         g.ctx->PSSetShaderResources(7, 1, &s.outline);
 
     target_set(t);
-    quad(c, px, g.ps_draw, s.srv, !(reads || (cover == Cover::all && blend == Blend::replace)));
+    quad(c, px, one ? g.ps_draw_one : g.ps_draw, s.tex->srv, !(reads || (cover == Cover::all && blend == Blend::replace)));
 }
 
 void exec_draw(const OpDraw* op, const Target& t)
@@ -663,10 +712,8 @@ void exec_fill(const OpFill* op, const Target& t)
 
     Constants c;
 
-    constants_base(&c, t, op->r);
     solid(c.c1, op->colour);
-    target_set(t);
-    quad(c, px, g.ps_solid, nullptr, false);
+    g.ctx1->ClearView(t.t->rtv, c.c1, &px, 1);
 }
 
 void exec_pixels(const OpPixels* op, const Target& t)
@@ -842,7 +889,7 @@ void rescale(Buf b, float ui)
     if (!t.t)
         return;
 
-    Src s = { old.srv, static_cast<float>(f.w), static_cast<float>(f.h), f.w, f.h };
+    Src s = { &old, static_cast<float>(f.w), static_cast<float>(f.h), f.w, f.h, nullptr };
     float map[4] = { 1, 1, 0, 0 };
 
     draw_with(t, { 0, 0, static_cast<i16>(f.w), static_cast<i16>(f.h) }, s, Cover::all, Colour::source, Blend::replace, Light::none,
@@ -1369,63 +1416,98 @@ void exec_shot(const OpShot* op)
     blob_free(op->path);
 }
 
+/* a GPU buffer read back, reduced to its game buffer's size: straight RGBA, w x h (nullptr: not read) */
+u8* read_back(Buf b)
+{
+    Buffer& f = g_buf[b];
+    Tex* t = buf_tex(b);
+    com_ptr<ID3D11Texture2D> staging;
+    D3D11_TEXTURE2D_DESC d;
+    D3D11_MAPPED_SUBRESOURCE m;
+
+    if (!t)
+        return nullptr;
+
+    t->tex->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    auto* rgba = static_cast<u8*>(std::malloc(size_t(f.w) * f.h * 4));
+
+    if (!rgba || FAILED(g.device->CreateTexture2D(&d, nullptr, staging.put())))
+    {
+        std::free(rgba);
+        return nullptr;
+    }
+
+    g.ctx->CopyResource(staging, t->tex);
+
+    if (FAILED(g.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m)))
+    {
+        std::free(rgba);
+        return nullptr;
+    }
+
+    int s = f.s;
+
+    for (int y = 0; y < f.h; y++)
+        for (int x = 0; x < f.w; x++)
+        {
+            u32 sum[4] = {};
+
+            for (int j = 0; j < s; j++)
+            {
+                auto* p = static_cast<const u8*>(m.pData) + size_t(y * s + j) * m.RowPitch + size_t(x) * s * 4;
+
+                for (int i = 0; i < s; i++, p += 4)
+                    for (int c = 0; c < 4; c++)
+                        sum[c] += p[c];
+            }
+
+            u8* o = rgba + (size_t(y) * f.w + x) * 4;
+            u32 a = sum[3];
+
+            /* premultiplied BGRA to straight RGBA */
+            o[0] = static_cast<u8>(a ? std::min<u32>(255, sum[2] * 255 / a) : 0);
+            o[1] = static_cast<u8>(a ? std::min<u32>(255, sum[1] * 255 / a) : 0);
+            o[2] = static_cast<u8>(a ? std::min<u32>(255, sum[0] * 255 / a) : 0);
+            o[3] = static_cast<u8>(a / (s * s));
+        }
+
+    g.ctx->Unmap(staging, 0);
+    return rgba;
+}
+
+/* for the game: 565, the key where it is see-through (a colour that rounds to the key is one green step off) */
+void exec_pull(const OpPull* op)
+{
+    /* the op's own blob, for the render thread to fill */
+    auto* out = static_cast<u16*>(const_cast<void*>(blob_get(op->pixels)));
+    Buffer& f = g_buf[op->h.dst];
+    u8* rgba = out && op->w == f.w && op->h_ == f.h ? read_back(op->h.dst) : nullptr;
+
+    for (int i = 0; out && i < op->w * op->h_; i++)
+    {
+        const u8* q = rgba ? rgba + size_t(i) * 4 : nullptr;
+        auto c = static_cast<u16>(q ? (q[0] * 31 + 127) / 255 << 11 | (q[1] * 63 + 127) / 255 << 5 | (q[2] * 31 + 127) / 255 : 0);
+
+        out[i] = q && q[3] < 128 ? op->key : c == op->key ? static_cast<u16>(c ^ 0x20) : c;
+    }
+
+    std::free(rgba);
+}
+
 #ifdef POQHD_DEV
-/* the buffer read back, reduced to the game's size (straight RGBA), compared with the game's */
+/* the buffer read back, compared with the game's */
 void exec_check(const OpCheck* op)
 {
     auto* game = static_cast<const u16*>(blob_get(op->pixels));
     Buffer& f = g_buf[op->h.dst];
-    Tex* t = game ? buf_tex(op->h.dst) : nullptr;
-    com_ptr<ID3D11Texture2D> staging;
-    D3D11_TEXTURE2D_DESC d;
+    u8* rgba = game && op->w == f.w && op->h_ == f.h ? read_back(op->h.dst) : nullptr;
 
-    if (t)
-    {
-        t->tex->GetDesc(&d);
-        d.Usage = D3D11_USAGE_STAGING;
-        d.BindFlags = 0;
-        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    }
-
-    D3D11_MAPPED_SUBRESOURCE m;
-    auto* rgba = t ? static_cast<u8*>(std::malloc(size_t(op->w) * op->h_ * 4)) : nullptr;
-
-    if (rgba && op->w == f.w && op->h_ == f.h && SUCCEEDED(g.device->CreateTexture2D(&d, nullptr, staging.put())))
-    {
-        g.ctx->CopyResource(staging, t->tex);
-
-        if (SUCCEEDED(g.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m)))
-        {
-            int s = f.s;
-
-            for (int y = 0; y < f.h; y++)
-                for (int x = 0; x < f.w; x++)
-                {
-                    u32 sum[4] = {};
-
-                    for (int j = 0; j < s; j++)
-                    {
-                        auto* p = static_cast<const u8*>(m.pData) + size_t(y * s + j) * m.RowPitch + size_t(x) * s * 4;
-
-                        for (int i = 0; i < s; i++, p += 4)
-                            for (int c = 0; c < 4; c++)
-                                sum[c] += p[c];
-                    }
-
-                    u8* o = rgba + (size_t(y) * f.w + x) * 4;
-                    u32 a = sum[3];
-
-                    /* premultiplied BGRA to straight RGBA */
-                    o[0] = static_cast<u8>(a ? std::min<u32>(255, sum[2] * 255 / a) : 0);
-                    o[1] = static_cast<u8>(a ? std::min<u32>(255, sum[1] * 255 / a) : 0);
-                    o[2] = static_cast<u8>(a ? std::min<u32>(255, sum[0] * 255 / a) : 0);
-                    o[3] = static_cast<u8>(a / (s * s));
-                }
-
-            g.ctx->Unmap(staging, 0);
-            check::compare(op->h.dst, rgba, game, f.w, f.h, s, op->keep != 0);
-        }
-    }
+    if (rgba)
+        check::compare(op->h.dst, rgba, game, f.w, f.h, f.s, op->keep != 0);
 
     std::free(rgba);
     blob_free(op->pixels);
@@ -1558,10 +1640,295 @@ void trace(const Head* h)
 
 void present(const OpPresent* op);
 
+#ifdef POQHD_DEV
+/*
+ * Development: the GPU's time, asked for by the file <game>\time. Over the
+ * next 10 s every frame's by stage (timestamp queries, read a few frames
+ * later): the operations into the buffers, the scene shown, the weather,
+ * the layers, the rest (the FPS counter, the copy to the swap chain); and
+ * the first frame's operation by operation, the dearest logged.
+ */
+enum Mark
+{
+    mark_begin,     /* the frame's first operation */
+    mark_show,      /* the frame being shown */
+    mark_scene,
+    mark_weather,
+    mark_layers,
+    mark_end,       /* before Present */
+    marks
+};
+
+struct Timing
+{
+    static constexpr int sets = 4, most = 1024;
+
+    DWORD until;                /* measuring till then; 0: not */
+    ID3D11Device* device;       /* the queries' */
+    com_ptr<ID3D11Query> disjoint[sets], stamp[sets][marks];
+    bool pending[sets];         /* made, not read yet */
+    int at;
+    bool open;                  /* a frame's set being made */
+    int next;                   /* its next mark: those passed over are made with it */
+    double ms[marks], worst;
+    int frames, ops;
+    u32 first;
+
+    /* the one frame timed operation by operation */
+    bool want, each;
+    int n;
+    com_ptr<ID3D11Query> each_disjoint, each_stamp[most + 2];
+    char what[most + 1][160];
+};
+
+Timing g_time;
+
+const char* kind_name(Kind k)
+{
+    static const char* const names[] = { "create", "release", "hold", "draw", "stretch", "fill", "pixels", "dim", "text", "table",
+        "grid", "present", "shot", "pull", "check" };
+
+    return static_cast<size_t>(k) < std::size(names) ? names[static_cast<int>(k)] : "?";
+}
+
+/* the file <game>\time: measuring starts */
+void time_start()
+{
+    char path[MAX_PATH];
+    Timing& c = g_time;
+
+    std::snprintf(path, sizeof(path), "%stime", g_config.game_path);
+
+    if (!DeleteFileA(path))
+        return;
+
+    if (c.device != g.device.get())
+    {
+        D3D11_QUERY_DESC dj = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 }, ts = { D3D11_QUERY_TIMESTAMP, 0 };
+        bool ok = SUCCEEDED(g.device->CreateQuery(&dj, c.each_disjoint.put()));
+
+        for (auto& q : c.each_stamp)
+            ok = ok && SUCCEEDED(g.device->CreateQuery(&ts, q.put()));
+
+        for (int i = 0; i < Timing::sets; i++)
+        {
+            ok = ok && SUCCEEDED(g.device->CreateQuery(&dj, c.disjoint[i].put()));
+
+            for (auto& q : c.stamp[i])
+                ok = ok && SUCCEEDED(g.device->CreateQuery(&ts, q.put()));
+        }
+
+        if (!ok)
+        {
+            c.device = nullptr;
+            return;
+        }
+
+        c.device = g.device.get();
+    }
+
+    for (bool& p : c.pending)
+        p = false;
+
+    for (double& v : c.ms)
+        v = 0;
+
+    c.open = false;
+    c.worst = 0;
+    c.frames = c.ops = 0;
+    c.first = g_frame;
+    c.want = true;
+    c.until = GetTickCount() + 10000;
+    poqhd_log("time: 10 s measured\n");
+}
+
+/* after h is executed: its time, in the frame timed operation by operation */
+void time_op(const Head* h)
+{
+    Timing& c = g_time;
+
+    if (!c.each || c.n >= Timing::most)
+        return;
+
+    char* w = c.what[c.n];
+    const Buffer& f = g_buf[h->dst];
+    int n = std::snprintf(w, sizeof(c.what[0]), "%s into %d (%dx%d at %d)", kind_name(h->kind), h->dst, f.w, f.h, f.s);
+
+    if (h->kind == Kind::draw && n > 0)
+    {
+        auto* op = reinterpret_cast<const OpDraw*>(h);
+        const Buffer& s = g_buf[op->src];
+
+        char from[32];
+
+        if (op->src)
+            std::snprintf(from, sizeof(from), "buffer %d (at %d)", op->src, s.s);
+        else
+            std::snprintf(from, sizeof(from), "picture %d", op->pic);
+
+        std::snprintf(w + n, sizeof(c.what[0]) - n, " %dx%d from %s cover %d colour %d blend %d light %d", op->clip.x1 - op->clip.x0,
+            op->clip.y1 - op->clip.y0, from, static_cast<int>(op->cover), static_cast<int>(op->colour), static_cast<int>(op->blend),
+            static_cast<int>(op->light));
+    }
+
+    g.ctx->End(c.each_stamp[++c.n]);
+}
+
+/* the frame timed operation by operation, before its Present: waited for, the dearest logged */
+void time_each_end()
+{
+    Timing& c = g_time;
+
+    c.each = false;
+    std::snprintf(c.what[c.n], sizeof(c.what[0]), "the frame shown (scene, weather, layers, the rest)");
+    g.ctx->End(c.each_stamp[c.n + 1]);
+    g.ctx->End(c.each_disjoint);
+
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+    static UINT64 t[Timing::most + 2];
+
+    while (g.ctx->GetData(c.each_disjoint, &dj, sizeof(dj), 0) == S_FALSE)
+        SwitchToThread();
+
+    for (int i = 0; i <= c.n + 1; i++)
+        while (g.ctx->GetData(c.each_stamp[i], &t[i], sizeof(t[i]), 0) == S_FALSE)
+            SwitchToThread();
+
+    if (dj.Disjoint || !dj.Frequency)
+        return;
+
+    struct Cost
+    {
+        double ms;
+        int i;
+    };
+
+    static Cost cost[Timing::most + 1];
+    int n = c.n + 1;
+    double f = 1000.0 / static_cast<double>(dj.Frequency), all = 0;
+
+    for (int i = 0; i < n; i++)
+    {
+        cost[i] = { static_cast<double>(t[i + 1] - t[i]) * f, i };
+        all += cost[i].ms;
+    }
+
+    std::sort(cost, cost + n, [](const Cost& a, const Cost& b) { return a.ms > b.ms; });
+    poqhd_log("time: a frame of %d operations, %.2f ms; the dearest:\n", c.n, all);
+
+    for (int i = 0; i < std::min(n, 12); i++)
+        poqhd_log("time:   %.3f ms  %s\n", cost[i].ms, c.what[cost[i].i]);
+}
+
+/* the sets made frames ago that are there now read */
+void time_read()
+{
+    Timing& c = g_time;
+
+    for (int i = 0; i < Timing::sets; i++)
+    {
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+        UINT64 t[marks];
+        bool ready = c.pending[i] && g.ctx->GetData(c.disjoint[i], &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+
+        for (int k = 0; k < marks && ready; k++)
+            ready = g.ctx->GetData(c.stamp[i][k], &t[k], sizeof(t[k]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+
+        if (!ready)
+            continue;
+
+        c.pending[i] = false;
+
+        if (dj.Disjoint || !dj.Frequency)
+            continue;
+
+        double f = 1000.0 / static_cast<double>(dj.Frequency);
+
+        for (int k = 1; k < marks; k++)
+            c.ms[k] += static_cast<double>(t[k] - t[k - 1]) * f;
+
+        c.worst = std::max(c.worst, static_cast<double>(t[mark_end] - t[mark_begin]) * f);
+        c.frames++;
+    }
+}
+
+void time_mark(Mark m)
+{
+    Timing& c = g_time;
+
+    if (!c.until)
+        return;
+
+    if (m == mark_begin)
+    {
+        c.ops++;
+
+        if (c.want && !c.each)
+        {
+            c.want = false;
+            c.each = true;
+            c.n = 0;
+            g.ctx->Begin(c.each_disjoint);
+            g.ctx->End(c.each_stamp[0]);
+        }
+
+        /* a set still not read: this frame not timed */
+        if (c.open || c.pending[c.at])
+            return;
+
+        g.ctx->Begin(c.disjoint[c.at]);
+        c.open = true;
+        c.next = mark_begin;
+    }
+
+    for (; c.open && c.next <= m; c.next++)
+        g.ctx->End(c.stamp[c.at][c.next]);
+
+    if (m != mark_end)
+        return;
+
+    if (c.each)
+        time_each_end();
+
+    if (c.open)
+    {
+        g.ctx->End(c.disjoint[c.at]);
+        c.pending[c.at] = true;
+        c.at = (c.at + 1) % Timing::sets;
+        c.open = false;
+    }
+
+    time_read();
+
+    if (static_cast<int>(GetTickCount() - c.until) < 0)
+        return;
+
+    c.until = 0;
+
+    if (!c.frames)
+        return;
+
+    double all = 0;
+
+    for (double v : c.ms)
+        all += v;
+
+    poqhd_log("time: %.1f ms a frame (worst %.1f): operations %.1f, scene %.1f, weather %.1f, layers %.1f, the rest %.1f; "
+              "%d operations a frame, %d frames timed\n",
+        all / c.frames, c.worst, c.ms[mark_show] / c.frames, c.ms[mark_scene] / c.frames, c.ms[mark_weather] / c.frames,
+        c.ms[mark_layers] / c.frames, c.ms[mark_end] / c.frames, c.ops / std::max(1, static_cast<int>(g_frame - c.first)),
+        c.frames);
+}
+#define TIME(m) time_mark(m)
+#else
+#define TIME(m) ((void)0)
+#endif
+
 void exec(const Head* h)
 {
 #ifdef POQHD_DEV
     trace(h);
+    TIME(mark_begin);
 #endif
 
     if (h->route)
@@ -1601,6 +1968,10 @@ void exec(const Head* h)
         exec_shot(reinterpret_cast<const OpShot*>(h));
         break;
 
+    case Kind::pull:
+        exec_pull(reinterpret_cast<const OpPull*>(h));
+        break;
+
     case Kind::check:
 #ifdef POQHD_DEV
         exec_check(reinterpret_cast<const OpCheck*>(h));
@@ -1614,6 +1985,11 @@ void exec(const Head* h)
         g_buf[h->dst].touched(g_frame);
         break;
     }
+
+#ifdef POQHD_DEV
+    if (h->kind != Kind::present && g_time.until)
+        time_op(h);
+#endif
 }
 
 /* ---- the frame ---- */
@@ -1861,6 +2237,7 @@ bool show(Buf shown, Rect16 r, const Over* over, const POQHD_PARTICLE* weather, 
     const float black[4] = { 0, 0, 0, 1 };
 
     g.ctx->ClearRenderTargetView(g.frame.rtv, black);
+    TIME(mark_show);
 
     bool video_frame = false;
 
@@ -1879,10 +2256,12 @@ bool show(Buf shown, Rect16 r, const Over* over, const POQHD_PARTICLE* weather, 
 
         blit(bt->srv, bt->w, bt->h, uv, static_cast<float>(vp.x), static_cast<float>(vp.y), static_cast<float>(vp.x + vp.width),
             static_cast<float>(vp.y + vp.height), g.ps_present, 0, false, lv);
+        TIME(mark_scene);
 
         Target frame = { &g.frame, sx, sy, ox, oy };
 
         draw_weather(frame, weather, weather_n);
+        TIME(mark_weather);
 
         for (int i = 0; over && i < over->n; i++)
         {
@@ -1899,6 +2278,8 @@ bool show(Buf shown, Rect16 r, const Over* over, const POQHD_PARTICLE* weather, 
                 at += h->size;
             }
         }
+
+        TIME(mark_layers);
     }
 
     float k = g.frame.h / 1080.0f;
@@ -1924,6 +2305,8 @@ bool show(Buf shown, Rect16 r, const Over* over, const POQHD_PARTICLE* weather, 
     if (SUCCEEDED(g.swapchain->GetBuffer(0, IID_ID3D11Texture2D, bb.put_void())))
         g.ctx->CopyResource(bb, g.frame.tex);
 
+    TIME(mark_end);
+
     HRESULT hr;
 
     if (g_poqhd.frame_pacing == 1 && g.tearing && !g_config.vsync)
@@ -1944,6 +2327,7 @@ void present(const OpPresent* op)
         g_trace.frames--;
 
     trace_start();
+    time_start();
 
     /* the device lost, as a driver's reset loses it: the file <game>\lost */
     char lost[MAX_PATH];
@@ -1962,6 +2346,7 @@ void present(const OpPresent* op)
 
     k_update(op->r.x1 - op->r.x0, op->r.y1 - op->r.y0, vp);
     show(op->h.dst, op->r, over, static_cast<const POQHD_PARTICLE*>(blob_get(op->weather)), op->weather_n, true);
+    TIME(mark_end);             /* a frame not shown (show returned early): ends here */
     blob_free(op->over);
     blob_free(op->weather);
     keep_settled();
@@ -1978,9 +2363,9 @@ void present(const OpPresent* op)
 bool make_states()
 {
     bool ok = VS(vs_draw, g.vs_draw.put()) && VS(vs_rects, g.vs_rects.put()) && VS(vs_particle, g.vs_particle.put()) &&
-        PS(ps_solid, g.ps_solid.put()) && PS(ps_draw, g.ps_draw.put()) && PS(ps_dim, g.ps_dim.put()) && PS(ps_glyph, g.ps_glyph.put()) &&
-        PS(ps_present, g.ps_present.put()) && PS(ps_image, g.ps_image.put()) && PS(ps_video, g.ps_video.put()) &&
-        PS(ps_particle, g.ps_particle.put());
+        PS(ps_solid, g.ps_solid.put()) && PS(ps_draw, g.ps_draw.put()) && PS(ps_draw_one, g.ps_draw_one.put()) &&
+        PS(ps_dim, g.ps_dim.put()) && PS(ps_glyph, g.ps_glyph.put()) && PS(ps_present, g.ps_present.put()) &&
+        PS(ps_image, g.ps_image.put()) && PS(ps_video, g.ps_video.put()) && PS(ps_particle, g.ps_particle.put());
 
     D3D11_BUFFER_DESC bd = {};
 
@@ -2204,7 +2589,11 @@ extern "C" BOOL gpu_create()
 
     g.hwnd = g_ddraw.hwnd;
 
-    if (!make_states() || !make_swapchain())
+    /* Direct3D 11.1's context (Windows 8 and later, at every feature level) */
+    if (FAILED(g.ctx->QueryInterface(IID_ID3D11DeviceContext1, g.ctx1.put_void())))
+        poqhd_log("gpu: no Direct3D 11.1 context\n");
+
+    if (!g.ctx1 || !make_states() || !make_swapchain())
     {
         gpu_release();
         return FALSE;

@@ -93,12 +93,45 @@ static void dd_describe(SURFACE* s, DDSURFACEDESC2* d)
 }
 
 /* -------------------------------------------------------------------------
- * blitter: the game's own drawing between its 16 bit surfaces, as DirectDraw
- * does it (the reference the development check compares with), each copy and
- * fill followed on the GPU (src/draw). The primary only presents: a copy to
- * it is the game's frame, shown from the source's GPU buffer.
+ * blitter: each copy and fill between the game's 16 bit surfaces followed on
+ * the GPU (src/draw); carried out in the surfaces too, as DirectDraw does it,
+ * where the game draws (the reference the development check compares with).
+ * The primary only presents: a copy to it is the game's frame, shown from the
+ * source's GPU buffer.
  */
 
+/*
+ * src's s to dst's d: both clipped to their surfaces (unscaled, s along with
+ * d); a stretched copy clipped as it is drawn. FALSE: nothing of it is on
+ * either.
+ */
+static BOOL dd_clip(SURFACE* dst, RECT* d, SURFACE* src, RECT* s)
+{
+    int dw = d->right - d->left, dh = d->bottom - d->top;
+    int sw = s->right - s->left, sh = s->bottom - s->top;
+
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+        return FALSE;
+
+    if (dw != sw || dh != sh)
+    {
+        RECT all = { 0, 0, dst->width, dst->height }, c;
+
+        return IntersectRect(&c, &all, d);
+    }
+
+    int l = max(max(0, -s->left), -d->left), t = max(max(0, -s->top), -d->top);
+    int r = min(min(src->width - s->left, dst->width - d->left), sw), b = min(min(src->height - s->top, dst->height - d->top), sh);
+
+    if (r <= l || b <= t)
+        return FALSE;
+
+    SetRect(s, s->left + l, s->top + t, s->left + r, s->top + b);
+    SetRect(d, d->left + l, d->top + t, d->left + r, d->top + b);
+    return TRUE;
+}
+
+#if POQHD_GAME_DRAWS
 static WORD* dd_px(SURFACE* s, int x, int y)
 {
     return (WORD*)(s->surface + y * s->pitch) + x;
@@ -115,25 +148,17 @@ static void dd_fill(SURFACE* dst, const RECT* r, WORD colour)
     }
 }
 
-/*
- * src's s copied to dst's d (both clipped to their surfaces, s along with
- * d); stretched by nearest pixels, as DirectDraw's emulation does. FALSE:
- * nothing of it is on either.
- */
-static BOOL dd_copy(SURFACE* dst, RECT* d, SURFACE* src, RECT* s, BOOL keyed, WORD key)
+/* src's s copied to dst's d, as dd_clip left them; stretched by nearest pixels, as DirectDraw's emulation does */
+static void dd_copy(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s, BOOL keyed, WORD key)
 {
     int dw = d->right - d->left, dh = d->bottom - d->top;
     int sw = s->right - s->left, sh = s->bottom - s->top;
-
-    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
-        return FALSE;
 
     if (dw != sw || dh != sh)
     {
         RECT all = { 0, 0, dst->width, dst->height }, c;
 
-        if (!IntersectRect(&c, &all, d))
-            return FALSE;
+        IntersectRect(&c, &all, d);
 
         /* the source read before it is written: the game zooms its back buffer onto itself */
         WORD* copy = NULL;
@@ -143,7 +168,7 @@ static BOOL dd_copy(SURFACE* dst, RECT* d, SURFACE* src, RECT* s, BOOL keyed, WO
         if (src == dst)
         {
             if (!(copy = malloc((size_t)src->pitch * src->height)))
-                return FALSE;
+                return;
 
             memcpy(copy, src->surface, (size_t)src->pitch * src->height);
             base = copy;
@@ -173,41 +198,29 @@ static BOOL dd_copy(SURFACE* dst, RECT* d, SURFACE* src, RECT* s, BOOL keyed, WO
         }
 
         free(copy);
-        return TRUE;
+        return;
     }
 
-    /* unscaled: clipped to the destination and the source alike */
-    int l = max(max(0, -s->left), -d->left), t = max(max(0, -s->top), -d->top);
-    int r = min(min(src->width - s->left, dst->width - d->left), sw), b = min(min(src->height - s->top, dst->height - d->top), sh);
-
-    if (r <= l || b <= t)
-        return FALSE;
-
-    SetRect(s, s->left + l, s->top + t, s->left + r, s->top + b);
-    SetRect(d, d->left + l, d->top + t, d->left + r, d->top + b);
-
-    int w = r - l, h = b - t;
     BOOL backwards = src == dst && s->top < d->top;
 
-    for (int i = 0; i < h; i++)
+    for (int i = 0; i < dh; i++)
     {
-        int y = backwards ? h - 1 - i : i;
+        int y = backwards ? dh - 1 - i : i;
         WORD* to = dd_px(dst, d->left, d->top + y);
         const WORD* from = dd_px(src, s->left, s->top + y);
 
         if (!keyed)
         {
-            memmove(to, from, (size_t)w * 2);
+            memmove(to, from, (size_t)dw * 2);
             continue;
         }
 
-        for (int x = 0; x < w; x++)
+        for (int x = 0; x < dw; x++)
             if (from[x] != key)
                 to[x] = from[x];
     }
-
-    return TRUE;
 }
+#endif
 
 /* a copy to dst (s: the source's rectangle, NULL: all of it) */
 static void dd_blit(SURFACE* dst, const RECT* dst_rect, SURFACE* src, const RECT* src_rect, BOOL keyed, DWORD key)
@@ -238,11 +251,15 @@ static void dd_blit(SURFACE* dst, const RECT* dst_rect, SURFACE* src, const RECT
         return;
     }
 
-    if (dst->bpp != 16 || src->bpp != 16)
+    if (dst->bpp != 16 || src->bpp != 16 || !dd_clip(dst, &d, src, &s))
         return;
 
-    if (dd_copy(dst, &d, src, &s, keyed, (WORD)key))
-        draw_blt(dst, &d, src, &s, keyed);
+#if POQHD_GAME_DRAWS
+    dd_copy(dst, &d, src, &s, keyed, (WORD)key);
+#else
+    (void)key;
+#endif
+    draw_blt(dst, &d, src, &s, keyed);
 }
 
 /* -------------------------------------------------------------------------
@@ -315,7 +332,9 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
 
         if (This->bpp == 16 && (!dst_rect || IntersectRect(&d, &all, dst_rect)))
         {
+#if POQHD_GAME_DRAWS
             dd_fill(This, &d, (WORD)fx->dwFillColor);
+#endif
             draw_fill(This, &d, fx->dwFillColor);
         }
 
@@ -405,7 +424,11 @@ static HRESULT WINAPI dds_GetColorKey(SURFACE* This, DWORD flags, LPDDCOLORKEY k
     return DD_OK;
 }
 
-/* GDI access through a DIB copy (the game's only use, its own screenshot, is replaced by ours: core.c) */
+/*
+ * GDI access through a DIB copy. The game's uses, its own screenshot (replaced
+ * by ours: core.c) and a debug overlay, are not reached: what GDI draws is not
+ * followed, logged if it is.
+ */
 typedef struct
 {
     HDC dc;
@@ -421,6 +444,14 @@ static HRESULT WINAPI dds_GetDC(SURFACE* This, HDC* out)
 
     if (This->dc)
         return DDERR_DCALREADYCREATED;
+
+    static BOOL told;
+
+    if (!told)
+    {
+        told = TRUE;
+        poqhd_log("ddraw: GDI on a %dx%d surface: not followed\n", (int)This->width, (int)This->height);
+    }
 
     struct { BITMAPINFOHEADER h; DWORD masks[3]; } bi;
     memset(&bi, 0, sizeof(bi));

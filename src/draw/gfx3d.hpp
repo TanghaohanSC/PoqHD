@@ -82,9 +82,10 @@ bool take(const char* name, F hook, F* orig)
 }
 
 /*
- * Calls into Gfx3D made by PoqHD itself or by a call already followed
- * (Rectangle's Clears, a character's Build and Paint): not followed again.
- * Thread-local depth: the outermost call is the one followed.
+ * Calls into Gfx3D made by a call already followed (CDD::Paint's BltFast, a
+ * character's Build and Paint inside CFontBuffer::Paint) or by PoqHD itself:
+ * not followed again. Thread-local depth: the outermost call is the one
+ * followed.
  */
 struct Inside
 {
@@ -97,5 +98,23 @@ private:
 };
 
 bool inside();      /* in a call being followed (or PoqHD's own) */
+
+/* the game's own drawing carried out (POQHD_GAME_DRAWS: the development build) */
+inline constexpr bool game_draws = POQHD_GAME_DRAWS != 0;
+
+/*
+ * PoqHD's own calls into Gfx3D (a picture's pixels, its alpha channel's, onto
+ * canvases of its own): carried out in every build, not followed.
+ */
+struct Own
+{
+    Own();
+    ~Own();
+
+private:
+    Inside in;
+};
+
+bool own();         /* in one of PoqHD's own calls */
 
 }

@@ -981,7 +981,7 @@ u16* pixels_of(BYTE* paper, int w, int h)
         for (int i = 0; i < w * h; i++)
             px[i] = key565;
 
-        gfx3d::Inside in;
+        gfx3d::Own own;
         reinterpret_cast<PaintShort>((*reinterpret_cast<void***>(paper))[0x10 / 4])(paper, canvas, 0, 0, 0, nullptr);
         std::memcpy(copy, px, size_t(w) * h * 2);
     }
@@ -1070,7 +1070,7 @@ Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh)
         std::memset(pb, 0, size_t(vw) * vh * 2);
         std::memset(pw, 0xFF, size_t(vw) * vh * 2);
         {
-            gfx3d::Inside in;
+            gfx3d::Own own;
             paint(paper, black, -cx, -cy, 0x100, nullptr);
             paint(paper, white, -cx, -cy, 0x100, nullptr);
         }

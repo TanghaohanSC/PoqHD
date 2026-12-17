@@ -37,6 +37,7 @@ struct Info
     bool live;
     float scale;            /* relative to the world's (OpHold) */
     bool remade;            /* what it holds the game makes again (OpHold) */
+    u32 pulled;             /* changes(b) when its pixels were last read back (pull) */
 };
 
 Info g_buf[max_buffers];
@@ -57,7 +58,7 @@ Buf buf_new(int w, int h, Pic pic, BYTE* obj)
         return 0;
     }
 
-    g_buf[b] = { obj, nullptr, static_cast<u16>(w), static_cast<u16>(h), true, 1.0f, false };
+    g_buf[b] = { obj, nullptr, static_cast<u16>(w), static_cast<u16>(h), true, 1.0f, false, 0 };
 
     if (auto* op = put<OpCreate>(Kind::create, b))
     {
@@ -447,10 +448,17 @@ bool mode_rtbmp(BYTE* src, DWORD flags, Mode* m)
 
 /* ---- a paint ---- */
 
-void paint(BYTE* src, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip, u8 flip)
+/* a paint, followed if follow (the outermost call); true: it draws anything */
+bool paint(BYTE* src, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip, u8 flip, bool follow)
 {
-    if (!src || !dst || IsBadReadPtr(src, 0x70))
-        return;
+    if (!src || !dst || IsBadReadPtr(src, 0x70) || IsBadReadPtr(dst, 0x78))
+        return false;
+
+    if (!covers(dst, x, y, w, h, x - sx, y - sy, gfx3d::width(src), gfx3d::height(src), clip))
+        return false;
+
+    if (!follow)
+        return true;
 
     Cls cls = cls_of(src);
     Mode m;
@@ -458,11 +466,11 @@ void paint(BYTE* src, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWO
     if (src[gfx3d::bpp] != 16)
     {
         not_yet(cls == Cls::rtbmp ? "RTBMP" : "SBMP", flags | 0x8000000, src);
-        return;
+        return true;
     }
 
     if (cls == Cls::rtbmp ? !mode_rtbmp(src, flags, &m) : !mode_dbuf(src, flags, &m))
-        return;
+        return true;
 
     /* a CDD onto a CDD, 0 or 1: DirectDraw's BltFast, 1 opaque (Gfx3D's software copy keys both) */
     if (cls == Cls::cdd && flags == 1 && cls_of(dst) == Cls::cdd)
@@ -470,22 +478,26 @@ void paint(BYTE* src, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWO
 
     m.flip = flip;
     draw(src, dst, x, y, w, h, x - sx, y - sy, clip, m);
+    return true;
 }
-void stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip)
+
+/* a scaled paint, followed if follow; true: it draws anything (Gfx3D: a part of the source and of dst, whatever its flags) */
+bool stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip,
+    bool follow)
 {
-    if (!src || !dst || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
-        return;
-
-    Buf d = dst_of(dst);
-    Source s;
-
-    if (!d || !source_of(src, &s))
-        return;
+    if (!src || !dst || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || IsBadReadPtr(src, 0x70) || IsBadReadPtr(dst, 0x78))
+        return false;
 
     Rect16 c = meet(clip_of(dst, clip), x, y, dw, dh);
 
-    if (c.empty())
-        return;
+    if (c.empty() || sx + sw <= 0 || sy + sh <= 0 || sx >= gfx3d::width(src) || sy >= gfx3d::height(src))
+        return false;
+
+    Buf d = follow ? dst_of(dst) : 0;
+    Source s;
+
+    if (!d || !source_of(src, &s))
+        return true;
 
     /*
      * 0 keyed, 1 opaque; an RTBMP's other flags as its Paint has them (Gfx3D's
@@ -497,12 +509,12 @@ void stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
     if (flags == 1)
         m.cover = Cover::all;
     else if (flags && (cls_of(src) != Cls::rtbmp || !mode_rtbmp(src, flags, &m)))
-        return;
+        return true;
 
     auto* op = put<OpStretch>(Kind::stretch, d);
 
     if (!op)
-        return;
+        return true;
 
     op->src = s.buf;
     op->pic = s.buf ? no_pic : s.pic;
@@ -520,6 +532,8 @@ void stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
 
     if (!s.buf)
         uses(s.pic);
+
+    return true;
 }
 
 void fill(Buf d, Rect16 r, u16 colour)
@@ -911,126 +925,115 @@ GetPixel g_get_pixel;
 SaveX g_save_dbuf, g_save_sbmp;
 CreateSbmpF g_create_sbmp;
 
+/*
+ * Each paint: followed if it is the outermost call, the game's own carried out
+ * where the game draws; its result, 1 if it draws anything, either way.
+ */
+#define RESULT(...) result(drawn, [&] { return __VA_ARGS__; }, __builtin_return_address(0))
+
 int TC dbuf_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0);
-
-    return g_dbuf_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return RESULT(g_dbuf_paint(self, dst, x, y, w, h, sx, sy, flags, clip));
 }
 
 int TC sbmp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0);
-
-    return g_sbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return RESULT(g_sbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip));
 }
 
 int TC rtbmp_paint_long(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0);
-
-    return g_rtbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return RESULT(g_rtbmp_paint_long(self, dst, x, y, w, h, sx, sy, flags, clip));
 }
 
 int TC cdd_paint(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, w, h, sx, sy, flags, clip, 0);
-
-    return g_cdd_paint(self, dst, x, y, w, h, sx, sy, flags, clip);
+    return RESULT(g_cdd_paint(self, dst, x, y, w, h, sx, sy, flags, clip));
 }
 
 int TC sbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, clip, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, clip, 0);
-
-    return g_sbmp_paint(self, dst, x, y, flags, clip);
+    return RESULT(g_sbmp_paint(self, dst, x, y, flags, clip));
 }
 
 int TC rtbmp_paint(BYTE* self, BYTE* dst, int x, int y, DWORD flags, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, clip, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, clip, 0);
-
-    return g_rtbmp_paint(self, dst, x, y, flags, clip);
+    return RESULT(g_rtbmp_paint(self, dst, x, y, flags, clip));
 }
 
 int TC sbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, nullptr, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, nullptr, 0);
-
-    return g_sbmp_noclip(self, dst, x, y, flags);
+    return RESULT(g_sbmp_noclip(self, dst, x, y, flags));
 }
 
 int TC rtbmp_noclip(BYTE* self, BYTE* dst, int x, int y, DWORD flags)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, nullptr, 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, gfx3d::width(self), gfx3d::height(self), 0, 0, flags, nullptr, 0);
-
-    return g_rtbmp_noclip(self, dst, x, y, flags);
+    return RESULT(g_rtbmp_noclip(self, dst, x, y, flags));
 }
 
 /* direction 1: mirrored left to right, 2: top to bottom (the mirrored axis' source offset unused) */
 int TC rtbmp_inverse(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, int dir, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = paint(self, dst, x, y, w, h, dir == 1 ? 0 : sx, dir == 2 ? 0 : sy, flags, clip,
+        dir == 1 ? flip_x : dir == 2 ? flip_y : 0, in.outermost());
 
-    if (in.outermost())
-        paint(self, dst, x, y, w, h, dir == 1 ? 0 : sx, dir == 2 ? 0 : sy, flags, clip, dir == 1 ? flip_x : dir == 2 ? flip_y : 0);
-
-    return g_rtbmp_inverse(self, dst, x, y, w, h, sx, sy, flags, dir, clip);
+    return RESULT(g_rtbmp_inverse(self, dst, x, y, w, h, sx, sy, flags, dir, clip));
 }
 
 int TC dbuf_stretch(BYTE* self, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip, in.outermost());
 
-    if (in.outermost())
-        stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
-
-    return g_dbuf_stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
+    return RESULT(g_dbuf_stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip));
 }
 
 int TC rtbmp_stretch(BYTE* self, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy, DWORD flags, int sw, int sh, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip, in.outermost());
 
-    if (in.outermost())
-        stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
-
-    return g_rtbmp_stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
+    return RESULT(g_rtbmp_stretch(self, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip));
 }
 
+/* not reached (analysis/paint_modes_used.md): logged, nothing drawn */
 int TC rtbmp_rotate(BYTE* self, BYTE* dst, int x, int y, float a, float b, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = false;
 
     if (in.outermost())
         not_yet("RTBMP rotate", 0, self);
 
-    return g_rtbmp_rotate(self, dst, x, y, a, b, clip);
+    return RESULT(g_rtbmp_rotate(self, dst, x, y, a, b, clip));
 }
+
+#undef RESULT
 
 void TC clear(BYTE* self, int c, int x, int y, int w, int h)
 {
@@ -1039,7 +1042,7 @@ void TC clear(BYTE* self, int c, int x, int y, int w, int h)
     if (in.outermost())
         fill(dst_of(self), meet(clip_of(self, nullptr), x, y, w, h), static_cast<u16>(c));
 
-    g_clear(self, c, x, y, w, h);
+    reference([&] { g_clear(self, c, x, y, w, h); });
 }
 
 /* the colour stored as a pair of pixels, low word first: the low word (a caller passing one colour gets it everywhere) */
@@ -1050,7 +1053,7 @@ void TC fast_clear(BYTE* self, int c, int x, int y, int w, int h)
     if (in.outermost())
         fill(dst_of(self), meet(clip_of(self, nullptr), x, y, w, h), static_cast<u16>(c));
 
-    g_fast_clear(self, c, x, y, w, h);
+    reference([&] { g_fast_clear(self, c, x, y, w, h); });
 }
 
 void TC set_pixel(BYTE* self, int c, int x, int y)
@@ -1068,7 +1071,7 @@ void TC set_pixel(BYTE* self, int c, int x, int y)
         r.flush();
     }
 
-    g_set_pixel(self, c, x, y);
+    reference([&] { g_set_pixel(self, c, x, y); });
 }
 
 void TC line(BYTE* self, int c, int x1, int y1, int x2, int y2, const int* clip)
@@ -1113,7 +1116,7 @@ void TC line(BYTE* self, int c, int x1, int y1, int x2, int y2, const int* clip)
         r.flush();
     }
 
-    g_line(self, c, x1, y1, x2, y2, clip);
+    reference([&] { g_line(self, c, x1, y1, x2, y2, clip); });
 }
 
 /* level 1..4: each channel >> level, 5: black */
@@ -1135,7 +1138,7 @@ void TC decline(BYTE* self, int x, int y, int w, int h, int level)
     if (in.outermost())
         decline_op(self, x, y, w, h, level);
 
-    g_decline(self, x, y, w, h, level);
+    reference([&] { g_decline(self, x, y, w, h, level); });
 }
 
 /* its width 0x400 before clipping */
@@ -1146,7 +1149,7 @@ void TC decline_fast(BYTE* self, int x, int y, int h, int level)
     if (in.outermost())
         decline_op(self, x, y, 0x400, h, level);
 
-    g_decline_fast(self, x, y, h, level);
+    reference([&] { g_decline_fast(self, x, y, h, level); });
 }
 
 /* through the table at +0x18 / +0x38: -3 nothing, -2 black, no shade object nothing */
@@ -1171,7 +1174,7 @@ void TC decline_shade(BYTE* self, int x, int y, int w, int h)
         }
     }
 
-    g_decline_shade(self, x, y, w, h);
+    reference([&] { g_decline_shade(self, x, y, w, h); });
 }
 
 void TC flat3232(BYTE* self, int x, int y, u8* map)
@@ -1187,7 +1190,7 @@ void TC flat3232(BYTE* self, int x, int y, u8* map)
             dim_map(d, r, map, x, y, 32);
     }
 
-    g_flat3232(self, x, y, map);
+    reference([&] { g_flat3232(self, x, y, map); });
 }
 
 /* dst pixel x', y' by map[(y' - y + sy) * mw + x' - x + sx], within (x, y, mw, mh) and clip */
@@ -1204,7 +1207,7 @@ void TC flat(BYTE* self, int x, int y, int sx, int sy, int mw, int mh, u8* map, 
             dim_map(d, r, map + sy * mw + sx, x, y, mw);
     }
 
-    g_flat(self, x, y, sx, sy, mw, mh, map, clip);
+    reference([&] { g_flat(self, x, y, sx, sy, mw, mh, map, clip); });
 }
 
 /* an SBMP made again from data: what it shows now */
@@ -1270,22 +1273,43 @@ BYTE* __cdecl create_sbmp(int w, int h)
     return p;
 }
 
-/* reads: followed, nothing drawn */
+/* reads: the buffer's pixels as the GPU drew them first */
 int TC get_pixel(BYTE* self, int x, int y)
 {
     gfx3d::Inside in;
+
+    if (in.outermost())
+    {
+        reads("GetPixel", self, __builtin_return_address(0));
+        pull(self);
+    }
+
     return g_get_pixel(self, x, y);
 }
 
 long TC save_dbuf(BYTE* self, const char* name)
 {
     gfx3d::Inside in;
+
+    if (in.outermost())
+    {
+        reads("DBUF::SaveToXBmpFile", self, __builtin_return_address(0));
+        pull(self);
+    }
+
     return g_save_dbuf(self, name);
 }
 
 long TC save_sbmp(BYTE* self, const char* name)
 {
     gfx3d::Inside in;
+
+    if (in.outermost())
+    {
+        reads("SBMP::SaveToXBmpFile", self, __builtin_return_address(0));
+        pull(self);
+    }
+
     return g_save_sbmp(self, name);
 }
 
@@ -1389,6 +1413,89 @@ void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, cons
 
     if (!s.buf)
         uses(s.pic);
+}
+
+bool covers(BYTE* dst, int x, int y, int w, int h, int dx, int dy, int sw, int sh, const int* clip)
+{
+    return !meet(meet(clip_of(dst, clip), x, y, w, h), dx, dy, sw, sh).empty();
+}
+
+/* ---- pixels the game reads (docs/architecture.md, 9) ---- */
+
+void pull(BYTE* dbuf)
+{
+    if constexpr (gfx3d::game_draws)
+        return;
+
+    Buf b = 0;
+    BYTE* px = nullptr;
+    int pitch = 0;
+
+    if (!dbuf || IsBadReadPtr(dbuf, 0x78))
+        return;
+
+    switch (cls_of(dbuf))
+    {
+    case Cls::cdd:
+        if (SURFACE* s = surface_of(dbuf); s && s->bpp == 16)
+        {
+            b = of_surface(s);
+            px = s->surface;
+            pitch = s->pitch;
+        }
+
+        break;
+
+    case Cls::sbmp:
+        if (Obj* o = obj_find(dbuf); o && dbuf[gfx3d::bpp] == 16)
+        {
+            b = o->buf;
+            px = *reinterpret_cast<BYTE**>(dbuf + gfx3d::pixels);
+            pitch = *reinterpret_cast<int*>(dbuf + gfx3d::pitch);
+        }
+
+        break;
+
+    default:
+        break;
+    }
+
+    Info& f = g_buf[b];
+
+    if (!b || !f.live || !px || f.pulled == changes(b))
+        return;
+
+    Blob blob = 0;
+    auto* pixels = static_cast<u16*>(blob_new(size_t(f.w) * f.h * 2, &blob));
+    auto* op = pixels ? put<OpPull>(Kind::pull, b) : nullptr;
+
+    if (!op)
+    {
+        blob_free(blob);
+        return;
+    }
+
+    op->w = static_cast<i16>(f.w);
+    op->h_ = static_cast<i16>(f.h);
+    op->key = static_cast<u16>(*reinterpret_cast<int*>(dbuf + gfx3d::trans));
+    op->pixels = blob;
+
+    u32 seq = seq_now();
+
+    flush();
+
+    /* executed within a frame or two: not waited for past that (its blob not freed: it may still be filled) */
+    if (!wait_done(seq, 2000))
+    {
+        poqhd_log("draw: buffer %d (%dx%d) not read back in time\n", b, f.w, f.h);
+        return;
+    }
+
+    for (int y = 0; y < f.h; y++)
+        std::memcpy(px + size_t(y) * pitch, pixels + size_t(y) * f.w, size_t(f.w) * 2);
+
+    blob_free(blob);
+    f.pulled = changes(b);
 }
 
 Size size_of(Buf b)
@@ -1566,17 +1673,18 @@ void uses(Pic p)
     pictures::drawn(p);
 }
 
-void unfollowed(const char* what, BYTE* dbuf, void* caller)
+/* development: a call of the game's, logged once from each place (what it reaches, how) */
+void noted(const char* what, BYTE* dbuf, void* caller, const char* how)
 {
 #ifdef POQHD_DEV
-    static void* seen[64];
+    static void* seen[128];
     static int n;
 
     for (int i = 0; i < n; i++)
         if (seen[i] == caller)
             return;
 
-    if (n < 64)
+    if (n < 128)
         seen[n++] = caller;
 
     HMODULE m = nullptr;
@@ -1588,12 +1696,31 @@ void unfollowed(const char* what, BYTE* dbuf, void* caller)
 
     const char* base = std::strrchr(name, '\\');
 
-    poqhd_log("draw: %s %p (%dx%d) not followed, from %s+%X\n", what, static_cast<void*>(dbuf), dbuf ? gfx3d::width(dbuf) : 0,
-        dbuf ? gfx3d::height(dbuf) : 0, base ? base + 1 : name,
+    poqhd_log("draw: %s %p (%dx%d) %s, from %s+%X\n", what, static_cast<void*>(dbuf), dbuf ? gfx3d::width(dbuf) : 0,
+        dbuf ? gfx3d::height(dbuf) : 0, how, base ? base + 1 : name,
         static_cast<unsigned>(static_cast<BYTE*>(caller) - reinterpret_cast<BYTE*>(m)));
 #else
-    (void)what, (void)dbuf, (void)caller;
+    (void)what, (void)dbuf, (void)caller, (void)how;
 #endif
+}
+
+void unfollowed(const char* what, BYTE* dbuf, void* caller)
+{
+    noted(what, dbuf, caller, "not followed");
+}
+
+void differs(void* caller, int game, bool drawn)
+{
+    noted("a drawing call's result", nullptr, caller, game ? "1 where nothing is drawn" : "0 where something is drawn");
+}
+
+/* development: the game reads a buffer's pixels (none without its drawing: section 9) or a picture's */
+void reads(const char* what, BYTE* dbuf, void* caller)
+{
+    Obj* o = cls_of(dbuf) == Cls::sbmp ? obj_find(dbuf) : nullptr;
+    bool drawn = cls_of(dbuf) == Cls::cdd || (o && o->buf);
+
+    noted(what, dbuf, caller, drawn ? "read, a buffer drawn into" : "read, a picture");
 }
 
 void init()
@@ -1907,6 +2034,12 @@ extern "C" void draw_shot(BYTE* dbuf, const RECT* r, DWORD hash, int scale, cons
     else
         blob_free(path);
 }
+
+extern "C" void draw_pull(BYTE* dbuf)
+{
+    pull(dbuf);
+}
+
 /* ---- the drawing core started ---- */
 
 extern "C" BOOL draw_init()

@@ -195,6 +195,20 @@ u32 grid_now(BYTE* mgr, BYTE* grid)
 
 /* ---- the painters ---- */
 
+/*
+ * Each followed if it is the outermost call, the game's own carried out where
+ * the game draws; a sprite painter's result, 1 if it draws anything, either way.
+ */
+#define RESULT(...) follow::result(drawn, [&] { return __VA_ARGS__; }, __builtin_return_address(0))
+
+/* whether a sprite at x, y draws anything into dst */
+bool covers(BYTE* dst, BYTE* spr, int x, int y, const int* clip)
+{
+    int w = gfx3d::width(spr), h = gfx3d::height(spr);
+
+    return dst && spr && follow::covers(dst, x, y, w, h, x, y, w, h, clip);
+}
+
 void sprite(BYTE* dst, BYTE* spr, int x, int y, const int* clip, follow::Mode m)
 {
     follow::draw(spr, dst, x, y, gfx3d::width(spr), gfx3d::height(spr), x, y, clip, m);
@@ -215,14 +229,15 @@ void __fastcall scene(BYTE* mgr, void* edx, BYTE* dst, BYTE* src, BYTE* grid, GR
         follow::draw(src, dst, rect.x, rect.y, rect.w, rect.h, 0, 0, nullptr, m);
     }
 
-    g_scene(mgr, edx, dst, src, grid, rect);
+    follow::reference([&] { g_scene(mgr, edx, dst, src, grid, rect); });
 }
 
 int __fastcall opaque(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = covers(dst, spr, x, y, clip);
 
-    if (in.outermost())
+    if (in.outermost() && drawn)
     {
         follow::Mode m;
 
@@ -231,14 +246,15 @@ int __fastcall opaque(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, in
         sprite(dst, spr, x, y, clip, m);
     }
 
-    return g_opaque(mgr, edx, dst, spr, grid, x, y, clip);
+    return RESULT(g_opaque(mgr, edx, dst, spr, grid, x, y, clip));
 }
 
 int __fastcall blend(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = covers(dst, spr, x, y, clip);
 
-    if (in.outermost())
+    if (in.outermost() && drawn)
     {
         follow::Mode m;
 
@@ -248,15 +264,16 @@ int __fastcall blend(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int
         sprite(dst, spr, x, y, clip, m);
     }
 
-    return g_blend(mgr, edx, dst, spr, grid, x, y, clip);
+    return RESULT(g_blend(mgr, edx, dst, spr, grid, x, y, clip));
 }
 
 /* lit along the grid row under the object's base; outside the grid at the ambient level */
 int __fastcall row(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, const int* clip, int base_y)
 {
     gfx3d::Inside in;
+    bool drawn = covers(dst, spr, x, y, clip);
 
-    if (in.outermost())
+    if (in.outermost() && drawn)
     {
         follow::Mode m;
         int rows = *reinterpret_cast<int*>(grid + grid_rows);
@@ -278,14 +295,15 @@ int __fastcall row(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, BYTE* grid, int x
         sprite(dst, spr, x, y, clip, m);
     }
 
-    return g_row(mgr, edx, dst, spr, grid, x, y, clip, base_y);
+    return RESULT(g_row(mgr, edx, dst, spr, grid, x, y, clip, base_y));
 }
 
 int __fastcall level(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, int x, int y, int lvl, const int* clip)
 {
     gfx3d::Inside in;
+    bool drawn = covers(dst, spr, x, y, clip);
 
-    if (in.outermost())
+    if (in.outermost() && drawn)
     {
         follow::Mode m;
 
@@ -295,8 +313,10 @@ int __fastcall level(BYTE* mgr, void* edx, BYTE* dst, BYTE* spr, int x, int y, i
         sprite(dst, spr, x, y, clip, m);
     }
 
-    return g_level(mgr, edx, dst, spr, x, y, lvl, clip);
+    return RESULT(g_level(mgr, edx, dst, spr, x, y, lvl, clip));
 }
+
+#undef RESULT
 
 /* a sprite with its alpha channel: painted as before (0x100), lit like the scene */
 int __stdcall alpha_sprite(BYTE* spr, BYTE* dst, int x, int y, const int* clip)

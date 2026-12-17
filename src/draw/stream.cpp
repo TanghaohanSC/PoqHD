@@ -31,6 +31,7 @@ Chunk* g_fill;                      /* being filled (game thread) */
 u32 g_seq = 1;
 volatile LONG g_done;
 Route g_route[max_buffers];         /* where operations into a buffer go (game thread) */
+u32 g_changes[max_buffers];         /* operations put into a buffer (game thread) */
 Head* g_last;                       /* the last operation put with a route: its extent not counted yet */
 Rect16 g_extent[max_routes];
 
@@ -106,6 +107,7 @@ void* put(Kind kind, Buf dst, size_t bytes)
     h->size = static_cast<u16>(bytes);
     h->dst = dst;
     h->pad2 = 0;
+    g_changes[dst]++;
     g_fill->used += static_cast<u32>(bytes);
     g_last = h->route ? h : nullptr;
     return h;
@@ -215,6 +217,34 @@ u32 seq_now()
 u32 seq_done()
 {
     return static_cast<u32>(g_done);
+}
+
+/* woken by done() (g_room: the game thread is its only waiter) */
+bool wait_done(u32 seq, DWORD ms)
+{
+    DWORD start = GetTickCount();
+
+    AcquireSRWLockExclusive(&g_lock);
+
+    while (seq_done() < seq)
+    {
+        DWORD spent = GetTickCount() - start;
+
+        if (spent >= ms)
+            break;
+
+        SleepConditionVariableSRW(&g_room, &g_lock, ms - spent, 0);
+    }
+
+    bool done = seq_done() >= seq;
+
+    ReleaseSRWLockExclusive(&g_lock);
+    return done;
+}
+
+u32 changes(Buf b)
+{
+    return g_changes[b];
 }
 
 Chunk* take(DWORD ms)

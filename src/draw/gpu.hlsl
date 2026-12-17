@@ -189,17 +189,27 @@ float4 src_over(float2 uv, float2 duv, out float outline, out bool shrunk)
  * meets the others as the original did), in which
  * colour (mode.y: source, solid, two, grey, mask, scale, table), lit, mixed
  * how with what is there (mode.z: replace, half, level, shade, glow).
+ *
+ * all: the whole of it (ps_draw); else (ps_draw_one) a draw whose source is
+ * not shrunk, of no outline, not reading what is there: one sample, the same
+ * result (the render thread chooses which: gpu.cpp, draw_with).
  */
-float4 ps_draw(DV i) : SV_Target
+float4 draw(DV i, uniform bool all)
 {
-    float outline;
-    bool shrunk;
-    float4 s = src_over(i.uv, fwidth(i.uv), outline, shrunk);
+    float outline = 0;
+    bool shrunk = false;
+    float4 s;
+
+    if (all)
+        s = src_over(i.uv, fwidth(i.uv), outline, shrunk);
+    else
+        s = tsrc.SampleLevel(s_lin, i.uv, 0);
+
     float a = s.a;
     float3 c = straight(s);
     uint colour = mode.y, blend = mode.z;
 
-    if (mask.y)
+    if (all && mask.y)
     {
         a = outline;
 
@@ -226,7 +236,9 @@ float4 ps_draw(DV i) : SV_Target
 
     c = lit(c, i.p);
 
-    if (blend >= 3)
+    float4 o;
+
+    if (all && blend >= 3)
     {
         float4 d = tdst.Load(int3(i.pos.xy, 0));
         float3 dc = straight(d), r;
@@ -238,12 +250,21 @@ float4 ps_draw(DV i) : SV_Target
             r = lerp((c + dc) * 0.5, 1 - (1 - c) * (1 - dc), smoothstep(0.2, 0.7, dot(c, float3(0.299, 0.587, 0.114))));
 
         float da = lerp(d.a, 1, a);
-        return float4(lerp(dc, r, a) * da, da);
+
+        o = float4(lerp(dc, r, a) * da, da);
+    }
+    else
+    {
+        float k = blend == 1 ? 0.5 : blend == 2 ? lv.x : 1;
+
+        o = float4(c * a * k, a * k);
     }
 
-    float k = blend == 1 ? 0.5 : blend == 2 ? lv.x : 1;
-    return float4(c * a * k, a * k);
+    return o;
 }
+
+float4 ps_draw(DV i) : SV_Target { return draw(i, true); }
+float4 ps_draw_one(DV i) : SV_Target { return draw(i, false); }
 
 /* what is there darkened: mode.x 0 by lv.x, 1 black, 2 through the table, 3 by a map (eighths a pixel, its top left at grid.zw) */
 float4 ps_dim(DV i) : SV_Target

@@ -10,6 +10,7 @@ namespace
 {
 
 thread_local int t_depth;
+thread_local int t_own;
 
 /* the thunks taken: where they went */
 struct Taken
@@ -93,6 +94,21 @@ Inside::~Inside()
 bool inside()
 {
     return t_depth > 0;
+}
+
+Own::Own()
+{
+    t_own++;
+}
+
+Own::~Own()
+{
+    t_own--;
+}
+
+bool own()
+{
+    return t_own > 0;
 }
 
 }

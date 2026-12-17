@@ -29,8 +29,8 @@ $fail = $false
 $hlslc = "$obj\hlslc.exe"
 $hlsl = "$p\src\draw\gpu.hlsl"
 $shaders_h = "$obj\gpu_shaders.h"
-$entries = 'vs_draw:vs_4_0', 'vs_rects:vs_4_0', 'vs_particle:vs_4_0', 'ps_solid:ps_4_0', 'ps_draw:ps_4_0', 'ps_dim:ps_4_0',
-    'ps_glyph:ps_4_0', 'ps_present:ps_4_0', 'ps_image:ps_4_0', 'ps_video:ps_4_0', 'ps_particle:ps_4_0'
+$entries = 'vs_draw:vs_4_0', 'vs_rects:vs_4_0', 'vs_particle:vs_4_0', 'ps_solid:ps_4_0', 'ps_draw:ps_4_0', 'ps_draw_one:ps_4_0',
+    'ps_dim:ps_4_0', 'ps_glyph:ps_4_0', 'ps_present:ps_4_0', 'ps_image:ps_4_0', 'ps_video:ps_4_0', 'ps_particle:ps_4_0'
 if (-not (Test-Path $hlslc) -or (Get-Item $hlslc).LastWriteTime -lt (Get-Item "$p\tools\hlslc.c").LastWriteTime) {
     & $cc -O2 -Wall -o $hlslc "$p\tools\hlslc.c" 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw 'hlslc build failed' }

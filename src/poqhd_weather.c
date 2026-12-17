@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <string.h>
 #include "core.h"
+#include "draw.h"
 #include "poqhd.h"
 
 #define RVA_RAIN_VTBL   0x1ECF78    /* CRAIN */
@@ -59,6 +60,10 @@ static void sprite_colour(BYTE* sprite, float* rgb)
         return;
 
     int w = *(int*)(sprite + DBUF_W), h = *(int*)(sprite + DBUF_H);
+
+    /* the game fills it pixel by pixel (SetPixel): drawn on the GPU */
+    draw_pull(sprite);
+
     BYTE* pixels = poqhd_dbuf_lock(sprite);
 
     if (!pixels)

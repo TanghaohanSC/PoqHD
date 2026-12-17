@@ -4,7 +4,8 @@
  * compared with what the game's own drawing left in its buffer: a pixel the
  * game keyed that the GPU covers, or one it drew that the GPU left
  * see-through, or whose colour differs by more than the redrawn pictures and
- * the smooth light explain, counts. A buffer with such pixels, or every one\n * when the file says so (keep), is saved as <game>\poqhd_check\<buffer>_{gpu,game}.png.
+ * the smooth light explain, counts. A buffer with such pixels, or every one
+ * when the file says so (keep), is saved as <game>\poqhd_check\<buffer>_{gpu,game}.png.
  */
 #ifdef POQHD_DEV
 

@@ -27,6 +27,9 @@ void draw_frame(SURFACE* src, const RECT* s);
 void draw_shot(BYTE* dbuf, const RECT* r, DWORD hash, int scale, const char* png);
 void poqhd_thumb_taken(BYTE* rgba, int w, int h, DWORD hash, int scale, const char* png);  /* rgba: theirs to free */
 
+/* dbuf's pixels (a Gfx3D drawing buffer) as the GPU drew them, in the game's buffer: before they are read */
+void draw_pull(BYTE* dbuf);
+
 /* the render thread woken without a frame of the game's: a video's frame to show, or to stop */
 void draw_wake();
 
