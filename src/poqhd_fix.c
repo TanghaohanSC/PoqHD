@@ -500,6 +500,9 @@ static void fix_camera_init()
  * the session although the dialog is only shown from the multiplayer menu.
  * That is a tenth of the 2 GB address space the game has. The file is now
  * closed right after the dialog is made and open only while it is shown.
+ * The game shows it only when the multiplayer check says yes, which PoqHD's
+ * answer (poqhd.c) never does: it is opened again only if that patch is not
+ * made (another POQ.exe).
  */
 
 #define MP_ANIM_FILE ".\\Res\\MutliPlayer\\cdk_moive.avi"
@@ -540,7 +543,7 @@ static BYTE __cdecl fix_mp_create(HWND main)
     if (g_mp_anim)
         SendMessageA(g_mp_anim, ACM_OPENA, 0, 0);
 
-    poqhd_log("fix: multiplayer animation %s\n", g_mp_anim ? "opened only while shown" : "not found");
+    poqhd_log("fix: multiplayer animation %s\n", g_mp_anim ? "closed (opened only while its dialog is shown)" : "not found");
     return ok;
 }
 

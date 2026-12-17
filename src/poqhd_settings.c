@@ -147,9 +147,9 @@ static void settings_hrtf_set(BOOL on)
 static void settings_load()
 {
     g_choice[CH_WINDOW] = g_config.windowed ? 1 : 0;
-    g_choice[CH_FILTER] = g_config.filter >= 0 && g_config.filter <= 3 ? g_config.filter : 2;
+    g_choice[CH_FILTER] = g_config.filter >= 0 && g_config.filter <= FILTER_LANCZOS ? g_config.filter : FILTER_LANCZOS;
     g_choice[CH_PACING] = g_poqhd.frame_pacing;
-    g_choice[CH_ASPECT] = settings_ini_get("aspect", POQHD_ASPECT_CUSTOM);
+    g_choice[CH_ASPECT] = settings_ini_get("aspect", POQHD_ASPECT_DISPLAY);
     g_choice[CH_UI_SIZE] = settings_ini_get("ui_size", g_poqhd.ui_size);
     g_height = settings_ini_get("height", 0);
 
@@ -166,7 +166,7 @@ static void settings_load()
 static void settings_defaults()
 {
     g_choice[CH_WINDOW] = 0;
-    g_choice[CH_FILTER] = 3;
+    g_choice[CH_FILTER] = FILTER_LANCZOS;
     g_choice[CH_PACING] = 0;
     g_choice[CH_ASPECT] = POQHD_ASPECT_DISPLAY;
     g_choice[CH_UI_SIZE] = 100;
@@ -174,7 +174,7 @@ static void settings_defaults()
 
     g_toggle[TG_WEATHER] = 1;
     g_toggle[TG_GLOW] = 1;
-    g_toggle[TG_MUSIC_LOOP] = 0;
+    g_toggle[TG_MUSIC_LOOP] = 1;
     g_toggle[TG_DEBAND] = 1;
     g_toggle[TG_FPS] = 0;
     g_toggle[TG_HRTF] = settings_hrtf() == 1;
@@ -299,7 +299,7 @@ static void settings_height_text(WCHAR* s, int n)
 /* 确定: what the panel shows becomes the settings */
 static void settings_apply()
 {
-    int aspect = settings_ini_get("aspect", POQHD_ASPECT_CUSTOM);
+    int aspect = settings_ini_get("aspect", POQHD_ASPECT_DISPLAY);
     int height = settings_ini_get("height", 0);
     int ui_size = settings_ini_get("ui_size", g_poqhd.ui_size);
 
@@ -329,7 +329,6 @@ static void settings_apply()
         settings_ini("height", g_height);
         settings_ini("width", w);
         settings_ini("ui_size", g_choice[CH_UI_SIZE]);
-        WritePrivateProfileStringA("PoqHD", "ui_scale", NULL, g_config.ini_path);   /* replaced by ui_size */
         poqhd_set_size(g_choice[CH_ASPECT], g_height, g_choice[CH_UI_SIZE]);
     }
 

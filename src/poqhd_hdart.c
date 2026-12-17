@@ -18,14 +18,14 @@
  *   three times its new size: a menu page at 16:9 (1280x720), a panel made
  *   larger. The game's picture is replaced by it.
  *
- * GPU drawing (gpu_draw=1, the menus for now): every picture is remembered,
- * and every paint, fill and copy is recorded with how it is drawn (keyed,
- * opaque, 50%, ...). The renderer redoes the frame from the records on the CPU
- * at the game's resolution and compares it with the game's frame, square by
- * square; where they agree the GPU draws the records at the screen's
- * resolution (redrawn pictures where there are), elsewhere the game's frame is
- * shown as before. Drawing the records does not need them to be complete: what
- * is not recorded (text, pixels written directly) shows up as a difference.
+ * GPU drawing (gpu_draw=1): every picture is remembered, and every paint,
+ * fill, copy and line of text is recorded with how it is drawn (keyed, opaque,
+ * 50%, ...). The GPU draws the frame from the records at the screen's
+ * resolution (redrawn pictures where there are), square by square: a square
+ * where something was drawn in a way not recorded (pixels written directly)
+ * shows the game's frame as before. The development build also redoes the
+ * frame from the records on the CPU at the game's resolution and compares it
+ * with the game's frame, square by square.
  */
 #include <stddef.h>
 #include <windows.h>
@@ -3925,7 +3925,7 @@ void poqhd_hdart_init()
     g_gpu = g_on && g_poqhd.gpu_draw;
     poqhd_log("hdart: %d redrawn pictures, %d in packs (world %d, UI %d, sprites %d), %s%s\n", g_avail_n, g_pak_n, g_paks[0].n, g_paks[1].n,
         g_paks[2].n, g_on ? "on" : "CreateXBmp import not found, off",
-        g_gpu ? ", GPU drawing (test)" : "");
+        g_gpu ? ", GPU drawing" : "");
 }
 
 BOOL poqhd_hdart_on()

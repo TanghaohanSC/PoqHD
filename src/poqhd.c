@@ -296,15 +296,11 @@ static void poqhd_load_config()
     g_poqhd.width = GetPrivateProfileIntA("PoqHD", "width", 0, ini);
     g_poqhd.height = GetPrivateProfileIntA("PoqHD", "height", 0, ini);
 
-    /* aspect missing: width and height as written (older ddraw.ini, or any size by hand) */
-    g_poqhd.aspect = GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_CUSTOM, ini);
+    /* aspect -1: any size by hand, width and height as written (both given) */
+    g_poqhd.aspect = GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_DISPLAY, ini);
 
-    /* a written size that is one of the shapes counts as that shape (the monitor's first) */
-    for (int a = POQHD_ASPECT_DISPLAY; g_poqhd.aspect == POQHD_ASPECT_CUSTOM && g_poqhd.height > 0 && a < POQHD_ASPECT_COUNT; a++)
-    {
-        if (abs(poqhd_aspect_width(a, g_poqhd.height) - g_poqhd.width) <= 8)
-            g_poqhd.aspect = a;
-    }
+    if (g_poqhd.aspect == POQHD_ASPECT_CUSTOM && (g_poqhd.width <= 0 || g_poqhd.height <= 0))
+        g_poqhd.aspect = POQHD_ASPECT_DISPLAY;
 
     if (g_poqhd.aspect >= POQHD_ASPECT_DISPLAY && g_poqhd.aspect < POQHD_ASPECT_COUNT)
     {
@@ -331,7 +327,7 @@ static void poqhd_load_config()
     g_poqhd.gpu_draw = GetPrivateProfileIntA("PoqHD", "gpu_draw", 1, ini);
     g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
     g_poqhd.music_stream = GetPrivateProfileIntA("PoqHD", "music_stream", 1, ini);
-    g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 0, ini);
+    g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 1, ini);
     g_poqhd.skip_intro = GetPrivateProfileIntA("PoqHD", "skip_intro", 0, ini);
     g_poqhd.fps = GetPrivateProfileIntA("PoqHD", "fps", 0, ini);
     g_poqhd.light_smooth = GetPrivateProfileIntA("PoqHD", "light_smooth", 2, ini);
@@ -363,15 +359,9 @@ static void poqhd_load_config()
     if (g_poqhd.text_scale < 0.5f || g_poqhd.text_scale > 2.0f)
         g_poqhd.text_scale = 1.0f;
 
-    /* UI size in percent of the screen it covers; older ddraw.ini: ui_scale, relative to the world */
+    /* UI size in percent of the screen it covers */
     int h = g_poqhd.height > 0 ? g_poqhd.height : 1080;
-    g_poqhd.ui_size = GetPrivateProfileIntA("PoqHD", "ui_size", 0, ini);
-
-    if (g_poqhd.ui_size <= 0)
-    {
-        GetPrivateProfileStringA("PoqHD", "ui_scale", "1.5", buf, sizeof(buf), ini);
-        g_poqhd.ui_size = (int)(atof(buf) * 720.0 / h * 100.0 / 10.0 + 0.5) * 10;
-    }
+    g_poqhd.ui_size = GetPrivateProfileIntA("PoqHD", "ui_size", 100, ini);
 
     g_poqhd.ui_size = max(50, min(g_poqhd.ui_size, 200));
     g_poqhd.ui_scale = poqhd_ui_scale_for(g_poqhd.ui_size, h);
