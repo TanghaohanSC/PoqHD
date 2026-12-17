@@ -54,6 +54,7 @@ typedef struct
     float p1[4];
     float p2[4];
     float p3[4];        /* ps_rec: x = its own light (kind * 16384 + value, as ps_batch's d.w) */
+    float view[4];      /* ps_rec: frame -> back buffer scale, offset */
 } D3D11CONSTANTS;
 
 /* a texture and its view */
@@ -154,6 +155,7 @@ struct D3D11RENDERER
     int gpu_w, gpu_h;
     float qp2[4];                   /* the next quad's p2 */
     float qp3[4];                   /* and p3 */
+    float qview[4];                 /* and its view (ps_rec: frame -> back buffer scale, offset) */
 
     /* GPU drawing in one draw: the pictures in an atlas, the records as a buffer */
     com_ptr<ID3D11VertexShader> vs_rec;
@@ -901,8 +903,10 @@ static void d3d11_quad(
 
     memcpy(c.p2, g_d3d11.qp2, sizeof(c.p2));
     memcpy(c.p3, g_d3d11.qp3, sizeof(c.p3));
+    memcpy(c.view, g_d3d11.qview, sizeof(c.view));
     memset(g_d3d11.qp2, 0, sizeof(g_d3d11.qp2));
     memset(g_d3d11.qp3, 0, sizeof(g_d3d11.qp3));
+    memset(g_d3d11.qview, 0, sizeof(g_d3d11.qview));
 
     if (!d3d11_write(g_d3d11.cb, &c, sizeof(c)))
         return;
@@ -2835,6 +2839,10 @@ static void d3d11_draw_records()
         d3d11_batch_flush(&n);
         g_d3d11.qp2[2] = (float)g_view.W;
         g_d3d11.qp2[3] = (float)g_view.H;
+        g_d3d11.qview[0] = g_view.kx;
+        g_d3d11.qview[1] = g_view.ky;
+        g_d3d11.qview[2] = g_view.vx;
+        g_d3d11.qview[3] = g_view.vy;
 
         if (!a)
         {
@@ -3208,7 +3216,7 @@ static void d3d11_draw_frame(ID3D11ShaderResourceView* src)
 
     float filter =
         !scaled || g_config.filter == FILTER_NEAREST ? 0.0f :
-        g_config.filter == FILTER_LINEAR ? 1.0f : g_config.filter == 3 ? 3.0f : 2.0f;
+        g_config.filter == FILTER_LINEAR ? 1.0f : g_config.filter == FILTER_LANCZOS ? 3.0f : 2.0f;
 
     /* the deband radius (outer ring) is given for a 1080p frame and scales with it */
     float deband = g_poqhd.deband > 0 ? g_poqhd.deband * g_ddraw.height / 1080.0f : 0.0f;
@@ -3338,7 +3346,7 @@ static BOOL d3d11_draw_video(BOOL* new_frame)
     float x0 = (g_d3d11.bb_w - dw) / 2, y0 = (g_d3d11.bb_h - dh) / 2;
 
     float filter = g_config.filter == FILTER_NEAREST ? 0.0f :
-        g_config.filter == FILTER_LINEAR ? 1.0f : g_config.filter == 3 ? 3.0f : 2.0f;
+        g_config.filter == FILTER_LINEAR ? 1.0f : g_config.filter == FILTER_LANCZOS ? 3.0f : 2.0f;
 
     float p0[4] = { filter, 0, g_d3d11.frame_no, 0 };
     float p1[4] = { (float)w, (float)h, 1.0f / w, 1.0f / h };

@@ -109,7 +109,12 @@ fallback and a reference.
     is painted as a dozen parts, each through the light functions (`poqhd_light.c`), and each
     found by its pixels as the world's pictures are.
   * The world's and the UI's are drawn within the original's outline, texel by texel (they meet
-    other pictures as they did). The sprites stand alone: they keep the redrawn outline (its
+    other pictures as they did). Which texel a screen pixel shows is decided in whole frame
+    pixels from the pixel's own position (`frame_pos`, `pic_pixel` in `shaders.hlsl`), the same
+    for every record: a position interpolated across each record's quad differs by a rounding
+    from record to record, and where a pixel's centre fell on a frame pixel's edge (1486×836:
+    frame rows 90, 270, 450, 630) two ground tiles could each leave the pixel to the other. The
+    sprites stand alone: they keep the redrawn outline (its
     alpha, filtered: kind 512 in `ps_batch`), solid where the original is solid with all eight
     around (`d3d11_art_inside`), the only blocks counted solid; they write no cover depth (their
     edge is seen through where the original's pixel is not).

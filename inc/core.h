@@ -21,6 +21,7 @@ extern "C" {
 #define FILTER_NEAREST 0
 #define FILTER_LINEAR 1
 #define FILTER_CUBIC 2
+#define FILTER_LANCZOS 3
 
 #define FILE_EXISTS(a) (GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES)
 
@@ -119,7 +120,7 @@ typedef struct
     char ini_path[MAX_PATH];
     char process_file_name[MAX_PATH];
     char screenshot_dir[MAX_PATH];
-    int filter;                 /* upscaling filter, FILTER_* or 3 = Lanczos */
+    int filter;                 /* upscaling filter, FILTER_* */
     BOOL vsync;
     int screenshot_key;
     BOOL windowed;              /* 0 = borderless full screen, 1 = a normal resizable window */

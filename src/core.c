@@ -46,7 +46,7 @@ static void core_load_config()
     strncpy(g_config.game_path, path, sizeof(g_config.game_path) - 1);
     _snprintf(ini, MAX_PATH - 1, "%sddraw.ini", g_config.game_path);
 
-    g_config.filter = GetPrivateProfileIntA("PoqHD", "filter", FILTER_CUBIC, ini);
+    g_config.filter = GetPrivateProfileIntA("PoqHD", "filter", FILTER_LANCZOS, ini);
 
     g_config.vsync = GetPrivateProfileIntA("PoqHD", "vsync", 0, ini);
     g_config.screenshot_key = GetPrivateProfileIntA("PoqHD", "screenshot_key", VK_SNAPSHOT, ini);

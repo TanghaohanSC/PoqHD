@@ -1,6 +1,6 @@
 Texture2D t0 : register(t0);
 SamplerState s0 : register(s0);
-cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; float4 p2; float4 p3; };
+cbuffer cb : register(b0) { float4 dst; float4 uvr; float4 p0; float4 p1; float4 p2; float4 p3; float4 view; };
 struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
 VO vs_main(uint id : SV_VertexID)
@@ -254,9 +254,30 @@ float3 own_light(float2 fp, float w)
     float lk = floor(w / 16384), lv = w - lk * 16384;
     return light_k(lk > 3.5 ? lv / 256 : grid_lf(lk > 2.5 ? float2(fp.x - 0.5, lv) : fp - 0.5));
 }
+/*
+ * The frame position of a pixel from its place on the target (view: frame ->
+ * target scale, offset), the same for every record drawn there. Interpolated
+ * across each record's own quad it differs by a rounding from one record to
+ * the next, so where a pixel's centre falls on a frame pixel's edge two
+ * pictures that meet there could each take the pixel for the other's (a
+ * pinhole).
+ */
+float2 frame_pos(float2 pos, float4 v) { return (pos - v.zw) / v.xy; }
+/*
+ * The picture's pixel a frame pixel shows (fi: the frame pixel, b: the
+ * picture's top left and size; mirrored within its size): whole numbers, so
+ * pictures that meet in the original meet on every pixel here too.
+ */
+int2 pic_pixel(int2 fi, float4 b, uint k)
+{
+    int2 q = fi - int2(b.xy);
+    if (k & 64) q.x = int(b.z) - 1 - q.x;
+    if (k & 128) q.y = int(b.w) - 1 - q.y;
+    return q;
+}
 float4 ps_rec(VO i) : SV_Target
 {
-    float2 fp = i.uv;
+    float2 fp = frame_pos(i.pos.xy, view);
     if (!gpu_square(fp)) discard;
     uint k = (uint)p1.w;
     float4 c;
@@ -271,13 +292,14 @@ float4 ps_rec(VO i) : SV_Target
         /*
          * Originals (8): colour filtered, see-through exactly on the original's
          * pixels, so pictures that meet (ground tiles) meet without a seam; their
-         * texture is straight, the see-through pixels coloured like their
-         * neighbours. Redrawn pictures (4): their own alpha, straight.
+         * texture is straight (the picture's size), the see-through pixels
+         * coloured like their neighbours. Redrawn pictures (4): their own alpha,
+         * straight.
          */
         if (k & 8)
         {
             c.rgb = cubic4(uv, p2.xy).rgb;
-            c.a = t0.Load(int3(clamp(int2(floor(uv * p2.xy)), 0, int2(p2.xy) - 1), 0)).a;
+            c.a = t0.Load(int3(clamp(pic_pixel(int2(floor(fp)), p0, k), 0, int2(p2.xy) - 1), 0)).a;
             c.rgb *= c.a;
         }
         else c = t0.SampleLevel(s0, uv, 0);
@@ -303,7 +325,7 @@ float4 ps_rec(VO i) : SV_Target
  */
 Texture2DArray ta : register(t7);
 Buffer<float4> rbuf : register(t8);
-struct RO { float4 pos : SV_Position; float2 fp : TEXCOORD0; nointerpolation float4 b : TEXCOORD1;
+struct RO { float4 pos : SV_Position; nointerpolation float4 b : TEXCOORD1;
     nointerpolation float4 c : TEXCOORD2; nointerpolation float4 d : TEXCOORD3; };
 RO vs_rec(uint id : SV_VertexID)
 {
@@ -314,7 +336,7 @@ RO vs_rec(uint id : SV_VertexID)
     float2 p = fp * dst.xy + dst.zw;
     RO o;
     o.pos = float4(p.x / p0.x * 2 - 1, 1 - p.y / p0.y * 2, 0, 1);
-    o.fp = fp; o.b = rbuf.Load(i * 4 + 1); o.c = rbuf.Load(i * 4 + 2); o.d = rbuf.Load(i * 4 + 3);
+    o.b = rbuf.Load(i * 4 + 1); o.c = rbuf.Load(i * 4 + 2); o.d = rbuf.Load(i * 4 + 3);
     o.pos.z = (o.d.z + 0.5) / 65535.0;    /* half a step above its own cover depth: never below it by rounding */
     return o;
 }
@@ -338,7 +360,7 @@ float4 cubic_atlas(float2 tp, float page)
 Texture2D<float> tgl : register(t12);
 float4 ps_batch(RO i) : SV_Target
 {
-    float2 fp = i.fp;
+    float2 fp = frame_pos(i.pos.xy, dst);
     uint k = (uint)i.d.y;
     /* a glyph (256): its vector coverage (c: texels, c.zw its size; b its box in frame pixels), its colour d.w (565) */
     if (k & 256)
@@ -368,7 +390,7 @@ float4 ps_batch(RO i) : SV_Target
         float2 asz; float an; ta.GetDimensions(asz.x, asz.y, an);
         float4 t = ta.SampleLevel(s0, float3(tp / asz, i.c.w), 0);
         c.rgb = (k & 8) ? cubic_atlas(tp, i.c.w).rgb : t.rgb;
-        c.a = (k & 512) ? t.a : ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a;
+        c.a = (k & 512) ? t.a : ta.Load(int4(clamp(lo + int2(float2(pic_pixel(int2(floor(fp)), i.b, k)) * i.c.z), lo, hi), (int)i.c.w, 0)).a;
         c.rgb *= c.a;
         c = saturate(c);
         c.rgb = min(c.rgb, c.a);
@@ -386,12 +408,9 @@ void ps_cover(RO i)
     uint k = (uint)i.d.y;
     if ((k & 3) == 0)
     {
-        float2 ip = i.fp - i.b.xy;
-        if (k & 64) ip.x = i.b.z - ip.x;
-        if (k & 128) ip.y = i.b.w - ip.y;
-        float2 tp = i.c.xy + ip * i.c.z;
         int2 lo = int2(i.c.xy), hi = int2(i.c.xy + i.b.zw * i.c.z) - 1;
-        if (ta.Load(int4(clamp(int2(floor(tp)), lo, hi), (int)i.c.w, 0)).a < 0.5) discard;
+        int2 q = pic_pixel(int2(floor(frame_pos(i.pos.xy, dst))), i.b, k);
+        if (ta.Load(int4(clamp(lo + int2(float2(q) * i.c.z), lo, hi), (int)i.c.w, 0)).a < 0.5) discard;
     }
 }
 float4 ps_particle(PO i) : SV_Target
