@@ -4,7 +4,7 @@
  *
  * Art dump: every picture the game creates from its resources (CreateXBmp,
  * imported by Poq.exe from Gfx3D.dll) while the menus are shown is drawn onto
- * a blank 16-bit canvas (poqhd_hdart_pixels) and saved once as
+ * a blank 16-bit canvas (poqhd_picture_pixels) and saved once as
  * <game>\hdart_dump\<hash>_<w>x<h>.png (colour key = transparent), listed in
  * hdart_dump\list.txt. The hash is of the picture's pixels, the same one the
  * released patch uses to find the redrawn picture.
@@ -111,12 +111,12 @@ void poqhd_dev_save_seen(DWORD hash, const WORD* px, int w, int h)
 static void dev_dump_picture(BYTE* paper, const char* dir, const char* tag)
 {
     int w = *(int*)(paper + DBUF_W), h = *(int*)(paper + DBUF_H);
-    WORD* px = w > 0 && h > 0 && w <= 4096 && h <= 4096 ? poqhd_hdart_pixels(paper, w, h) : NULL;
+    WORD* px = w > 0 && h > 0 && w <= 4096 && h <= 4096 ? poqhd_picture_pixels(paper, w, h) : NULL;
 
     if (!px)
         return;
 
-    DWORD hash = poqhd_art_hash(px, w, h);
+    DWORD hash = poqhd_picture_hash(px, w, h);
 
     EnterCriticalSection(&g_dump_cs);
 
@@ -397,13 +397,13 @@ static DWORD trace_hash(BYTE* paper)
         /* its painting is not traced */
         LONG state = g_trace_state;
         g_trace_state = 0;
-        WORD* px = w > 0 && h > 0 && w <= 4096 && h <= 4096 ? poqhd_hdart_pixels(paper, w, h) : NULL;
+        WORD* px = w > 0 && h > 0 && w <= 4096 && h <= 4096 ? poqhd_picture_pixels(paper, w, h) : NULL;
         g_trace_state = state;
 
         g_hash_cache[k].p = paper;
         g_hash_cache[k].w = w;
         g_hash_cache[k].h = h;
-        g_hash_cache[k].hash = px ? poqhd_art_hash(px, w, h) : 0;
+        g_hash_cache[k].hash = px ? poqhd_picture_hash(px, w, h) : 0;
         free(px);
     }
 
@@ -842,7 +842,7 @@ void poqhd_dev_init()
     _snprintf(g_dump_dir, sizeof(g_dump_dir), "%shdart_dump", g_config.game_path);
     CreateDirectoryA(g_dump_dir, NULL);
 
-    /* after hdart's hook when it has one; the Lib export reads with the game's own */
+    /* the Lib export reads with the game's own */
     g_create_xbmp_next = (CREATEXBMPPROC)poqhd_patch_import(GetModuleHandleA(NULL), "Gfx3D.dll",
         "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z", (void*)dev_create_xbmp);
     g_create_xbmp = g_create_xbmp_next ? (CREATEXBMPPROC)GetProcAddress(gfx, "?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z") : NULL;

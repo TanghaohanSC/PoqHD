@@ -8,11 +8,13 @@
  * are followed in light.cpp and text.cpp.
  */
 #include "follow.hpp"
+#include "draw.hpp"
 #include "gfx3d.hpp"
 #include "pictures.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -29,8 +31,10 @@ namespace
 struct Info
 {
     BYTE* obj;              /* an SBMP; nullptr: a DirectDraw surface's */
+    SURFACE* surface;       /* that surface */
     u16 w, h;
     bool live;
+    float scale;            /* relative to the world's (OpScale) */
 };
 
 Info g_buf[max_buffers];
@@ -38,7 +42,7 @@ Buf g_free[max_buffers];
 int g_free_n;
 int g_next = 1;
 
-Buf buf_new(int w, int h, Pic pic, bool clear, BYTE* obj)
+Buf buf_new(int w, int h, Pic pic, BYTE* obj)
 {
     if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
         return 0;
@@ -51,14 +55,13 @@ Buf buf_new(int w, int h, Pic pic, bool clear, BYTE* obj)
         return 0;
     }
 
-    g_buf[b] = { obj, static_cast<u16>(w), static_cast<u16>(h), true };
+    g_buf[b] = { obj, nullptr, static_cast<u16>(w), static_cast<u16>(h), true, 1.0f };
 
     if (auto* op = put<OpCreate>(Kind::create, b))
     {
         op->w = static_cast<i16>(w);
         op->h_ = static_cast<i16>(h);
         op->pic = pic;
-        op->clear = clear;
     }
 
     if (pic != no_pic)
@@ -86,7 +89,7 @@ struct Obj
 {
     BYTE* obj;
     Buf buf;
-    bool blank;             /* made without pixels: it starts see-through */
+    bool blank;             /* made without pixels (CreateSbmp): black, as its memory is */
 };
 
 Obj g_obj[obj_slots];
@@ -1302,7 +1305,7 @@ Buf dst_of(BYTE* dbuf)
             int w = gfx3d::width(dbuf), h = gfx3d::height(dbuf);
             Pic pic = o->blank || dbuf[gfx3d::bpp] != 16 ? no_pic : pictures::of_paper(dbuf);
 
-            o->buf = buf_new(w, h, pic, pic == no_pic, dbuf);
+            o->buf = buf_new(w, h, pic, dbuf);
         }
 
         return o->buf;
@@ -1408,6 +1411,19 @@ u16 table_of(const u16* lut)
     return static_cast<u16>(i);
 }
 
+void scale(BYTE* dbuf, float ui)
+{
+    Buf b = dst_of(dbuf);
+
+    if (!b || g_buf[b].scale == ui)
+        return;
+
+    g_buf[b].scale = ui;
+
+    if (auto* op = put<OpScale>(Kind::scale, b))
+        op->ui = ui;
+}
+
 void uses(Pic p)
 {
     pictures::drawn(p);
@@ -1487,6 +1503,72 @@ void init()
     poqhd_log("draw: %d of Gfx3D's functions followed\n", n);
 }
 
+#ifdef POQHD_DEV
+/*
+ * development: every GPU buffer compared with its game buffer (check.cpp), when
+ * the file <game>\check appears; anything in it: every buffer saved as well
+ */
+void check_all()
+{
+    char path[MAX_PATH];
+
+    std::snprintf(path, sizeof(path), "%scheck", g_config.game_path);
+
+    WIN32_FILE_ATTRIBUTE_DATA file;
+
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &file))
+        return;
+
+    DeleteFileA(path);
+
+    bool keep = file.nFileSizeLow > 0;
+
+    int n = 0;
+
+    for (int b = 1; b < g_next; b++)
+    {
+        Info& f = g_buf[b];
+        const BYTE* px = nullptr;
+        int pitch = 0;
+
+        if (!f.live)
+            continue;
+
+        if (f.surface)
+        {
+            px = f.surface->surface;
+            pitch = f.surface->pitch;
+        }
+        else if (f.obj && f.obj[gfx3d::bpp] == 16)
+        {
+            px = *reinterpret_cast<BYTE**>(f.obj + gfx3d::pixels);
+            pitch = *reinterpret_cast<int*>(f.obj + gfx3d::pitch);
+        }
+
+        Blob blob = 0;
+        auto* copy = px ? static_cast<u16*>(blob_new(size_t(f.w) * f.h * 2, &blob)) : nullptr;
+
+        if (!copy)
+            continue;
+
+        for (int y = 0; y < f.h; y++)
+            std::memcpy(copy + y * f.w, px + y * pitch, size_t(f.w) * 2);
+
+        if (auto* op = put<OpCheck>(Kind::check, static_cast<Buf>(b)))
+        {
+            op->w = static_cast<i16>(f.w);
+            op->h_ = static_cast<i16>(f.h);
+            op->pixels = blob;
+            op->keep = keep;
+            n++;
+        }
+        else
+            blob_free(blob);
+    }
+
+    poqhd_log("check: %d buffers\n", n);
+}
+#endif
 }
 
 using namespace draw;
@@ -1496,7 +1578,10 @@ using namespace draw::follow;
 
 extern "C" void draw_surface_made(SURFACE* s)
 {
-    s->gpu = buf_new(s->width, s->height, no_pic, false, nullptr);
+    s->gpu = buf_new(s->width, s->height, no_pic, nullptr);
+
+    if (s->gpu)
+        g_buf[s->gpu].surface = s;
 }
 
 extern "C" void draw_surface_gone(SURFACE* s)
@@ -1574,17 +1659,73 @@ extern "C" void draw_fill(SURFACE* dst, const RECT* d, DWORD colour)
     }
 }
 
-extern "C" void draw_frame(SURFACE* primary)
+extern "C" void draw_frame(SURFACE* src, const RECT* s)
 {
-    if (!primary->gpu)
+    if (!src->gpu)
         return;
 
-    if (auto* op = put<OpPresent>(Kind::present, primary->gpu))
+    if (auto* op = put<OpPresent>(Kind::present, src->gpu))
     {
-        op->r = { 0, 0, static_cast<i16>(primary->width), static_cast<i16>(primary->height) };
-        op->over = 0;
+        op->r = meet(Rect16{ 0, 0, static_cast<i16>(src->width), static_cast<i16>(src->height) }, s->left, s->top, s->right - s->left,
+            s->bottom - s->top);
+        op->over = ui::frame();
+
+        static POQHD_PARTICLE parts[POQHD_MAX_PARTICLES];
+        int n = poqhd_weather_frame(parts, POQHD_MAX_PARTICLES);
+
+        if (void* p = n > 0 ? blob_new(n * sizeof(POQHD_PARTICLE), &op->weather) : nullptr)
+        {
+            std::memcpy(p, parts, n * sizeof(POQHD_PARTICLE));
+            op->weather_n = n;
+        }
     }
 
+#ifdef POQHD_DEV
+    check_all();
+#endif
     pictures::collect();
     flush();
+}
+
+extern "C" void draw_shot(BYTE* dbuf, const RECT* r, DWORD hash, int scale, const char* png)
+{
+    Buf b = dst_of(dbuf);
+    Blob path = 0;
+    size_t n = std::strlen(png) + 1;
+
+    if (!b)
+        return;
+
+    if (void* p = blob_new(n, &path))
+        std::memcpy(p, png, n);
+    else
+        return;
+
+    if (auto* op = put<OpShot>(Kind::shot, b))
+    {
+        op->r = rect16(r);
+        op->hash = hash;
+        op->scale = static_cast<u8>(scale);
+        op->path = path;
+        flush();
+    }
+    else
+        blob_free(path);
+}
+/* ---- the drawing core started ---- */
+
+extern "C" BOOL draw_init()
+{
+    if (!gfx3d::init())
+    {
+        poqhd_log("draw: Gfx3D.dll not as expected, the drawing is not followed\n");
+        return FALSE;
+    }
+
+    pictures::init();
+    follow::init();
+    light::init();
+    text::init();
+    ui::init();
+    return TRUE;
 }

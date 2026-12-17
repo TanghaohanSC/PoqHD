@@ -36,8 +36,8 @@ RTBMPs and SBMPs as loaded from the game's files, glyph bitmaps, an SBMP the gam
 
 Every buffer has a **GPU buffer**, made with it (CreateSurface; the SBMP constructors): a texture
 of w·K × h·K, RGBA8, premultiplied. Its alpha is 1 where the buffer holds a colour and 0 where it
-holds the colour key (0xF81F), with the redrawn pictures' soft edges in between: a keyed copy lets
-through what the buffer's key lets through, and keeps the edges smooth.
+holds the colour key (0xF81F), with the sprites' redrawn edges in between (section 5): a keyed copy
+lets through what the buffer's key lets through, and keeps those edges smooth.
 
 A GPU buffer starts as its buffer starts: a DirectDraw surface black (its memory is zeroed), an SBMP
 made from a picture as that picture. Released with its buffer (Release, the SBMP's destructor). The
@@ -122,10 +122,22 @@ it builds again) is a new entry. An entry is freed only when the render thread h
 operation made before it was let go (each entry keeps the stream position of its last use), so an
 operation never draws a picture that has been replaced or reused.
 
-The redrawn versions (packs and own files) are read in the background when a picture is first
-painted. An operation into a GPU buffer that persists (the world, UI windows) waits for them (at most
-3 s); an operation into the back buffer, which the game draws again every frame, does not: it draws
-the original until the redrawn version is there.
+**Outline.** A redrawn picture covers exactly the pixels its original covers: the GPU takes the
+coverage from the original's pixel under each point (nearest; an alpha channel filtered only among
+the pixels the original covers), the colour from the redrawn version. The original pictures meet
+pixel for pixel at 1x (the ground's diamonds, the black diamonds over what has not been seen, the
+896x32 fade strip that softens that black's edge), and so they meet at any K; a redrawn version's own
+soft edge, or a filtered key edge, would leave the seams between them see-through (a grid over the
+black). A redrawn version is fitted to this when it is read (`fit_outline`): its alpha the
+original's coverage, its colour carried into the texels of the outline the redrawing left
+see-through. The sprites (`sprite.pak`) stand alone and keep their own redrawn outline.
+
+**Reading.** A redrawn version (packs and own files) is asked for when the game thread puts an
+operation that draws it, a frame or so before the render thread executes it; the render thread
+waits for it while a loader reads it, and reads it itself if no loader has begun. A picture that
+has a redrawn version is never drawn as its original: a GPU buffer that persists (the world, a UI
+panel drawn once) holds the redrawn form from the first operation, with nothing to draw again
+later. A pack's redrawn version is let go once uploaded, and read again if its texture is let go.
 
 ## 6. Light
 
@@ -169,10 +181,12 @@ straight onto the frame at their scale (their translucency over what is really u
 **Mouse.** A point over a scaled window is mapped back into the window's own rectangle before the
 game reads it; the cursor layer is drawn at the real mouse.
 
-**Present.** The render thread draws the screen's GPU buffer into the swap chain (scaled to the
-window, its shape kept), then the layers in the game's order with their dims, the tooltips, the
-weather, the cursor, the FPS counter; a video replaces the scene. A frame the render thread cannot
-show in time is not shown, but its operations are executed (the GPU buffers are persistent).
+**Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
+of its source. The render thread draws that source's GPU buffer into the swap chain (scaled to the
+window, its shape kept, debanded), then the weather, then the layers in the game's order (windows
+with their dims, tooltips, the cursor), then the FPS counter; a video replaces the scene. A frame
+the render thread cannot show in time is not shown, but its operations are executed (the GPU
+buffers are persistent).
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, at K.
@@ -202,11 +216,22 @@ reads means what it meant (a redrawn picture's edge is not the original's).
 
 ## 10. The check (development build)
 
-Each GPU buffer has a 1x 565 shadow on the render thread, which executes the same operations with the
-game's own arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps).
-At a `check`, the shadow is compared with the copy of the game's buffer the operation carries:
-every pixel, logged with the operation that last wrote a differing pixel, the first differences
-saved as BMPs. A difference means a call not followed, or followed wrongly.
+The file `<game>\check` makes the next frame compare every GPU buffer with its game buffer: the GPU
+buffer read back and reduced to 1x, against the copy of the game's pixels the `check` operation
+carries. Logged per buffer: pixels the GPU covers where the game's are keyed, leaves see-through
+where the game drew, or shows in another colour (a channel more than 48/255 off; the redrawn
+pictures and text account for less). A buffer with more than 0.1% of such pixels, or every buffer
+when the file has anything in it, is saved as `<game>\poqhd_check\<buffer>_<w>x<h>_{game,gpu}.png`.
+A difference outside the redrawn pictures and the text means a call not followed, or followed
+wrongly.
+
+The file `<game>\trace`, `buffer x0 y0 x1 y1 [frames]`, logs every operation executed into that
+rectangle of that buffer for that many frames (1): what drew a pixel, in order, with its picture's
+hash and whether its redrawn version was used.
+
+To come: a 1x 565 shadow of each GPU buffer executing the same operations with the game's own
+arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps), so that a
+difference names the operation that made it.
 
 ## 11. Code
 

@@ -18,6 +18,7 @@
  * left unlit at night, are lit like the rest (the call at 0xB12483).
  */
 #include "follow.hpp"
+#include "draw.hpp"
 #include "gfx3d.hpp"
 
 #include <algorithm>

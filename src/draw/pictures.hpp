@@ -19,9 +19,11 @@ namespace draw::pictures
 enum State : LONG
 {
     orig = 0,       /* no redrawn version */
-    stream,         /* one in a pack, not read (or read, uploaded and let go) */
-    loading,
+    stream,         /* one in a pack, not read */
+    queued,         /* asked for: a loader reads it */
+    loading,        /* being read */
     decoded,        /* hd is there */
+    uploaded,       /* a pack's: on the GPU, hd let go */
     failed,
 };
 
@@ -36,7 +38,6 @@ struct Picture
     u8* hd;                     /* the redrawn version, RGBA (straight), hd_w x hd_h */
     int hd_w, hd_h;
     int pak;                    /* its entry in the packs + 1, 0: none */
-    bool pak_opaque;            /* that entry also where the picture is drawn whole (the UI's pack) */
     bool pak_outline;           /* that entry with its own outline (the sprites' pack) */
     u16 gen;                    /* the slot's generation */
     volatile LONG last;         /* the stream chunk that last drew it */
@@ -61,7 +62,7 @@ Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh);
 /* the game object is gone */
 void forget(BYTE* paper);
 
-/* drawn by the operation being made (game thread) */
+/* drawn by the operation being made (game thread): its redrawn version asked for, ahead of the render thread */
 void drawn(Pic p);
 
 /* a picture's pixels (565) as Gfx3D paints it onto a canvas of the key colour; malloc, nullptr: none */
@@ -69,9 +70,14 @@ u16* pixels_of(BYTE* paper, int w, int h);
 
 DWORD hash(const u16* px, int w, int h);
 
-/* the redrawn version read in the background (render thread asks), let go once uploaded */
-void hd_want(Pic p);
-void hd_drop(Pic p);
+/*
+ * The redrawn version there (render thread): waited for while being read,
+ * read here if not begun; false: there is none. A pack's is let go once
+ * uploaded, and read again once its texture is gone (another generation's: not).
+ */
+bool hd_ready(Pic p);
+void hd_uploaded(Pic p);
+void hd_gone(Pic p, u16 gen);
 
 /* once a frame (game thread): entries no longer needed let go */
 void collect();
@@ -79,13 +85,4 @@ void collect();
 /* the scale redrawn versions are kept at (the GPU buffers' K) */
 void set_scale(int k);
 
-}
-
-extern "C" {
-/* a picture's redrawn version in a file of its own (a save's thumbnail), by its hash */
-void poqhd_hdart_redrawn_file(DWORD hash, const char* png);
-/* the hash of the picture an XBM file's data makes, as the game reads it, 0: none */
-DWORD poqhd_hdart_xbm_hash(void* data);
-/* RGBA reduced, each pixel the area it covers, colour weighted by alpha (malloc) */
-BYTE* poqhd_rgba_reduce(const BYTE* src, int sw, int sh, int dw, int dh);
 }

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "core.h"
+#include "draw.h"
 #include "poqhd.h"
 
 POQHD_CONFIG g_poqhd;
@@ -301,21 +302,11 @@ static void poqhd_load_config()
     }
     g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
     g_poqhd.hdart = GetPrivateProfileIntA("PoqHD", "hdart", 1, ini);
-    g_poqhd.gpu_draw = GetPrivateProfileIntA("PoqHD", "gpu_draw", 1, ini);
     g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
     g_poqhd.music_stream = GetPrivateProfileIntA("PoqHD", "music_stream", 1, ini);
     g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 1, ini);
     g_poqhd.skip_intro = GetPrivateProfileIntA("PoqHD", "skip_intro", 0, ini);
     g_poqhd.fps = GetPrivateProfileIntA("PoqHD", "fps", 0, ini);
-    g_poqhd.light_smooth = GetPrivateProfileIntA("PoqHD", "light_smooth", 2, ini);
-
-    /* the GPU draws the scene from its records and lights them itself: the CPU lighting (0, 1) is for the game's own frame (gpu_draw=0) */
-    if (g_poqhd.gpu_draw && g_poqhd.light_smooth != 2)
-    {
-        poqhd_log("PoqHD: light_smooth=%d is for gpu_draw=0; the GPU lights the scene\n", g_poqhd.light_smooth);
-        g_poqhd.light_smooth = 2;
-    }
-
     g_poqhd.video_mp4 = GetPrivateProfileIntA("PoqHD", "video_mp4", 1, ini);
     g_poqhd.weather_hd = GetPrivateProfileIntA("PoqHD", "weather_hd", 1, ini);
     g_poqhd.effect_glow = GetPrivateProfileIntA("PoqHD", "effect_glow", 1, ini);
@@ -365,16 +356,12 @@ void poqhd_init()
     poqhd_log("locale: ANSI code page %u, %s\n", GetACP(),
         poqhd_locale_active() ? "game text converted as GBK" : "already GBK, nothing to do");
 
-    poqhd_text_init();
-    poqhd_ui_init();
-    poqhd_hdart_init();
+    draw_init();
     poqhd_video_init();
     poqhd_audio_init();
-    poqhd_light_init();
     poqhd_fix_init();
     poqhd_pacing_init();
     poqhd_weather_init();
-    poqhd_glow_init();
     poqhd_laa_init();
     poqhd_memlog_init();
 #ifdef POQHD_DEV
@@ -442,14 +429,6 @@ static HWND WINAPI poqhd_CreateDialogIndirectParamA(HINSTANCE inst, LPCDLGTEMPLA
     SetThreadDpiAwarenessContext(prev);
     return hwnd;
 }
-
-const BYTE g_poqhd_bayer[4][4] =
-{
-    {   8, 136,  40, 168 },
-    { 200,  72, 232, 104 },
-    {  56, 184,  24, 152 },
-    { 248, 120, 216,  88 },
-};
 
 BOOL poqhd_patch(void* at, const void* bytes, int n)
 {
@@ -581,7 +560,3 @@ static void poqhd_block_crash_upload()
         poqhd_log("crash upload: import not found, not blocked\n");
 }
 
-HMODULE poqhd_gfx_module()
-{
-    return GetModuleHandleA("Gfx3D.dll");
-}

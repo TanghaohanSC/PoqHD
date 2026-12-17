@@ -240,9 +240,8 @@ bool all_opaque(const u16* px, int n)
  * "PQHD", version, count, then per picture: hash, original width and height,
  * offset in 16 byte units and size of its PNG, sorted by hash. Read when the
  * render thread wants a picture, by a few threads, let go once on the GPU.
- * The world's are not used where a picture is drawn whole (its ground tiles
- * are redrawn as assembled ground); the world's and the UI's are drawn within
- * their original's outline, the sprites with their own.
+ * The world's and the UI's are drawn within their original's outline
+ * (fit_outline), the sprites with their own.
  */
 struct PakEntry
 {
@@ -254,13 +253,12 @@ struct PakEntry
 struct Pak
 {
     const char* name;
-    bool opaque;
     bool outline;
     HANDLE file;
     int first, n;
 };
 
-Pak g_paks[] = { { "world.pak", false, false }, { "ui.pak", true, false }, { "sprite.pak", false, true } };
+Pak g_paks[] = { { "world.pak", false }, { "ui.pak", false }, { "sprite.pak", true } };
 constexpr int paks = sizeof(g_paks) / sizeof(g_paks[0]);
 
 PakEntry* g_pak;
@@ -308,6 +306,93 @@ bool pak_read(HANDLE file, void* buf, DWORD size, ULONGLONG offset)
     return ReadFile(file, buf, size, &got, &o) && got == size;
 }
 
+/*
+ * A redrawn picture drawn within its original's outline (all but the
+ * sprites): it covers where the original does, so its alpha is that; its
+ * colour is carried into the texels of the outline it left (nearly)
+ * see-through from those near it, the original's where none is.
+ */
+void fit_outline(u8* hd, int hw, int hh, const u16* orig, int w, int h)
+{
+    constexpr u8 own = 128;     /* a texel this opaque keeps its colour */
+    constexpr int reach = 8;    /* texels a colour is carried */
+    int n = hw * hh;
+    auto* state = static_cast<u8*>(std::malloc(n));     /* 0 outside, 1 to be coloured, 2 coloured */
+    auto* todo = static_cast<int*>(std::malloc(n * sizeof(int)));
+    int todo_n = 0;
+
+    for (int i = 0; i < n && state && todo; i++)
+    {
+        int x = i % hw, y = i / hw;
+        u8* t = hd + i * 4;
+
+        if (orig[(y * h / hh) * w + x * w / hw] == key565)
+            state[i] = 0, t[3] = 0;
+        else if (t[3] >= own)
+            state[i] = 2, t[3] = 255;
+        else
+            state[i] = 1, todo[todo_n++] = i;
+    }
+
+    for (int pass = 0; pass < reach && todo_n && state && todo; pass++)
+    {
+        for (int k = 0; k < todo_n; k++)
+        {
+            int i = todo[k], x = i % hw, y = i / hw, sum[3] = {}, got = 0;
+
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int nx = x + dx, ny = y + dy, j = ny * hw + nx;
+
+                    if (nx < 0 || ny < 0 || nx >= hw || ny >= hh || state[j] != 2)
+                        continue;
+
+                    for (int c = 0; c < 3; c++)
+                        sum[c] += hd[j * 4 + c];
+
+                    got++;
+                }
+
+            if (!got)
+                continue;
+
+            for (int c = 0; c < 3; c++)
+                hd[i * 4 + c] = static_cast<u8>(sum[c] / got);
+
+            hd[i * 4 + 3] = 255;
+            todo[k] = ~i;           /* coloured this pass: of use to the others from the next */
+        }
+
+        for (int k = 0; k < todo_n; k++)
+            if (todo[k] < 0)
+                state[~todo[k]] = 2;
+
+        int kept = 0;
+
+        for (int k = 0; k < todo_n; k++)
+            if (todo[k] >= 0 && state[todo[k]] == 1)
+                todo[kept++] = todo[k];
+
+        todo_n = kept;
+    }
+
+    for (int k = 0; k < todo_n && state && todo; k++)
+    {
+        int i = todo[k];
+        u16 v = orig[((i / hw) * h / hh) * w + (i % hw) * w / hw];
+        u8* t = hd + i * 4;
+
+        t[0] = static_cast<u8>((v >> 11) * 255 / 31);
+        t[1] = static_cast<u8>((v >> 5 & 63) * 255 / 63);
+        t[2] = static_cast<u8>((v & 31) * 255 / 31);
+        t[3] = 255;
+    }
+
+    std::free(state);
+    std::free(todo);
+}
+
 void pak_load(Picture& a)
 {
     const PakEntry& e = g_pak[a.pak - 1];
@@ -333,6 +418,9 @@ void pak_load(Picture& a)
             }
         }
 
+        if (!a.pak_outline)
+            fit_outline(px, static_cast<int>(w), static_cast<int>(h), a.orig, a.w, a.h);
+
         a.hd = px;
         a.hd_w = static_cast<int>(w);
         a.hd_h = static_cast<int>(h);
@@ -345,7 +433,30 @@ void pak_load(Picture& a)
         InterlockedExchange(&a.state, failed);
     }
 
+    WakeByAddressAll(const_cast<LONG*>(&a.state));
     std::free(png);
+}
+
+/* a pack's redrawn version asked for: a loader reads it (any thread) */
+void ask(Pic p)
+{
+    Picture& a = g_pic[p];
+
+    if (!a.pak || InterlockedCompareExchange(&a.state, queued, stream) != stream)
+        return;
+
+    EnterCriticalSection(&g_load_cs);
+
+    if (g_load_tail - g_load_head < load_queue)
+    {
+        g_load_q[g_load_tail++ % load_queue] = p;
+        LeaveCriticalSection(&g_load_cs);
+        ReleaseSemaphore(g_load_sem, 1, nullptr);
+        return;
+    }
+
+    LeaveCriticalSection(&g_load_cs);
+    InterlockedCompareExchange(&a.state, stream, queued);
 }
 
 DWORD WINAPI pak_loader(LPVOID)
@@ -356,7 +467,10 @@ DWORD WINAPI pak_loader(LPVOID)
         EnterCriticalSection(&g_load_cs);
         int i = g_load_q[g_load_head++ % load_queue];
         LeaveCriticalSection(&g_load_cs);
-        pak_load(g_pic[i]);
+
+        /* not taken by the render thread meanwhile, nor let go */
+        if (InterlockedCompareExchange(&g_pic[i].state, loading, queued) == queued)
+            pak_load(g_pic[i]);
     }
 
     return 0;
@@ -461,6 +575,7 @@ DWORD WINAPI load_file(LPVOID param)
         a.bytes += w * h * 4;
         g_bytes += size_t(w) * h * 4;
         LeaveCriticalSection(&g_cs);
+        fit_outline(px, static_cast<int>(w), static_cast<int>(h), a.orig, a.w, a.h);
         a.hd = px;
         a.hd_w = static_cast<int>(w);
         a.hd_h = static_cast<int>(h);
@@ -473,6 +588,7 @@ DWORD WINAPI load_file(LPVOID param)
         InterlockedExchange(&a.state, failed);
     }
 
+    WakeByAddressAll(const_cast<LONG*>(&a.state));
     return 0;
 }
 
@@ -623,7 +739,6 @@ Pic make(u16* px, int w, int h)
     a.orig = px;
     a.opaque = all_opaque(px, w * h);
     a.pak = pak + 1;
-    a.pak_opaque = pak >= 0 && g_paks[g_pak_of[pak]].opaque;
     a.pak_outline = pak >= 0 && g_paks[g_pak_of[pak]].outline;
     a.state = avail >= 0 || own_file ? loading : pak >= 0 ? stream : orig;
     *slot = i + 1;
@@ -734,6 +849,7 @@ BYTE* page_background(const u16* px, int w, int h)
 
     if (found < 0 && page && slot && (found = slot_new(size_t(pw) * ph * 2 + size_t(hw) * hh * 4)) >= 0)
     {
+        fit_outline(hd, static_cast<int>(hw), static_cast<int>(hh), page, pw, ph);
         Picture& a = g_pic[found];
 
         a.hash = hs;
@@ -822,7 +938,8 @@ void init()
         paks_open();
     }
 
-    g_create_sbmp = reinterpret_cast<CreateSbmp>(GetProcAddress(gfx3d::g_module, "?CreateSbmp@@YAPAVSBMP@@HH@Z"));
+    /* its own canvases (a picture's pixels, a page's background) are not the game's: not followed */
+    g_create_sbmp = reinterpret_cast<CreateSbmp>(gfx3d::original("?CreateSbmp@@YAPAVSBMP@@HH@Z"));
     gfx3d::take("?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z", create_xbmp, &g_create_xbmp);
     poqhd_log("draw: %d redrawn pictures in files, %d in packs\n", g_avail_n, g_pak_n);
 }
@@ -1042,30 +1159,51 @@ void drawn(Pic p)
 
     g_pic[p].used = g_tick;
     InterlockedExchange(&g_pic[p].last, static_cast<LONG>(seq_now()));
+
+    if (g_pic[p].state == stream)
+        ask(p);
 }
 
-void hd_want(Pic p)
+void hd_ready_wait(Picture* a, LONG s)
+{
+    WaitOnAddress(&a->state, &s, sizeof(s), INFINITE);
+}
+
+bool hd_ready(Pic p)
 {
     Picture* a = get(p);
 
-    if (!a || !a->pak || InterlockedCompareExchange(&a->state, loading, stream) != stream)
-        return;
-
-    EnterCriticalSection(&g_load_cs);
-
-    if (g_load_tail - g_load_head < load_queue)
+    for (;;)
     {
-        g_load_q[g_load_tail++ % load_queue] = p;
-        LeaveCriticalSection(&g_load_cs);
-        ReleaseSemaphore(g_load_sem, 1, nullptr);
-        return;
-    }
+        LONG s = a ? a->state : static_cast<LONG>(orig);
 
-    LeaveCriticalSection(&g_load_cs);
-    InterlockedExchange(&a->state, stream);
+        switch (s)
+        {
+        case decoded:
+            return a->hd != nullptr;
+
+        case stream:
+        case queued:
+        case uploaded:
+            if (!a->pak)
+                return false;
+
+            if (InterlockedCompareExchange(&a->state, loading, s) == s)
+                pak_load(*a);
+
+            break;
+
+        case loading:
+            hd_ready_wait(a, s);
+            break;
+
+        default:
+            return false;
+        }
+    }
 }
 
-void hd_drop(Pic p)
+void hd_uploaded(Pic p)
 {
     Picture* a = get(p);
 
@@ -1073,10 +1211,17 @@ void hd_drop(Pic p)
     {
         std::free(a->hd);
         a->hd = nullptr;
-        InterlockedExchange(&a->state, stream);
+        InterlockedExchange(&a->state, uploaded);
     }
 }
 
+void hd_gone(Pic p, u16 gen)
+{
+    Picture* a = get(p);
+
+    if (a && a->gen == gen)
+        InterlockedCompareExchange(&a->state, stream, uploaded);
+}
 void collect()
 {
     LONG tick = ++g_tick;
@@ -1101,7 +1246,11 @@ void collect()
     {
         Picture& a = g_pic[i];
 
-        if (!a.orig || g_holders[i] || a.state == loading || tick - a.used < age || static_cast<u32>(a.last) > done)
+        LONG s = a.state;
+
+        /* one being read is let go another time; the loaders let go of one let go while asked for */
+        if (!a.orig || g_holders[i] || s == loading || tick - a.used < age || static_cast<u32>(a.last) > done ||
+            InterlockedCompareExchange(&a.state, failed, s) != s)
             continue;
 
         std::free(a.orig);
@@ -1111,7 +1260,6 @@ void collect()
         a.orig = nullptr;
         a.alpha = nullptr;
         a.hd = nullptr;
-        a.state = failed;
         g_free[g_free_n++] = i;
         n++;
     }
@@ -1149,6 +1297,17 @@ void set_scale(int k)
 
 using namespace draw;
 using namespace draw::pictures;
+
+/* a picture's pixels as Gfx3D paints it on the key colour (malloc), NULL: none; and their hash: the redrawn pictures' names */
+extern "C" WORD* poqhd_picture_pixels(BYTE* paper, int w, int h)
+{
+    return draw::pictures::pixels_of(paper, w, h);
+}
+
+extern "C" DWORD poqhd_picture_hash(const WORD* px, int w, int h)
+{
+    return draw::pictures::hash(px, w, h);
+}
 
 extern "C" void poqhd_hdart_redrawn_file(DWORD hs, const char* png)
 {

@@ -38,6 +38,7 @@ enum class Kind : u8
 {
     create,         /* a GPU buffer for a w x h game buffer, black or a picture */
     release,        /* its game buffer is gone */
+    scale,          /* a buffer kept larger than the world (a window's, shown at the UI size) */
     draw,           /* a picture or a buffer drawn into a buffer */
     stretch,        /* the same, scaled */
     fill,           /* a rectangle of one colour */
@@ -47,15 +48,18 @@ enum class Kind : u8
     table,          /* a colour table (pixel shade): its matrix */
     grid,           /* the light grid and the light levels' factors */
     present,        /* a buffer shown */
+    shot,           /* a part of a buffer read back (a save's thumbnail) */
     check,          /* development: the game's buffer, to compare with */
 };
 
 /*
  * Where an operation into the screen goes while a piece of the UI is painted
- * (ui.cpp): 0 the screen's GPU buffer; a window's layer, a tooltip's, the
- * cursor's. The check executes every operation as the game did.
+ * (ui.cpp): 0 its buffer; else the piece's route, executed at present onto the
+ * frame as the frame's list of routes has it (OpPresent), not at all if the
+ * list has no such route. The check executes every operation as the game did.
  */
 using Route = u8;
+inline constexpr int max_routes = 256;
 
 /*
  * How a source is drawn: which of its pixels cover (cover), with which colour
@@ -123,13 +127,20 @@ struct OpCreate
 {
     Head h;
     i16 w, h_;
-    Pic pic;                    /* what it starts as, no_pic: black, or see-through (clear) */
-    u16 clear;
+    Pic pic;                    /* what it starts as, no_pic: black (its memory is zeroed) */
+    u16 pad;
 };
 
 struct OpRelease
 {
     Head h;
+};
+
+/* from now on dst at ui x the world's scale, what it shows resampled */
+struct OpScale
+{
+    Head h;
+    float ui;
 };
 
 struct OpDraw
@@ -277,11 +288,44 @@ struct OpGrid
     float k[light_levels][3];
 };
 
+/*
+ * What is drawn over the buffer shown: the frame's routes in order, each with
+ * where its operations land, a point p of their buffer at p x k + (ox, oy) of
+ * the buffer shown.
+ */
+struct Layer
+{
+    Route route;
+    u8 pad[3];
+    float k, ox, oy;
+};
+
+inline constexpr int max_layers = 64;
+
+struct Over
+{
+    int n;
+    Layer layer[max_layers];
+};
+
 struct OpPresent
 {
     Head h;                     /* dst: the buffer shown */
+    Rect16 r;                   /* the part of it shown */
+    Blob over;                  /* an Over, 0: nothing */
+    Blob weather;               /* the frame's rain and snow (POQHD_PARTICLEs), 0: none */
+    int weather_n;
+};
+
+/* r of the buffer read back, at its scale, and handed to the thumbnails (poqhd_thumb.c) with the rest */
+struct OpShot
+{
+    Head h;
     Rect16 r;
-    Blob over;                  /* what is drawn over it (gpu.hpp), 0: nothing */
+    u32 hash;                   /* the picture whose redrawn version it is */
+    u8 scale;                   /* the most screen pixels a picture pixel it is shown at */
+    u8 pad[3];
+    Blob path;                  /* the PNG to write, a string */
 };
 
 struct OpCheck
@@ -289,6 +333,7 @@ struct OpCheck
     Head h;
     i16 w, h_;
     Blob pixels;                /* the game's buffer, w x h, 565 */
+    int keep;                   /* saved whatever the result */
 };
 
 /*
@@ -308,8 +353,15 @@ struct Chunk
 /* an operation of type T with extra bytes after it, filled by the caller; nullptr: none (out of memory) */
 void* put(Kind kind, Buf dst, size_t bytes);
 
-/* operations into dst go to route r from now on (game thread); 0, 0: none */
+/* operations into dst go to route r from now on, 0: into dst (game thread) */
 void route(Buf dst, Route r);
+
+/* what the operations put with route r since routes_clear() cover in their buffer, together (game thread) */
+Rect16 route_extent(Route r);
+void routes_clear();
+
+/* what an operation covers in its buffer: nothing for those that draw nothing */
+Rect16 extent(const Head* h);
 
 template <class T>
 T* put(Kind kind, Buf dst, size_t extra = 0)

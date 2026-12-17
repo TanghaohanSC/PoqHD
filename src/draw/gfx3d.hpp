@@ -72,6 +72,9 @@ bool init();
  */
 bool take(const char* name, void* hook, void** orig);
 
+/* the exported function itself, past its thunk whether taken or not: a call of PoqHD's own, not followed */
+void* original(const char* name);
+
 template <class F>
 bool take(const char* name, F hook, F* orig)
 {

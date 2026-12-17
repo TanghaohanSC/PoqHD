@@ -15,7 +15,7 @@
 #include <string.h>
 #include <math.h>
 #include "core.h"
-#include "render_d3d11.h"
+#include "draw.h"
 #include "poqhd.h"
 
 DDSTATE g_ddraw;
@@ -586,8 +586,8 @@ static void core_stop_renderer()
 
     EnterCriticalSection(&g_ddraw.cs);
     g_ddraw.render.run = FALSE;
-    ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
     LeaveCriticalSection(&g_ddraw.cs);
+    draw_wake();
 
     WaitForSingleObject(g_ddraw.render.thread, INFINITE);
     CloseHandle(g_ddraw.render.thread);
@@ -817,7 +817,7 @@ static void core_layout()
 
     LeaveCriticalSection(&g_ddraw.cs);
 
-    if (!d3d11_create())
+    if (!gpu_create())
     {
         poqhd_log("core: Direct3D 11 is not available\n");
         MessageBoxA(g_ddraw.hwnd, "Direct3D 11 could not be initialised.", "PoqHD", MB_ICONERROR);
@@ -825,7 +825,7 @@ static void core_layout()
     }
 
     g_ddraw.render.run = TRUE;
-    g_ddraw.render.thread = CreateThread(NULL, 0, d3d11_render_main, NULL, 0, NULL);
+    g_ddraw.render.thread = CreateThread(NULL, 0, gpu_main, NULL, 0, NULL);
     SetThreadPriority(g_ddraw.render.thread, THREAD_PRIORITY_ABOVE_NORMAL);
 
     poqhd_log("core: %dx%d %dbpp shown at %d,%d %dx%d in a %dx%d %s\n", g_ddraw.width, g_ddraw.height, g_ddraw.bpp,
@@ -872,7 +872,7 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SYSKEYUP:
         /* Print Screen only sends key up */
         if (wp == (WPARAM)g_config.screenshot_key && g_ddraw.render.thread)
-            d3d11_screenshot();
+            gpu_screenshot();
 
         /* the game would switch to its own window mode on Alt+Enter */
         if (msg == WM_SYSKEYUP && wp == VK_RETURN && core_active())
@@ -1064,7 +1064,7 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         core_save_window();
         core_stop_renderer();
         POQHD_DEV_LOG("exit: render thread stopped\n");
-        d3d11_release();
+        gpu_release();
         POQHD_DEV_LOG("exit: renderer released\n");
         break;
     }
@@ -1111,18 +1111,10 @@ void core_set_mode(int width, int height, int bpp)
     core_layout();
 }
 
-void core_signal_frame()
-{
-    poqhd_weather_frame();
-    InterlockedExchange(&g_ddraw.render.surface_updated, TRUE);
-    ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
-}
-
 void core_init()
 {
     core_load_config();
     InitializeCriticalSection(&g_ddraw.cs);
-    g_ddraw.render.sem = CreateSemaphoreA(NULL, 0, 1, NULL);
 
     for (int i = 0; i < (int)(sizeof(g_hooks) / sizeof(g_hooks[0])); i++)
         g_hooks[i].real = (void*)GetProcAddress(GetModuleHandleA(g_hooks[i].dll), g_hooks[i].name);

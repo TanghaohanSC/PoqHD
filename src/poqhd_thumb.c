@@ -9,9 +9,9 @@
  * - The picture is the middle of the view at its own shape (132:100). The game
  *   squeezed the whole view into it: right at 800x600, a wide screen came out
  *   squashed.
- * - The GPU draws the same part of the view from the records it was painted
- *   with (twice the game's size, the redrawn pictures, its own light), as the
- *   frame is drawn. Reduced to the size the dialogs show the picture at, it is
+ * - The same part of the view as the GPU drew it (the world's scale, the
+ *   redrawn pictures, its own light) is read back. Reduced to the size the
+ *   dialogs show the picture at, it is
  *   written beside it as <name>_NN.scn.<hash>.png, hash being that of the
  *   picture the dialogs will read: the PNG is that picture's and no other's (a
  *   save written over without it is not shown with an old one).
@@ -25,8 +25,8 @@
 #include <string.h>
 #include <math.h>
 #include "core.h"
+#include "draw.h"
 #include "poqhd.h"
-#include "render_d3d11.h"
 #include "lodepng.h"
 
 #define RVA_THUMB_CALL      0xF9D6B     /* call (thunk to) 0x1324B0: the thumbnail, made while saving */
@@ -38,7 +38,6 @@
 #define THUMB_W 132
 #define THUMB_H 100
 #define MAX_SCALE 6
-#define DRAW_SCALE 2                    /* the view drawn at the redrawn pictures' size */
 
 typedef void(__attribute__((thiscall))* VIEWPAINTPROC)(BYTE* views, BYTE* dst);
 typedef BYTE*(__cdecl* CREATESBMPPROC)(int w, int h);
@@ -53,13 +52,11 @@ static SAVEXBMPROC g_save_orig;
 static FOPENPROC g_fopen;
 static BOOL(WINAPI* g_delete)(const char* name);
 
-/* the thumbnail made, until it is written: what its redrawn version is drawn from */
+/* the thumbnail made, until it is written: what its redrawn version is read from */
 typedef struct
 {
     BYTE* made;
-    POQHD_ART_LIST* recs;
-    WORD* pixels;
-    int w, h;
+    BYTE* view;                 /* the buffer the view is painted into */
     RECT part;
     int scale;
 } PENDING;
@@ -74,13 +71,6 @@ typedef struct
     BYTE* rgba;
     int w, h;
 } THUMBJOB;
-
-static void thumb_forget()
-{
-    free(g_pending.recs);
-    free(g_pending.pixels);
-    memset(&g_pending, 0, sizeof(g_pending));
-}
 
 /* the size the dialogs show it at: screen pixels per picture pixel, rounded up (2 .. 6) */
 static int thumb_scale()
@@ -214,16 +204,22 @@ static DWORD WINAPI thumb_encode(LPVOID param)
     return 0;
 }
 
-/* the view drawn (render thread): reduced and written on a thread of its own */
-static void thumb_drawn(BYTE* rgba, int w, int h, void* ctx)
+/* the view read back from the GPU (render thread): reduced and written on a thread of its own */
+void poqhd_thumb_taken(BYTE* rgba, int w, int h, DWORD hash, int scale, const char* png)
 {
-    THUMBJOB* j = (THUMBJOB*)ctx;
+    THUMBJOB* j = calloc(1, sizeof(THUMBJOB));
+    HANDLE t = NULL;
 
-    j->rgba = rgba;
-    j->w = w;
-    j->h = h;
-
-    HANDLE t = rgba ? CreateThread(NULL, 0, thumb_encode, j, 0, NULL) : NULL;
+    if (j && strlen(png) < sizeof(j->png))
+    {
+        j->hash = hash;
+        j->scale = scale;
+        strcpy(j->png, png);
+        j->rgba = rgba;
+        j->w = w;
+        j->h = h;
+        t = CreateThread(NULL, 0, thumb_encode, j, 0, NULL);
+    }
 
     if (t)
     {
@@ -247,7 +243,7 @@ static void thumb_written(const char* name)
     /* the ones of the save written over */
     thumb_pngs(full, TRUE);
 
-    if (!g_pending.recs || !g_pending.pixels || !g_ddraw.render.thread)
+    if (!g_pending.view)
         return;
 
     /* the picture as the dialogs will read it */
@@ -266,23 +262,12 @@ static void thumb_written(const char* name)
         fclose(f);
 
     DWORD hash = data ? poqhd_hdart_xbm_hash(data) : 0;
-    THUMBJOB* j = hash ? calloc(1, sizeof(THUMBJOB)) : NULL;
+    char png[MAX_PATH];
 
     free(data);
 
-    if (!j || _snprintf(j->png, sizeof(j->png), "%s.%08X.png", full, (unsigned)hash) >= (int)sizeof(j->png))
-    {
-        free(j);
-        return;
-    }
-
-    j->hash = hash;
-    j->scale = g_pending.scale;
-
-    /* the renderer takes the records and pixels over */
-    d3d11_records_capture(g_pending.recs, g_pending.pixels, g_pending.w, g_pending.h, &g_pending.part, DRAW_SCALE, thumb_drawn, j);
-    g_pending.recs = NULL;
-    g_pending.pixels = NULL;
+    if (hash && _snprintf(png, sizeof(png), "%s.%08X.png", full, (unsigned)hash) < (int)sizeof(png))
+        draw_shot(g_pending.view, &g_pending.part, hash, g_pending.scale, png);
 }
 
 static LONG __fastcall thumb_save(BYTE* self, void* edx, const char* name)
@@ -293,36 +278,9 @@ static LONG __fastcall thumb_save(BYTE* self, void* edx, const char* name)
         thumb_written(name);
 
     if (self == g_pending.made)
-        thumb_forget();
+        memset(&g_pending, 0, sizeof(g_pending));
 
     return r;
-}
-
-/* a 16 bit buffer's pixels (malloc), NULL if it is not one */
-static WORD* thumb_pixels(BYTE* buf, int w, int h)
-{
-    if (buf[DBUF_BPP] != 16)
-        return NULL;
-
-    WORD* px = malloc((size_t)w * h * 2);
-    BYTE* p = px ? poqhd_dbuf_lock(buf) : NULL;
-    int pitch = *(int*)(buf + DBUF_PITCH);
-
-    if (p && abs(pitch) >= w * 2)
-    {
-        for (int y = 0; y < h; y++)
-            memcpy(px + (size_t)y * w, p + y * pitch, (size_t)w * 2);
-    }
-    else
-    {
-        free(px);
-        px = NULL;
-    }
-
-    if (p)
-        poqhd_dbuf_unlock(buf);
-
-    return px;
 }
 
 /* the thumbnail made (game thread, instead of 0x1324B0) */
@@ -331,7 +289,7 @@ static BYTE* __cdecl thumb_make(void)
     BYTE* views = g_base + RVA_VIEWS;
     BYTE* world = *(BYTE**)(views + 4);
 
-    thumb_forget();
+    memset(&g_pending, 0, sizeof(g_pending));
 
     if (!world || !*(int*)(world + 0x5C) || !*(int*)(world + 0x34))
         return NULL;
@@ -364,21 +322,11 @@ static BYTE* __cdecl thumb_make(void)
     if (!g_save_orig)
         g_save_orig = (SAVEXBMPROC)poqhd_patch_ptr(&vtbl[0x40 / 4], (void*)thumb_save);
 
-    /* what the GPU draws it from: the view's records and pixels */
-    if (poqhd_gpu_draw())
-    {
-        g_pending.recs = poqhd_hdart_buffer_records(src);
-        g_pending.pixels = g_pending.recs ? thumb_pixels(src, sw, sh) : NULL;
-        g_pending.w = sw;
-        g_pending.h = sh;
-        SetRect(&g_pending.part, cx, cy, cx + cw, cy + ch);
-        g_pending.scale = thumb_scale();
-        g_pending.made = dst;
-
-        if (!g_pending.recs || !g_pending.pixels)
-            poqhd_log("thumb: the view (%dx%d) has %s, not redrawn\n", sw, sh, g_pending.recs ? "no pixels" : "no records");
-    }
-
+    /* what its redrawn version is read from: the part of the view as the GPU drew it */
+    g_pending.made = dst;
+    g_pending.view = src;
+    SetRect(&g_pending.part, cx, cy, cx + cw, cy + ch);
+    g_pending.scale = thumb_scale();
     return dst;
 }
 

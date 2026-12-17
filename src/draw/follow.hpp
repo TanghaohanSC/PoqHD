@@ -8,9 +8,7 @@
 
 #include "ops.hpp"
 
-extern "C" {
-#include "core.h"
-}
+#include "draw.h"
 
 namespace draw::follow
 {
@@ -56,6 +54,9 @@ struct Mode
     u8 flip = 0;
 };
 
+/* dbuf's GPU buffer kept at ui x the world's scale (a window's, shown at the UI size) */
+void scale(BYTE* dbuf, float ui);
+
 /* src (its top left at dx, dy) drawn into dst within x, y, w, h and clip */
 void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, const int* clip, Mode m);
 
@@ -74,13 +75,4 @@ void uses(Pic p);
 /* development: a write into a buffer that is not followed */
 void unfollowed(const char* what, BYTE* dbuf, void* caller);
 
-}
-
-extern "C" {
-/* DirectDraw (ddraw_obj.c) */
-void draw_surface_made(SURFACE* s);
-void draw_surface_gone(SURFACE* s);
-void draw_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* s, BOOL keyed);
-void draw_fill(SURFACE* dst, const RECT* d, DWORD colour);
-void draw_frame(SURFACE* primary);      /* the primary shown */
 }

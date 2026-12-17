@@ -1,5 +1,5 @@
 /*
- * PoqHD weather: rain and snow drawn by the Direct3D 11 renderer.
+ * PoqHD weather: rain and snow drawn on the GPU (src/draw/gpu.cpp).
  *
  * The game draws every raindrop as an opaque 2x10 block and every snowflake
  * as a 3x3 block from tiny sprites (CRAIN/CSnow, vtable +14h), at integer
@@ -10,7 +10,7 @@
  * fall, as long as the distance they cover in a tick (motion blur), snowflakes
  * as soft round flakes.
  *
- * The particles of a frame are handed over when the game shows that frame, so
+ * The particles of a frame go with the frame the game shows (draw_frame), so
  * they always match the picture. Snow retires flakes whose paint call drew
  * nothing; that result (on screen or not) is computed exactly as Paint does.
  * weather_hd=0 keeps the original drawing.
@@ -39,7 +39,6 @@
 /* DBUF: +0Ch/+10h size, +40h bits per pixel, +5Ch pitch */
 typedef void(__fastcall* WEATHERPAINTPROC)(BYTE* self, void* edx, BYTE* dst);
 
-static CRITICAL_SECTION g_cs;
 static BOOL g_hooked;
 static WEATHERPAINTPROC g_rain_paint, g_snow_paint;
 static int* g_clip;
@@ -141,7 +140,6 @@ static void __fastcall rain_paint(BYTE* self, void* edx, BYTE* dst)
     for (int t = 0; t < 3; t++)
         sprite_colour(*(BYTE**)(self + 0x1C + t * 4), colour[t]);
 
-    EnterCriticalSection(&g_cs);
     g_painted = TRUE;
     g_last_paint = GetTickCount();
 
@@ -174,8 +172,6 @@ static void __fastcall rain_paint(BYTE* self, void* edx, BYTE* dst)
 
         add_particle(tx, ty, hx, hy, w * 0.6f, 0.0f, colour[type], 0.55f);
     }
-
-    LeaveCriticalSection(&g_cs);
 }
 
 /* CSnow +14h: particles [this+8], count [this+24h], one sprite [this+14h]; a flake drawn nowhere dies */
@@ -193,7 +189,6 @@ static void __fastcall snow_paint(BYTE* self, void* edx, BYTE* dst)
 
     sprite_colour(*(BYTE**)(self + 0x14), colour);
 
-    EnterCriticalSection(&g_cs);
     g_painted = TRUE;
     g_last_paint = GetTickCount();
 
@@ -211,22 +206,18 @@ static void __fastcall snow_paint(BYTE* self, void* edx, BYTE* dst)
         float cx = x + w * 0.5f, cy = y + h * 0.5f;
         add_particle(cx, cy, cx, cy, max(w, h) * 0.65f, 1.0f, colour, 0.9f);
     }
-
-    LeaveCriticalSection(&g_cs);
 }
 
-/* the game showed a frame: its particles become the ones drawn */
-void poqhd_weather_frame()
+/* the game shows a frame (its thread, as the paints): its particles, the count */
+int poqhd_weather_frame(POQHD_PARTICLE* out, int max_n)
 {
     if (!g_hooked)
-        return;
-
-    EnterCriticalSection(&g_cs);
+        return 0;
 
     /*
-     * The primary is updated more than once per frame (frame, cursor): only a
-     * frame that painted weather replaces the particles, and they go away once
-     * no weather has been painted for a while (it stopped, another scene).
+     * Only a frame that painted weather replaces the particles, and they go
+     * away once no weather has been painted for a while (it stopped, another
+     * scene).
      */
     if (g_painted)
     {
@@ -240,27 +231,15 @@ void poqhd_weather_frame()
         g_shown_n = 0;
     }
 
-    LeaveCriticalSection(&g_cs);
-}
-
-/* copies the particles of the frame on screen, logical coordinates; returns the count */
-int poqhd_weather_particles(POQHD_PARTICLE* out, int max_n)
-{
-    if (!g_hooked)
-        return 0;
-
-    EnterCriticalSection(&g_cs);
     int n = min(g_shown_n, max_n);
+
     memcpy(out, g_shown, n * sizeof(POQHD_PARTICLE));
-    LeaveCriticalSection(&g_cs);
     return n;
 }
-
 void poqhd_weather_init()
 {
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
 
-    InitializeCriticalSection(&g_cs);
     g_clip = (int*)(base + RVA_CLIP_RECT);
 
     /* the slots hold jmp thunks to 0xAD5700 (rain) and 0xAD60B0 (snow) */

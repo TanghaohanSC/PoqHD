@@ -5,7 +5,6 @@
  */
 #include <windows.h>
 #include <stdio.h>
-#include "render_d3d11.h"
 #include "core.h"
 #include "poqhd.h"
 

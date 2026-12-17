@@ -10,6 +10,7 @@
 #include <mmsystem.h>
 #include <string.h>
 #include "core.h"
+#include "draw.h"
 #include "poqhd.h"
 
 /* --- Media Foundation, declared by hand ---------------------------------- */
@@ -195,8 +196,8 @@ static void publish_frame(PLAYBACK* pb, const BYTE* src)
 
     LeaveCriticalSection(&g_cs);
 
-    /* the game does not flip during videos: wake the renderer */
-    ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
+    /* the game shows nothing while a video plays: the render thread woken to show it */
+    draw_wake();
 }
 
 /* --- playback --------------------------------------------------------------- */
@@ -522,7 +523,7 @@ static DWORD WINAPI playback_thread(LPVOID param)
         g_frame_active = FALSE;
     LeaveCriticalSection(&g_cs);
 
-    ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
+    draw_wake();
     InterlockedExchange(&pb->ended, TRUE);
     CoUninitialize();
     playback_release(pb);

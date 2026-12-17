@@ -25,13 +25,12 @@ if ($Dev) { $cflags += '-DPOQHD_DEV' }
 $objs = @()
 $fail = $false
 
-# the shaders, compiled now: the DLL carries their bytecode (obj\shaders.h)
+# the shaders, compiled now: the DLL carries their bytecode (gpu_shaders.h)
 $hlslc = "$obj\hlslc.exe"
-$hlsl = "$p\src\shaders.hlsl"
-$shaders_h = "$obj\shaders.h"
-$entries = 'vs_main:vs_4_0', 'vs_particle:vs_4_0', 'vs_rec:vs_4_0',
-    'ps_copy:ps_4_0', 'ps_world:ps_4_0', 'ps_light:ps_4_0', 'ps_solid:ps_4_0', 'ps_particle:ps_4_0',
-    'ps_hdart:ps_4_0', 'ps_rec:ps_4_0', 'ps_layer:ps_4_0', 'ps_batch:ps_4_0', 'ps_cover:ps_4_0'
+$hlsl = "$p\src\draw\gpu.hlsl"
+$shaders_h = "$obj\gpu_shaders.h"
+$entries = 'vs_draw:vs_4_0', 'vs_rects:vs_4_0', 'vs_particle:vs_4_0', 'ps_solid:ps_4_0', 'ps_draw:ps_4_0', 'ps_dim:ps_4_0',
+    'ps_glyph:ps_4_0', 'ps_present:ps_4_0', 'ps_image:ps_4_0', 'ps_video:ps_4_0', 'ps_particle:ps_4_0'
 if (-not (Test-Path $hlslc) -or (Get-Item $hlslc).LastWriteTime -lt (Get-Item "$p\tools\hlslc.c").LastWriteTime) {
     & $cc -O2 -Wall -o $hlslc "$p\tools\hlslc.c" 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw 'hlslc build failed' }
@@ -50,7 +49,7 @@ foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
     $o = "$obj\$($c.BaseName).o"
     $objs += $o
     if (-not (Test-Path $o) -or (Get-Item $o).LastWriteTime -lt $c.LastWriteTime -or
-        (Get-ChildItem "$p\inc", $shaders_h | Where-Object { $_.LastWriteTime -gt (Get-Item $o).LastWriteTime })) {
+        (Get-ChildItem "$p\inc", "$p\src" -Include *.h, *.hpp -Recurse | Where-Object { $_.LastWriteTime -gt (Get-Item $o).LastWriteTime }) -or (Get-Item $shaders_h).LastWriteTime -gt (Get-Item $o).LastWriteTime) {
         $out = if ($c.Extension -eq '.cpp') { & $cxx @cxxflags -c $c.FullName -o $o 2>&1 } else { & $cc @cflags -c $c.FullName -o $o 2>&1 }
         if ($LASTEXITCODE -ne 0) { $fail = $true; Remove-Item $o -ErrorAction SilentlyContinue }
         $out | Where-Object { "$_" -match 'error|warning' } | ForEach-Object { "$_" }
@@ -59,6 +58,6 @@ foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
 if ($fail) { throw 'compile failed' }
 $lflags = @()
 if ($Dev) { $lflags += "-Wl,-Map=$p\ddraw-dev.map" }    # dev: where the ddraw+offsets in the log are
-& $cxx '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid -ldwrite -ld3d11 -ldxgi 2>&1
+& $cxx '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid -ldwrite -ld3d11 -ldxgi -lsynchronization 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 Get-Item $dll | Select-Object Name, Length, LastWriteTime

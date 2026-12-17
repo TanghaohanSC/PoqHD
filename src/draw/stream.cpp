@@ -6,8 +6,10 @@
  */
 #include "ops.hpp"
 
+#include "draw.h"
+
+#include <algorithm>
 #include <cstdlib>
-#include <new>
 
 namespace draw
 {
@@ -23,12 +25,39 @@ CONDITION_VARIABLE g_room = CONDITION_VARIABLE_INIT;       /* one executed */
 Chunk* g_head;                      /* handed over, oldest first */
 Chunk* g_tail;
 int g_waiting;
+bool g_woken;                       /* draw_wake: take() returns at once */
 Chunk* g_pool;                      /* given back */
 Chunk* g_fill;                      /* being filled (game thread) */
 u32 g_seq = 1;
 volatile LONG g_done;
-Buf g_route_dst;                    /* operations into it go to g_route (game thread) */
-Route g_route;
+Route g_route[max_buffers];         /* where operations into a buffer go (game thread) */
+Head* g_last;                       /* the last operation put with a route: its extent not counted yet */
+Rect16 g_extent[max_routes];
+
+Rect16 unite(Rect16 a, Rect16 b)
+{
+    if (a.empty())
+        return b;
+
+    if (b.empty())
+        return a;
+
+    return { std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1) };
+}
+
+Rect16 meet(Rect16 a, Rect16 b)
+{
+    return { std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1), std::min(a.y1, b.y1) };
+}
+
+/* the last routed operation, filled by now, counted */
+void settle()
+{
+    if (g_last)
+        g_extent[g_last->route] = unite(g_extent[g_last->route], extent(g_last));
+
+    g_last = nullptr;
+}
 
 Chunk* chunk_new()
 {
@@ -62,6 +91,8 @@ void* put(Kind kind, Buf dst, size_t bytes)
     if (bytes > chunk_bytes || bytes > 0xFFFF)
         return nullptr;
 
+    settle();
+
     if (g_fill && g_fill->used + bytes > chunk_bytes)
         flush();
 
@@ -71,22 +102,88 @@ void* put(Kind kind, Buf dst, size_t bytes)
     auto* h = reinterpret_cast<Head*>(g_fill->data + g_fill->used);
 
     h->kind = kind;
-    h->route = dst && dst == g_route_dst ? g_route : 0;
+    h->route = g_route[dst];
     h->size = static_cast<u16>(bytes);
     h->dst = dst;
     h->pad2 = 0;
     g_fill->used += static_cast<u32>(bytes);
+    g_last = h->route ? h : nullptr;
     return h;
 }
 
 void route(Buf dst, Route r)
 {
-    g_route_dst = r ? dst : 0;
-    g_route = r;
+    settle();
+    g_route[dst] = dst ? r : 0;
+}
+
+Rect16 route_extent(Route r)
+{
+    settle();
+    return g_extent[r];
+}
+
+void routes_clear()
+{
+    settle();
+
+    for (Rect16& e : g_extent)
+        e = {};
+}
+
+Rect16 extent(const Head* h)
+{
+    switch (h->kind)
+    {
+    case Kind::draw:
+        return reinterpret_cast<const OpDraw*>(h)->clip;
+
+    case Kind::stretch:
+        return reinterpret_cast<const OpStretch*>(h)->clip;
+
+    case Kind::fill:
+        return reinterpret_cast<const OpFill*>(h)->r;
+
+    case Kind::dim:
+        return reinterpret_cast<const OpDim*>(h)->r;
+
+    case Kind::pixels:
+    {
+        auto* op = reinterpret_cast<const OpPixels*>(h);
+        auto* run = reinterpret_cast<const Run*>(op + 1);
+        Rect16 r = {};
+
+        for (int i = 0; i < op->n; i++)
+            r = unite(r, { run[i].x, run[i].y, static_cast<i16>(run[i].x + run[i].n), static_cast<i16>(run[i].y + 1) });
+
+        return meet(r, op->clip);
+    }
+
+    case Kind::text:
+    {
+        /* the characters' cells, the shadow one pixel right and down, a font's overhang */
+        auto* op = reinterpret_cast<const OpText*>(h);
+        auto* g = reinterpret_cast<const Glyph*>(op + 1);
+        int right = 0;
+
+        for (int i = 0; i < op->n; i++)
+            right = std::max(right, g[i].x + g[i].adv);
+
+        Rect16 r = { static_cast<i16>(op->x - 2), static_cast<i16>(op->y - 2), static_cast<i16>(op->x + right + 3),
+            static_cast<i16>(op->y + op->cell + 3) };
+
+        return op->n ? meet(r, op->clip) : Rect16{};
+    }
+
+    default:
+        return {};
+    }
 }
 
 void flush()
 {
+    settle();
+
     Chunk* c = g_fill;
 
     if (!c || !c->used)
@@ -124,8 +221,10 @@ Chunk* take(DWORD ms)
 {
     AcquireSRWLockExclusive(&g_lock);
 
-    if (!g_head && ms)
+    if (!g_head && ms && !g_woken)
         SleepConditionVariableSRW(&g_ready, &g_lock, ms, 0);
+
+    g_woken = false;
 
     Chunk* c = g_head;
 
@@ -226,4 +325,12 @@ void blob_free(Blob b)
     std::free(p);
 }
 
+}
+
+extern "C" void draw_wake()
+{
+    AcquireSRWLockExclusive(&draw::g_lock);
+    draw::g_woken = true;
+    ReleaseSRWLockExclusive(&draw::g_lock);
+    WakeAllConditionVariable(&draw::g_ready);
 }
