@@ -756,6 +756,7 @@ static ULONG WINAPI dds_Release(SURFACE* This)
             _aligned_free(This->gl);
         }
 
+        poqhd_hdart_surface_gone(This);
         free(This->hd);
 
         for (int i = 0; i < 3; i++)

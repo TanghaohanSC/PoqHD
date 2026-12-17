@@ -244,7 +244,8 @@ typedef struct
 #define POQHD_REC_FILL 5            /* solid colour (color, 565), art = -1 */
 #define POQHD_REC_OTHER 6           /* drawn in a way not followed: the game's pixels are shown there */
 #define POQHD_REC_TEXT 7            /* a line of the game's text (art: its head in the list's text) */
-#define POQHD_REC_LIT 0x80          /* flag: lit by the scene's light (keyed, opaque, half, fill) */
+#define POQHD_REC_TWIN 8            /* the world's twin (below) as the list's twin stroke left it, its top left at dx, dy */
+#define POQHD_REC_LIT 0x80          /* flag: lit by the scene's light (keyed, half: sprites; twin: the scene) */
 
 /* how a lit record is lit (POQHD_ART_REC.light) */
 #define POQHD_LIGHT_SCENE 1         /* drawn into the scene, which is lit as a whole by the grid */
@@ -312,6 +313,7 @@ typedef struct POQHD_ART_LIST
     int n;
     DWORD grid;                 /* the light grid its lit records use (poqhd_light_grid) */
     int added;                  /* records added since it was last pruned */
+    LONG twin;                  /* its twin records show the twin after this many strokes */
     int text_n;                 /* text used (its records' lines), before the records: copied with them */
     POQHD_TEXT_CELL text[POQHD_TEXT_POOL];
     POQHD_ART_REC r[POQHD_MAX_ART_REC];
@@ -371,6 +373,39 @@ WORD poqhd_light_blend(WORD c, WORD under, int level, int x, int y);     /* lit,
 #endif
 void poqhd_hdart_blt(struct SURFACE* dst, const RECT* d, struct SURFACE* src, const RECT* s, BOOL keyed);
 void poqhd_hdart_fill(struct SURFACE* dst, const RECT* d, DWORD color);
+void poqhd_hdart_surface_gone(struct SURFACE* s);
+
+/*
+ * The world's twin (GPU drawing): the buffer the scene is lit from (the
+ * ground and the map's objects) has a twin on the GPU, at the redrawn
+ * pictures' scale. What is drawn into the buffer is drawn into the twin as it
+ * comes, in strokes (poqhd_hdart.c makes them on the game thread, the
+ * renderer draws them in order); a frame shows it as one record
+ * (POQHD_REC_TWIN), as it was after the strokes its list names.
+ */
+#define POQHD_STROKE_START 0        /* a twin of a w x h buffer, black */
+#define POQHD_STROKE_RECORDS 1      /* recs drawn in order */
+#define POQHD_STROKE_COPY 2         /* the twin's r moved by dx, dy (the map scrolled) */
+#define POQHD_STROKE_PIXELS 3       /* the buffer's pixels px in r (drawn in a way not followed) */
+#define POQHD_STROKE_CHECK 4        /* development build: the buffer's pixels px, all of them, to compare with */
+
+typedef struct POQHD_TWIN_STROKE
+{
+    struct POQHD_TWIN_STROKE* next;
+    int kind;                   /* POQHD_STROKE_* */
+    LONG seq;                   /* its number: strokes up to it make the twin */
+    int w, h;                   /* the buffer's size */
+    RECT r;
+    int dx, dy;
+    struct POQHD_ART_LIST* recs;
+    WORD* px;                   /* 565, r's width a row */
+} POQHD_TWIN_STROKE;
+
+/* the strokes made up to seq, in order (the renderer frees them with poqhd_twin_free); NULL: none */
+POQHD_TWIN_STROKE* poqhd_twin_take(LONG seq);
+void poqhd_twin_free(POQHD_TWIN_STROKE* k);
+void poqhd_twin_lost();             /* the renderer has no twin of the strokes coming: one is made anew from the buffer */
+
 void poqhd_laa_init();
 void poqhd_weather_frame();
 int poqhd_weather_particles(POQHD_PARTICLE* out, int max_n);

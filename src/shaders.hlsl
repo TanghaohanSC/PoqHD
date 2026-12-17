@@ -253,7 +253,7 @@ float4 ps_hdart(VO i) : SV_Target
  * see-through exactly on its pixels, so pictures that meet, ground tiles,
  * meet without a seam), 16 tinted (test), 32 lit, 64 / 128 mirrored (left to
  * right, top to bottom, within its size), 256 a glyph, 512 a redrawn picture
- * with its own outline (its alpha filtered).
+ * with its own outline (its alpha filtered), 1024 the world's twin.
  */
 
 /*
@@ -354,11 +354,12 @@ float4 ps_rec(VO i) : SV_Target
  * The records in one draw: 4 float4 each from t8, 6 vertices per record.
  * a = the part drawn (frame pixels), b = the picture's top left in the
  * frame and its size, c = its place in the atlas (t7: texel x, y, texels
- * per frame pixel, page; a fill: its colour), d = opacity, kind, depth,
- * light (a glyph: its colour). dst.xy = frame -> backbuffer scale,
- * dst.zw = offset, p0.xy = backbuffer size.
+ * per frame pixel, page; a fill: its colour; the twin: t9's), d = opacity,
+ * kind, depth, light (a glyph: its colour). dst.xy = frame -> backbuffer
+ * scale, dst.zw = offset, p0.xy = backbuffer size.
  */
 Texture2DArray ta : register(t7);
+Texture2D ttw : register(t9);
 Buffer<float4> rbuf : register(t8);
 struct RO { float4 pos : SV_Position; nointerpolation float4 b : TEXCOORD1;
     nointerpolation float4 c : TEXCOORD2; nointerpolation float4 d : TEXCOORD3; };
@@ -404,6 +405,12 @@ float4 ps_batch(RO i) : SV_Target
     }
     float4 c;
     if ((k & 3) == 2) c = float4(i.c.rgb, 1);
+    else if (k & 1024)
+    {
+        /* the world's twin, opaque */
+        float2 ts; ttw.GetDimensions(ts.x, ts.y);
+        c = float4(ttw.SampleLevel(s0, (i.c.xy + pic_pos(fp, i.b, k) * i.c.z) / ts, 0).rgb, 1) * i.d.x;
+    }
     else
     {
         /* an original (8): cubic; a redrawn one (more texels a pixel): bilinear */

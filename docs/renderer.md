@@ -20,8 +20,8 @@ hash the patch uses.
 | 6 | cursor: save-under (`CDD::Paint`) and cursor picture | back buffer | 2 |
 | 7 | present (`Blt` to the primary) | | 1 |
 
-A whole frame is about 30–150 operations once the map is built, so the GPU redraws all of it every
-frame.
+What is drawn into the world buffer stays there and is drawn into its twin on the GPU once (see The
+world's twin); the rest of a frame is about 30–150 operations, which the GPU redraws every frame.
 
 ## How it works
 
@@ -36,22 +36,43 @@ comparison.
   buffer of unknown content) is recorded as OTHER: the game's own pixels are shown there.
 * **Carrying.** Offscreen buffers keep their own lists; copying a buffer onto another carries its
   records, moved (`hdart_list_carry`). A keyed copy (DirectDraw colour key, CDD paint with a key,
-  DBUF, the lit carries) lets through what lies under the copy's key colour. Its key-coloured fills
-  therefore cut holes through the records below them, cut by the pixel: a mask of what is left,
-  merged row by row into rectangles (`hdart_carry_holed`, at most 256). Beyond that, the area becomes
-  one picture of what is there.
+  DBUF) lets through what lies under the copy's key colour. Its key-coloured fills therefore cut
+  holes through the records below them, cut by the pixel: a mask of what is left, merged row by row
+  into rectangles (`hdart_carry_holed`, at most 256). Beyond that, the area becomes one picture of
+  what is there.
 * **Keeping lists short.** A record drawn over without anything showing through takes the records it
   hides out of the list, or cuts one it hides on one side back to the rest (`hdart_list_cover`); a
   keyed picture painted again at the same place does so with its older copies, whatever was drawn
   between (the game redraws the cells where something moved: the ground tile, then what is over it).
-  The map scrolls by copying its buffer onto itself (`poqhd_hdart_blt`, dst = src: the records are
-  copied first) and painting the strip newly in view; a tile painted again in pieces becomes one record
-  with the older pieces when together they are a whole rectangle and the order of drawing allows it
-  (`hdart_list_join`); what the copy left at the edge is pruned. A list half full is pruned as it grows
-  (a quarter of its size added since): the records nothing of which is seen any more go
-  (`hdart_list_prune`), such as the blended parts of a redrawn cell. A list still full makes its oldest
-  records one the GPU does not draw (`hdart_list_lose`): where they were, the game's own frame is shown
-  (see Squares), never a hole.
+  A buffer copied onto itself (`poqhd_hdart_blt`, dst = src) has its records copied first; a picture
+  painted again in pieces becomes one record with the older pieces when together they are a whole
+  rectangle and the order of drawing allows it (`hdart_list_join`). A list half full is pruned as it
+  grows (a quarter of its size added since): the records nothing of which is seen any more go
+  (`hdart_list_prune`), such as the blended parts of a redrawn cell. A list still full makes its
+  oldest records one the GPU does not draw (`hdart_list_lose`): where they were, the game's own
+  frame is shown (see Squares), never a hole.
+* **The world's twin.** The buffer the scene is lit from (`light.scene`: the world buffer, 1280x720)
+  has a twin on the GPU, a texture k times its size (k: the screen's pixels per game pixel, rounded
+  up, 2 to 4), drawn as the game draws the buffer (`poqhd_hdart.c`, `render_d3d11.cpp`):
+  * What is drawn into the buffer becomes strokes, in order (`POQHD_TWIN_STROKE`): the records since
+    the last stroke; the buffer copied onto itself (the map scrolled: the twin's part moved, through a
+    copy); what is drawn in a way not followed (the buffer's pixels there, scaled up).
+  * The buffer lit into another is one record of the twin (`POQHD_REC_TWIN`) that names the strokes
+    so far. Before a frame (or a save's thumbnail) is drawn, the render thread draws the strokes up to
+    that one; a frame naming others shows the game's own squares there.
+  * What is drawn into the twin stays: a stroke waits for the redrawn pictures it draws to be read
+    (asked for when they are painted; at most 3 s, then the original), where a frame drawn anew
+    would show them a frame later.
+  * The screen's scale changing (the window resized): the twin is scaled to the new k; places become
+    sharp again as the game paints them again.
+  * The renderer losing its twin (device lost) or strokes piling up (4096, or 256 MB): the twin is
+    made anew from the buffer's pixels, likewise sharp again as the game repaints. A way to make the
+    game repaint the whole map was not found.
+  * Check (dev build): a CPU twin at 1x redone from the strokes, compared with the buffer at most ten
+    times a second (`twin:` in the log; the first four differences saved as
+    `poqhd_twin_diff_<n>.bmp`, the buffer | the redo).
+  * A frame is about 60–80 records instead of about 2000; the scene in the village takes the
+    integrated GPU's 3D engine about 17% instead of 44% (1486x836).
 * **Drawing.** At present the back buffer's list is drawn by the GPU at display resolution
   (`render_d3d11.cpp`): every picture is a texture in an atlas (`d3d11_atlas_put`: the redrawn one
   when there is one, else the original, its edge pixels repeated for the filter), the light grid a
@@ -59,15 +80,16 @@ comparison.
 * **Cover depth.** Before the colour, a cover pass (`d3d11_depth_cover`, `ps_cover`) writes each
   record's number as the depth of its pixels where nothing shows through it (keyed and opaque pictures
   at full opacity, fills). Each record is then drawn only where it is not covered by a later one (early
-  depth test): covered pixels are never shaded. Leaving a record out of the pass only draws more.
+  depth test): covered pixels are never shaded. Leaving a record out of the pass only draws more; one
+  with nothing before it where it is (the world's twin, first) is left out.
 * **Squares.** The frame is cut into 16x16 squares (`GPU_SQUARE`). A square shows the GPU's drawing
   unless a record there is one the GPU can not draw as the game did (OTHER, a picture not known, a
   light not known); there the game's own frame is shown, upscaled. The log's `gpu:` line counts them
   (`3600 of 3600 squares drawn` at 1280x720).
 * **Check (dev build).** The CPU frame is compared with a CPU redo of the records, per square
-  (`different` in the log's `gpu:` line). The first four differing frames are saved as
-  `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone). Known and kept: the place
-  name sign's inner 38x20 (the original darkens it twice through a save and restore).
+  (`different` in the log's `gpu:` line, by kind of record). The first four differing frames are
+  saved as `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone). Known and kept: the
+  place name sign's inner 38x20 (the original darkens it twice through a save and restore).
 * **Lighting.** With GPU drawing the scene is lit by the GPU from the light grid (`light_smooth=2`,
   smooth); the CPU lighting (`light_smooth` 0, 1) is for the game's own frame (`gpu_draw=0`).
 * **Text.** All of the game's text goes through Gfx3D's `CFontBuffer` (`poqhd_text.c`):

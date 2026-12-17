@@ -201,6 +201,27 @@ struct D3D11RENDERER
     BOOL frame_grid;                    /* the frame's is there (taken with its records) */
     BOOL k_ok;                          /* the light factors (cb_k) are there */
     BOOL grid_on;
+
+    /*
+     * The world's twin (poqhd.h): its strokes drawn as they come, twin_k
+     * texels a pixel of its buffer; a part moved goes through twin_copy.
+     */
+    com_ptr<ID3D11Texture2D> twin, twin_copy;
+    com_ptr<ID3D11RenderTargetView> twin_rtv;
+    com_ptr<ID3D11ShaderResourceView> twin_srv;
+    int twin_w, twin_h, twin_k;         /* its buffer's size */
+    LONG twin_seq;                      /* the strokes drawn into it */
+    BOOL twin_ok;                       /* it is its buffer's (from a START on) */
+    BOOL twin_asked;                    /* one made anew asked for (strokes came for none) */
+    heap_array<BYTE> twin_tile;         /* its squares: all drawn from the records */
+    heap_array<short> twin_low;
+    D3D11TEX twin_mask;
+    D3D11TEX twin_pixels;               /* a stroke's pixels */
+#ifdef POQHD_DEV
+    heap_array<WORD> twin_px;           /* the check: the strokes redone at the buffer's size */
+    heap_array<BYTE> twin_st;           /* per pixel as gpu_st: 1 known (| 16 blended by alpha), else not */
+    heap_array<short> twin_owner;
+#endif
 };
 
 /* made once, never destroyed (poqhd_com.h) */
@@ -824,6 +845,30 @@ BOOL d3d11_release()
     return TRUE;
 }
 
+/* drawn into: rtv, w x h, its size standing for the back buffer's (d3d11_quad, the records' view), nothing blended */
+static void d3d11_target(ID3D11RenderTargetView* rtv, int w, int h)
+{
+    D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
+
+    g_d3d11.bb_w = w;
+    g_d3d11.bb_h = h;
+    g_d3d11.ctx->OMSetRenderTargets(1, &rtv, NULL);
+    g_d3d11.ctx->RSSetViewports(1, &vp);
+    g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+}
+
+/* what quads are drawn with (d3d11_quad), opaque */
+static void d3d11_quad_state()
+{
+    g_d3d11.ctx->RSSetState(g_d3d11.raster);
+    g_d3d11.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_d3d11.ctx->IASetInputLayout(NULL);
+    g_d3d11.ctx->VSSetShader(g_d3d11.vs, NULL, 0);
+    g_d3d11.ctx->VSSetConstantBuffers(0, 1, g_d3d11.cb.addr());
+    g_d3d11.ctx->PSSetConstantBuffers(0, 1, g_d3d11.cb.addr());
+    g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+}
+
 /* the next quad's view (frame or picture pixels -> back buffer: scale, offset), for the shaders that place pixels by it */
 static void d3d11_quad_view(float kx, float ky, float vx, float vy)
 {
@@ -988,8 +1033,13 @@ typedef struct
     int W, H, tw;
     const POQHD_LIGHTMAP* grid;   /* the light grid of the records that carry their light, or NULL */
     LONG count[4];          /* squares the same, not drawn, not redone, different */
-    LONG differ_mode[8];
+    LONG differ_mode[POQHD_REC_TWIN + 2];    /* by the record's mode; the last: lit (gl) */
     LONG sample;            /* the first different pixel */
+    WORD* px;               /* the redo: its pixels, what they are (gpu_st), who drew them */
+    BYTE* st;
+    short* owner;
+    BOOL keep;              /* drawn over what is there (the twin's strokes), not over nothing */
+    BOOL twin;              /* the twin as redone is the one the records name */
 } GPUJOB;
 
 /* a scene pixel (unlit, 4) lit as the scene pass lights it */
@@ -1006,11 +1056,12 @@ static void gpu_redo_rows(void* ctx, int b, int e)
     int W = j->W;
     BOOL lit_ok = j->lit_ok;
     const POQHD_LIGHTMAP* grid = j->grid;
-    WORD* px = g_d3d11.gpu_px;
-    BYTE* st = g_d3d11.gpu_st;
-    short* owner = g_d3d11.gpu_owner;
+    WORD* px = j->px;
+    BYTE* st = j->st;
+    short* owner = j->owner;
 
-    memset(st + b * W, 0, (size_t)(e - b) * W);
+    if (!j->keep)
+        memset(st + b * W, 0, (size_t)(e - b) * W);
 
     for (int i = 0; i < l->n; i++)
     {
@@ -1023,6 +1074,34 @@ static void gpu_redo_rows(void* ctx, int b, int e)
 
         int base = r->mode & ~POQHD_REC_LIT;
         BOOL lit = (r->mode & POQHD_REC_LIT) != 0;
+
+        /* the world's twin: as its strokes redone left it (the scene's: unlit until the scene is lit) */
+        if (base == POQHD_REC_TWIN)
+        {
+            int tw = g_d3d11.twin_w, th = g_d3d11.twin_h;
+            BOOL known = j->twin && (!lit || (r->light == POQHD_LIGHT_SCENE && grid));
+
+            for (int y = y0; y < y1; y++)
+            {
+                for (int x = x0; x < x1; x++)
+                {
+                    int p = y * W + x, tx = x - r->dx, ty = y - r->dy;
+                    BYTE s = known && tx >= 0 && ty >= 0 && tx < tw && ty < th ? g_d3d11.twin_st[ty * tw + tx] : 0;
+
+                    if ((s & 15) == 1)
+                    {
+                        px[p] = g_d3d11.twin_px[ty * tw + tx];
+                        st[p] = (lit ? 4 : 1) | (s & 16);
+                    }
+                    else
+                        st[p] = 2;
+
+                    owner[p] = (short)i;
+                }
+            }
+
+            continue;
+        }
         BOOL pic = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE || base == POQHD_REC_HALF || base == POQHD_REC_LEVEL ||
             base == POQHD_REC_ALPHA;
         BOOL blended = base == POQHD_REC_HALF || base == POQHD_REC_LEVEL || base == POQHD_REC_ALPHA;
@@ -1189,17 +1268,28 @@ static void gpu_redo_rows(void* ctx, int b, int e)
     }
 }
 
-/*
- * A frame where the records were found to differ: around the first
- * difference, the frame as the game drew it and as the records redo it,
- * side by side (poqhd_diff_<n>.bmp in the game folder, the first few)
- */
-static void gpu_dump_difference(const FRAMESRC* f, const WORD* px, const BYTE* st, int W, int H, int sx, int sy)
+/* what the game drew: the frame (32 bit) or the twin's buffer (565) */
+typedef struct
 {
-    static int dumped;
+    const BYTE* bits;
+    int pitch;
+    BOOL rgb565;
+} GAMEPIX;
+
+static DWORD gpu_game_pixel(const GAMEPIX* g, int x, int y)
+{
+    return g->rgb565 ? rgb565_to_xrgb(*(const WORD*)(g->bits + y * g->pitch + x * 2)) : *(const DWORD*)(g->bits + y * g->pitch + x * 4);
+}
+
+/*
+ * Found to differ: around the first difference, what the game drew and the
+ * redo, side by side (<name>_<n>.bmp in the game folder, the first few)
+ */
+static void gpu_dump_difference(const char* name, int* dumped, const GAMEPIX* g, const WORD* px, const BYTE* st, int W, int H, int sx, int sy)
+{
     enum { DW = 160, DH = 100 };
 
-    if (dumped >= 4)
+    if (*dumped >= 4)
         return;
 
     int x0 = min(max(sx - DW / 2, 0), max(W - DW, 0)), y0 = min(max(sy - DH / 2, 0), max(H - DH, 0));
@@ -1216,7 +1306,7 @@ static void gpu_dump_difference(const FRAMESRC* f, const WORD* px, const BYTE* s
 
         for (int x = 0; x < w; x++)
         {
-            DWORD d = *(const DWORD*)(f->bits + (y0 + y) * f->pitch + (x0 + x) * 4);
+            DWORD d = gpu_game_pixel(g, x0 + x, y0 + y);
             int p = (y0 + y) * W + x0 + x;
             WORD v = px[p];
             BOOL known = (st[p] & 15) == 1;
@@ -1233,7 +1323,7 @@ static void gpu_dump_difference(const FRAMESRC* f, const WORD* px, const BYTE* s
         }
     }
 
-    _snprintf(path, sizeof(path) - 1, "%spoqhd_diff_%d.bmp", g_config.game_path, dumped++);
+    _snprintf(path, sizeof(path) - 1, "%s%s_%d.bmp", g_config.game_path, name, (*dumped)++);
     path[sizeof(path) - 1] = 0;
 
     HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -1248,7 +1338,8 @@ static void gpu_dump_difference(const FRAMESRC* f, const WORD* px, const BYTE* s
         WriteFile(file, &ih, sizeof(ih), &n, NULL);
         WriteFile(file, img, (DWORD)stride * h, &n, NULL);
         CloseHandle(file);
-        poqhd_log("gpu: difference %d saved (%d,%d-%d,%d: the frame | the records redone, magenta where not redone)\n", dumped - 1, x0, y0, x0 + w, y0 + h);
+        poqhd_log("gpu: %s_%d.bmp saved (%d,%d-%d,%d: the game's | redone, magenta where not redone)\n", name, *dumped - 1, x0, y0,
+            x0 + w, y0 + h);
     }
 }
 
@@ -1258,9 +1349,9 @@ static void gpu_compare_rows(void* ctx, int b, int e)
     const FRAMESRC* f = j->f;
     const POQHD_ART_LIST* l = j->l;
     int W = j->W, H = j->H, tw = j->tw;
-    WORD* px = g_d3d11.gpu_px;
-    BYTE* st = g_d3d11.gpu_st;
-    short* owner = g_d3d11.gpu_owner;
+    const WORD* px = j->px;
+    const BYTE* st = j->st;
+    const short* owner = j->owner;
 
     for (int ty = GPU_SQUARES(b); ty < GPU_SQUARES(e); ty++)
     {
@@ -1299,7 +1390,7 @@ static void gpu_compare_rows(void* ctx, int b, int e)
                     if (c != px[p] && !((st[p] & 16) && gpu_near(c, px[p])))
                     {
                         why = 3;
-                        InterlockedIncrement(&j->differ_mode[(st[p] & 15) == 3 ? 7 : l->r[owner[p]].mode & 7]);
+                        InterlockedIncrement(&j->differ_mode[(st[p] & 15) == 3 ? POQHD_REC_TWIN + 1 : l->r[owner[p]].mode & ~POQHD_REC_LIT]);
 
                         LONG mine = y * W + x, was;
 
@@ -1345,6 +1436,14 @@ typedef struct
 } RECVIEW;
 
 static RECVIEW g_view;
+
+/* the world's twin as the records of l name it: their strokes drawn, none since */
+static BOOL d3d11_twin_usable(const POQHD_ART_LIST* l)
+{
+    return l->twin && g_d3d11.twin_ok && g_d3d11.twin_seq == l->twin && g_d3d11.twin_srv && g_d3d11.vs_rec && g_d3d11.ps_batch;
+}
+
+static void d3d11_twin_apply(LONG seq);
 
 /* the records l of W x H pixels, shown from vx, vy at kx, ky times their size; their squares */
 static void d3d11_view_set(const POQHD_ART_LIST* l, int W, int H, BYTE* tile, short* low, ID3D11ShaderResourceView* mask,
@@ -1423,7 +1522,7 @@ static int d3d11_gpu_classify()
         POQHD_ART* a = poqhd_rec_art(r);
         BOOL pic = base == POQHD_REC_KEYED || base == POQHD_REC_OPAQUE || base == POQHD_REC_HALF || base == POQHD_REC_LEVEL ||
             base == POQHD_REC_ALPHA;
-        BOOL can = base == POQHD_REC_FILL || (base == POQHD_REC_TEXT && text) ||
+        BOOL can = base == POQHD_REC_FILL || (base == POQHD_REC_TEXT && text) || (base == POQHD_REC_TWIN && d3d11_twin_usable(l)) ||
             (pic && a && r->x0 - r->dx >= 0 && r->y0 - r->dy >= 0 && r->x1 - r->dx <= a->w && r->y1 - r->dy <= a->h &&
             (base != POQHD_REC_ALPHA || a->alpha));
 
@@ -1432,9 +1531,9 @@ static int d3d11_gpu_classify()
             can = r->light && g_d3d11.k_ok && (r->light == POQHD_LIGHT_FIXED || grid) &&
                 !(r->light != POQHD_LIGHT_SCENE && (base == POQHD_REC_LEVEL || base == POQHD_REC_ALPHA));
 
-        /* what covers whole squares: fills, opaque paints, keyed pictures where they are solid */
+        /* what covers whole squares: fills, the twin, opaque paints, keyed pictures where they are solid */
         int covers = can && !d3d11_own_outline(r, a) &&
-            (base == POQHD_REC_FILL || base == POQHD_REC_OPAQUE || (base == POQHD_REC_KEYED && !r->flip)) ? base : -1;
+            (base == POQHD_REC_FILL || base == POQHD_REC_TWIN || base == POQHD_REC_OPAQUE || (base == POQHD_REC_KEYED && !r->flip)) ? base : -1;
         const BYTE* occ = covers == POQHD_REC_KEYED ? d3d11_art_occ(r->art, a) : NULL;
 
         if (covers == POQHD_REC_KEYED && !occ)
@@ -1565,6 +1664,9 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     const POQHD_ART_LIST* l = &g_d3d11.hd_list;    /* the check */
 #endif
 
+    /* the world's twin as the frame shows it */
+    d3d11_twin_apply(g_d3d11.hd_list.twin);
+
     /* the light its lit records are drawn with, as it is now */
     g_d3d11.frame_grid = d3d11_grid_upload(0, g_d3d11.hd_list.grid) != NULL;
     d3d11_light_k();
@@ -1588,7 +1690,8 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
     WORD* px = g_d3d11.gpu_px;
     short* owner = g_d3d11.gpu_owner;
     BOOL lit_ok = f->gl && f->gl_valid && g_poqhd.light_smooth == 2;
-    GPUJOB j = { f, l, lit_ok, W, H, tw, poqhd_light_grid(l->grid), { 0 }, { 0 }, -1 };
+    GPUJOB j = { f, l, lit_ok, W, H, tw, poqhd_light_grid(l->grid), { 0 }, { 0 }, -1, px, g_d3d11.gpu_st, owner, FALSE,
+        d3d11_twin_usable(l) && g_d3d11.twin_px };
 
     core_parallel_for(H, gpu_redo_rows, &j);
     core_parallel_for(H, gpu_compare_rows, &j);
@@ -1629,9 +1732,10 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             own[1], own[2], own[3], own[4], own[0], j.grid ? "kept" : "none");
 
         poqhd_log("gpu: %d records, %d of %d squares drawn (%d%%); not drawn %d, not redone %d, different %d "
-            "(keyed %d opaque %d half %d level %d fill %d lit %d)%s\n",
-            l->n, ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ,
-            differ_mode[0], differ_mode[1], differ_mode[2], differ_mode[4], differ_mode[5], differ_mode[7],
+            "(keyed %d opaque %d half %d alpha %d level %d fill %d text %d twin %d lit %d)%s\n",
+            l->n, ok, tw * th, ok * 100 / (tw * th), undrawn, other, differ, differ_mode[POQHD_REC_KEYED], differ_mode[POQHD_REC_OPAQUE],
+            differ_mode[POQHD_REC_HALF], differ_mode[POQHD_REC_ALPHA], differ_mode[POQHD_REC_LEVEL], differ_mode[POQHD_REC_FILL],
+            differ_mode[POQHD_REC_TEXT], differ_mode[POQHD_REC_TWIN], differ_mode[POQHD_REC_TWIN + 1],
             lit_ok ? "" : ", no light records");
 
         /* the records not redone, the largest first few */
@@ -1662,7 +1766,10 @@ static void d3d11_gpu_frame(const FRAMESRC* f)
             POQHD_ART* a = poqhd_rec_art(r);
             DWORD d = *(const DWORD*)(f->bits + sample_y * f->pitch + sample_x * 4);
 
-            gpu_dump_difference(f, px, g_d3d11.gpu_st, W, H, sample_x, sample_y);
+            static int dumped;
+            GAMEPIX g = { f->bits, f->pitch, FALSE };
+
+            gpu_dump_difference("poqhd_diff", &dumped, &g, px, g_d3d11.gpu_st, W, H, sample_x, sample_y);
             poqhd_log("gpu: first difference at %d,%d: frame %06X, redone %04X by record %d (picture %08X mode %d at %d,%d)\n",
                 sample_x, sample_y, (unsigned)(d & 0xFFFFFF), px[sample_y * W + sample_x], (int)owner[sample_y * W + sample_x],
                 a ? (unsigned)a->hash : 0, r->mode, r->dx, r->dy);
@@ -2426,7 +2533,8 @@ static void d3d11_batch_put(int i, const float* rec, float fx0, float fy0, float
  * depth of its pixels, in order, so the depth left is the last such record,
  * the one everything before it is covered by; the records then drawn with
  * the depth test skip what is covered. Leaving one out only draws more (what
- * is below is drawn and painted over again). FALSE: drawn without.
+ * is below is drawn and painted over again); one with nothing before it
+ * where it is (the world's twin, first) is left out. FALSE: drawn without.
  */
 static BOOL d3d11_depth_cover()
 {
@@ -2470,6 +2578,7 @@ static BOOL d3d11_depth_cover()
     g_d3d11.cover_pass = TRUE;
 
     int n = 0;
+    RECT before = { 0, 0, 0, 0 };    /* around the records before */
 
     for (int i = 0; i < l->n; i++)
     {
@@ -2478,9 +2587,14 @@ static BOOL d3d11_depth_cover()
         int x0 = max(r->x0, 0), y0 = max(r->y0, 0), x1 = min(r->x1, g_view.W), y1 = min(r->y1, g_view.H);
         POQHD_ART* a = poqhd_rec_art(r);
         ATLAS_LOC loc = { 0 };
+        BOOL twin = base == POQHD_REC_TWIN && d3d11_twin_usable(l);
+        RECT me = { x0, y0, x1, y1 }, under;
+        BOOL over = IntersectRect(&under, &me, &before);
 
-        if (x1 <= x0 || y1 <= y0 || (base != POQHD_REC_FILL && base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE) ||
-            d3d11_own_outline(r, a) || (base != POQHD_REC_FILL && (!a || !d3d11_atlas_get(r->art, a, &loc))))
+        UnionRect(&before, &before, &me);    /* (an empty one adds nothing) */
+
+        if (!over || (base != POQHD_REC_FILL && base != POQHD_REC_KEYED && base != POQHD_REC_OPAQUE && !twin) ||
+            d3d11_own_outline(r, a) || (base != POQHD_REC_FILL && !twin && (!a || !d3d11_atlas_get(r->art, a, &loc))))
             continue;
 
         float rec[16] = { 0 };
@@ -2491,7 +2605,7 @@ static BOOL d3d11_depth_cover()
             rec[8] = loc.x; rec[9] = loc.y; rec[10] = 1; rec[11] = loc.page;
         }
 
-        rec[13] = (base == POQHD_REC_FILL ? 2 : base == POQHD_REC_OPAQUE ? 1 : 0) + (a ? r->flip * 64 : 0);
+        rec[13] = (base == POQHD_REC_FILL ? 2 : base == POQHD_REC_OPAQUE || twin ? 1 : 0) + (a ? r->flip * 64 : 0);
         rec[14] = (float)i;    /* its depth, as the records drawn after have it */
         d3d11_batch_put(i, rec, (float)x0, (float)y0, (float)x1, (float)y1, NULL, NULL, 0, 0, &n);
     }
@@ -2617,6 +2731,14 @@ static void d3d11_text_draw(int i, const POQHD_ART_REC* r, float tint, int* n)
     }
 }
 
+/* a record drawn with its pack picture's redrawn version: the world's pack not where drawn whole (ground tiles are redrawn as assembled ground), the UI's also there */
+static BOOL d3d11_rec_wants_hd(const POQHD_ART_REC* r, const POQHD_ART* a)
+{
+    int base = r->mode & ~POQHD_REC_LIT;
+
+    return a && a->pak && base != POQHD_REC_ALPHA && (base != POQHD_REC_OPAQUE || a->pak_opaque);
+}
+
 /*
  * The records of the view, at the screen's resolution, in its squares drawn
  * from them: in one draw from the atlas; a redrawn picture of its own file
@@ -2646,6 +2768,12 @@ static void d3d11_draw_records()
 
     if (text)
         g_d3d11.ctx->PSSetShaderResources(12, 1, g_d3d11.glyph_tex.srv.addr());
+
+    /* the world's twin, where the records show it */
+    BOOL twin = d3d11_twin_usable(l);
+
+    if (twin)
+        g_d3d11.ctx->PSSetShaderResources(9, 1, g_d3d11.twin_srv.addr());
 
 #ifdef POQHD_DEV
     LARGE_INTEGER c0, c1, cf;
@@ -2682,6 +2810,20 @@ static void d3d11_draw_records()
             continue;
         }
 
+        /* the world's twin, opaque */
+        if (base == POQHD_REC_TWIN)
+        {
+            if (batch && twin)
+            {
+                float rec[16] = { 0, 0, 0, 0, (float)r->dx, (float)r->dy, (float)g_d3d11.twin_w, (float)g_d3d11.twin_h,
+                    0, 0, (float)g_d3d11.twin_k, 0, 1, 1 + lit + tint + 1024, (float)i, d3d11_rec_light(r) };
+
+                d3d11_batch_put(i, rec, fx0, fy0, fx1, fy1, NULL, NULL, 0, 0, &n);
+            }
+
+            continue;
+        }
+
         /* a UI window cleared to its key colour: see-through there (it covers what was before) */
         if (g_view.layer && base == POQHD_REC_FILL && r->color == 0xF81F)
             continue;
@@ -2699,8 +2841,7 @@ static void d3d11_draw_records()
         {
             ATLAS_LOC loc = { 0 }, hl;
             float hs = 1;
-            /* the world's pack not where drawn whole (ground tiles are redrawn as assembled ground), the UI's also there */
-            BOOL want_hd = a && a->pak && base != POQHD_REC_ALPHA && (base != POQHD_REC_OPAQUE || a->pak_opaque);
+            BOOL want_hd = d3d11_rec_wants_hd(r, a);
             BOOL orig;
             int got;
 
@@ -2817,6 +2958,7 @@ static void d3d11_draw_records()
 
     ID3D11ShaderResourceView* none = NULL;
     g_d3d11.ctx->PSSetShaderResources(7, 1, &none);
+    g_d3d11.ctx->PSSetShaderResources(9, 1, &none);
     g_d3d11.ctx->PSSetShaderResources(11, 1, &none);
     g_d3d11.ctx->PSSetShaderResources(12, 1, &none);
     g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
@@ -2837,6 +2979,371 @@ static void d3d11_draw_gpu()
 
     d3d11_view_frame();
     d3d11_draw_records();
+}
+
+/*
+ * ---- the world's twin (poqhd.h) ----
+ *
+ * Its strokes drawn as they come: records as the frame's are (all its
+ * squares drawn from them, no cover depth), twin_k times the buffer's size;
+ * a part moved through twin_copy; pixels scaled up. Its scale is the redrawn
+ * pictures' (hdart_pak_scale): the screen's pixels per game pixel, rounded
+ * up, 2 to 4; when that changes it is scaled to it.
+ */
+static int d3d11_twin_scale(int w)
+{
+    float k = w ? (float)g_ddraw.render.viewport.width / w : 2.0f;
+    int s = (int)ceilf(k - 0.05f);
+
+    return s < 2 ? 2 : s > 4 ? 4 : s;
+}
+
+/* drawn into: the twin */
+static void d3d11_twin_target()
+{
+    d3d11_target(g_d3d11.twin_rtv, g_d3d11.twin_w * g_d3d11.twin_k, g_d3d11.twin_h * g_d3d11.twin_k);
+    d3d11_quad_state();
+}
+
+/* a twin of a w x h buffer, black, or the one there scaled to it (keep) */
+static BOOL d3d11_twin_make(int w, int h, BOOL keep)
+{
+    int k = d3d11_twin_scale(w), tw = GPU_SQUARES(w), th = GPU_SQUARES(h);
+    com_ptr<ID3D11Texture2D> tex, copy;
+    com_ptr<ID3D11RenderTargetView> rtv;
+    com_ptr<ID3D11ShaderResourceView> srv;
+    D3D11_TEXTURE2D_DESC desc;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = w * k;
+    desc.Height = h * k;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if (FAILED(g_d3d11.device->CreateTexture2D(&desc, NULL, tex.put())) ||
+        FAILED(g_d3d11.device->CreateRenderTargetView(tex, NULL, rtv.put())) ||
+        FAILED(g_d3d11.device->CreateShaderResourceView(tex, NULL, srv.put())))
+    {
+        poqhd_log("d3d11: the world's twin (%dx%d) could not be made\n", w * k, h * k);
+        return FALSE;
+    }
+
+    desc.BindFlags = 0;
+
+    if (FAILED(g_d3d11.device->CreateTexture2D(&desc, NULL, copy.put())) ||
+        !g_d3d11.twin_tile.alloc((size_t)tw * th) || !g_d3d11.twin_low.alloc_zero((size_t)tw * th) ||
+        !d3d11_tex_alloc(&g_d3d11.twin_mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
+    {
+        return FALSE;
+    }
+
+    memset(g_d3d11.twin_tile, 255, (size_t)tw * th);
+
+    if (!d3d11_write_rows(g_d3d11.twin_mask.tex, g_d3d11.twin_tile, tw, tw, th))
+        return FALSE;
+
+    static const float black[4] = { 0, 0, 0, 1 };
+    com_ptr<ID3D11ShaderResourceView> old = keep && g_d3d11.twin_ok ? std::move(g_d3d11.twin_srv) : com_ptr<ID3D11ShaderResourceView>();
+
+    g_d3d11.ctx->ClearRenderTargetView(rtv, black);
+    g_d3d11.twin = std::move(tex);
+    g_d3d11.twin_copy = std::move(copy);
+    g_d3d11.twin_rtv = std::move(rtv);
+    g_d3d11.twin_srv = std::move(srv);
+    g_d3d11.twin_w = w;
+    g_d3d11.twin_h = h;
+    g_d3d11.twin_k = k;
+
+    if (old)
+    {
+        d3d11_twin_target();
+        d3d11_quad(old, g_d3d11.ps_copy, g_d3d11.linear, 0, 0, (float)(w * k), (float)(h * k), 0, 0, 1, 1, NULL, NULL);
+    }
+
+#ifdef POQHD_DEV
+    if (!keep && (!g_d3d11.twin_px.alloc((size_t)w * h) || !g_d3d11.twin_st.alloc((size_t)w * h) || !g_d3d11.twin_owner.alloc((size_t)w * h)))
+        g_d3d11.twin_px.reset();
+#endif
+    poqhd_log("d3d11: the world's twin %dx%d (%dx)%s\n", w * k, h * k, k, old ? ", scaled" : "");
+    return TRUE;
+}
+
+/*
+ * The redrawn pictures a stroke's records draw, read: the stroke waits for
+ * them (they were asked for when painted), at most TWIN_WAIT_MS; one still
+ * not read is drawn as the original.
+ */
+#define TWIN_WAIT_MS 3000
+
+#ifdef POQHD_DEV
+static DWORD g_twin_waits, g_twin_wait_ms, g_twin_wait_max;    /* strokes that waited, how long in all, the longest */
+#endif
+
+/* the redrawn pictures l draws not read yet (asked for again if dropped since) */
+static int d3d11_twin_unread(const POQHD_ART_LIST* l)
+{
+    int n = 0;
+
+    for (int i = 0; i < l->n; i++)
+    {
+        const POQHD_ART_REC* r = &l->r[i];
+        POQHD_ART* a = poqhd_rec_art(r);
+
+        if (!d3d11_rec_wants_hd(r, a) || g_atlas.loc_hd[r->art].gen == g_atlas.gen)
+            continue;
+
+        if (a->state == POQHD_ART_STREAM)
+            poqhd_art_hd_want(r->art);
+
+        n += a->state == POQHD_ART_STREAM || a->state == POQHD_ART_LOADING;
+    }
+
+    return n;
+}
+
+static void d3d11_twin_wait(const POQHD_ART_LIST* l)
+{
+    DWORD start = GetTickCount(), ms = 0;
+    int unread = d3d11_twin_unread(l);
+
+    if (!unread)
+        return;
+
+    while (unread && (ms = GetTickCount() - start) <= TWIN_WAIT_MS)
+    {
+        Sleep(1);
+        unread = d3d11_twin_unread(l);
+    }
+
+    if (unread)
+        poqhd_log("d3d11: the world's twin drawn with %d pictures not read in %d ms\n", unread, TWIN_WAIT_MS);
+
+#ifdef POQHD_DEV
+    g_twin_waits++;
+    g_twin_wait_ms += ms;
+    g_twin_wait_max = max(g_twin_wait_max, ms);
+#endif
+}
+
+/* the part r of the buffer from its part r moved by -dx, -dy, both within w x h; FALSE: none */
+static BOOL d3d11_twin_move(RECT* r, int dx, int dy, int w, int h)
+{
+    r->left = max(r->left, max(dx, 0));
+    r->top = max(r->top, max(dy, 0));
+    r->right = min(r->right, min(w + dx, w));
+    r->bottom = min(r->bottom, min(h + dy, h));
+    return r->right > r->left && r->bottom > r->top;
+}
+
+static void d3d11_twin_stroke(const POQHD_TWIN_STROKE* s)
+{
+    int k = g_d3d11.twin_k;
+    RECT r = s->r;
+
+    switch (s->kind)
+    {
+    case POQHD_STROKE_RECORDS:
+        d3d11_twin_wait(s->recs);
+        d3d11_twin_target();
+        d3d11_view_set(s->recs, g_d3d11.twin_w, g_d3d11.twin_h, g_d3d11.twin_tile, g_d3d11.twin_low, g_d3d11.twin_mask.srv,
+            (float)k, (float)k, 0, 0);
+        g_view.offscreen = TRUE;
+        d3d11_draw_records();
+        break;
+
+    case POQHD_STROKE_COPY:
+        if (d3d11_twin_move(&r, s->dx, s->dy, g_d3d11.twin_w, g_d3d11.twin_h))
+        {
+            D3D11_BOX b = { (UINT)((r.left - s->dx) * k), (UINT)((r.top - s->dy) * k), 0,
+                (UINT)((r.right - s->dx) * k), (UINT)((r.bottom - s->dy) * k), 1 };
+
+            /* through a texture of its own: a copy onto itself is undefined where it overlaps */
+            g_d3d11.ctx->CopySubresourceRegion(g_d3d11.twin_copy, 0, b.left, b.top, 0, g_d3d11.twin, 0, &b);
+            g_d3d11.ctx->CopySubresourceRegion(g_d3d11.twin, 0, r.left * k, r.top * k, 0, g_d3d11.twin_copy, 0, &b);
+        }
+
+        break;
+
+    case POQHD_STROKE_PIXELS:
+    {
+        int w = r.right - r.left, h = r.bottom - r.top;
+        DWORD* bgra = d3d11_scratch((size_t)w * h);
+
+        if (!bgra || !d3d11_tex_alloc(&g_d3d11.twin_pixels, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
+            break;
+
+        for (int i = 0; i < w * h; i++)
+            bgra[i] = 0xFF000000 | rgb565_to_xrgb(s->px[i]);
+
+        d3d11_upload(&g_d3d11.twin_pixels, bgra, w * 4);
+        d3d11_twin_target();
+        d3d11_quad(g_d3d11.twin_pixels.srv, g_d3d11.ps_copy, g_d3d11.linear, (float)(r.left * k), (float)(r.top * k),
+            (float)(r.right * k), (float)(r.bottom * k), 0, 0, 1, 1, NULL, NULL);
+        break;
+    }
+    }
+}
+
+#ifdef POQHD_DEV
+/*
+ * The check (development build): the strokes redone on the CPU at the
+ * buffer's size, as the frame's check redoes records, and compared with the
+ * buffer as the game drew it (POQHD_STROKE_CHECK).
+ */
+static void d3d11_twin_compare(const POQHD_TWIN_STROKE* s)
+{
+    static DWORD last_log;
+    static int checks, differing, dumped;
+    int W = g_d3d11.twin_w, H = g_d3d11.twin_h, known = 0, differ = 0, first = -1;
+    const WORD* px = g_d3d11.twin_px;
+    const BYTE* st = g_d3d11.twin_st;
+
+    for (int p = 0; p < W * H; p++)
+    {
+        if ((st[p] & 15) != 1)
+            continue;
+
+        known++;
+
+        if (px[p] != s->px[p] && !((st[p] & 16) && gpu_near(px[p], s->px[p])))
+        {
+            differ++;
+            first = first < 0 ? p : first;
+        }
+    }
+
+    checks++;
+    differing += differ > 0;
+
+    if (differ)
+    {
+        GAMEPIX g = { (const BYTE*)s->px, W * 2, TRUE };
+
+        gpu_dump_difference("poqhd_twin_diff", &dumped, &g, px, st, W, H, first % W, first / W);
+    }
+
+    if (GetTickCount() - last_log > 5000 || (differ && differing == 1))
+    {
+        char at[64] = "";
+
+        if (first >= 0)
+            _snprintf(at, sizeof(at) - 1, " (first at %d,%d: the buffer %04X, redone %04X)", first % W, first / W, s->px[first], px[first]);
+
+        last_log = GetTickCount();
+        poqhd_log("twin: %d checks, %d unlike the buffer; now %d of %d pixels redone, %d differ%s; %lu strokes waited for pictures, "
+            "%lu ms in all, %lu at most\n", checks, differing, known, W * H, differ, at, g_twin_waits, g_twin_wait_ms, g_twin_wait_max);
+    }
+}
+
+static void d3d11_twin_redo(const POQHD_TWIN_STROKE* s)
+{
+    int W = g_d3d11.twin_w, H = g_d3d11.twin_h;
+    WORD* px = g_d3d11.twin_px;
+    BYTE* st = g_d3d11.twin_st;
+    RECT r = s->r;
+
+    if (!px)
+        return;
+
+    switch (s->kind)
+    {
+    case POQHD_STROKE_START:
+        memset(px, 0, (size_t)W * H * 2);
+        memset(st, 1, (size_t)W * H);
+        break;
+
+    case POQHD_STROKE_RECORDS:
+    {
+        GPUJOB j = { NULL, s->recs, FALSE, W, H, GPU_SQUARES(W), NULL, { 0 }, { 0 }, -1, px, st, g_d3d11.twin_owner, TRUE, FALSE };
+
+        core_parallel_for(H, gpu_redo_rows, &j);
+        break;
+    }
+
+    case POQHD_STROKE_COPY:
+        if (d3d11_twin_move(&r, s->dx, s->dy, W, H))
+        {
+            int w = r.right - r.left, h = r.bottom - r.top;
+
+            /* rows moved down: from the last */
+            for (int n = 0; n < h; n++)
+            {
+                int y = s->dy > 0 ? r.bottom - 1 - n : r.top + n;
+
+                memmove(px + (size_t)y * W + r.left, px + (size_t)(y - s->dy) * W + r.left - s->dx, (size_t)w * 2);
+                memmove(st + (size_t)y * W + r.left, st + (size_t)(y - s->dy) * W + r.left - s->dx, w);
+            }
+        }
+
+        break;
+
+    case POQHD_STROKE_PIXELS:
+        for (int y = r.top; y < r.bottom; y++)
+        {
+            memcpy(px + (size_t)y * W + r.left, s->px + (size_t)(y - r.top) * (r.right - r.left), (size_t)(r.right - r.left) * 2);
+            memset(st + (size_t)y * W + r.left, 1, r.right - r.left);
+        }
+
+        break;
+
+    case POQHD_STROKE_CHECK:
+        d3d11_twin_compare(s);
+        break;
+    }
+}
+#endif
+
+/*
+ * The twin as the strokes up to seq make it (none drawn after: the frames
+ * come in order). Strokes for a twin there is none of (the device was lost,
+ * it could not be made): one is asked for, made anew from the buffer.
+ */
+static void d3d11_twin_apply(LONG seq)
+{
+    BOOL rescale = g_d3d11.twin_ok && d3d11_twin_scale(g_d3d11.twin_w) != g_d3d11.twin_k;
+    POQHD_TWIN_STROKE* s = seq > g_d3d11.twin_seq ? poqhd_twin_take(seq) : NULL;
+
+    if (!s && !rescale)
+        return;
+
+    int bb_w = g_d3d11.bb_w, bb_h = g_d3d11.bb_h;
+
+    if (rescale)
+        g_d3d11.twin_ok = d3d11_twin_make(g_d3d11.twin_w, g_d3d11.twin_h, TRUE);    /* could not be: made anew (asked for) */
+
+    while (s)
+    {
+        POQHD_TWIN_STROKE* next = s->next;
+
+        if (s->kind == POQHD_STROKE_START)
+        {
+            g_d3d11.twin_ok = d3d11_twin_make(s->w, s->h, FALSE);
+            g_d3d11.twin_asked = !g_d3d11.twin_ok;    /* could not be made: not asked for again */
+        }
+        else if (g_d3d11.twin_ok)
+            d3d11_twin_stroke(s);
+        else if (!g_d3d11.twin_asked)
+        {
+            poqhd_twin_lost();
+            g_d3d11.twin_asked = TRUE;
+        }
+
+#ifdef POQHD_DEV
+        if (g_d3d11.twin_ok)
+            d3d11_twin_redo(s);
+#endif
+        g_d3d11.twin_seq = s->seq;
+        poqhd_twin_free(s);
+        s = next;
+    }
+
+    /* the back buffer drawn into again */
+    d3d11_target(g_d3d11.rtv, bb_w, bb_h);
+    memset(&g_view, 0, sizeof(g_view));
 }
 
 /*
@@ -3521,6 +4028,9 @@ static BYTE* d3d11_offscreen_draw(int* out_w, int* out_h)
     if (!l || !g_offscreen.pixels || W <= 0 || H <= 0 || ow <= 0 || oh <= 0 || ow > 8192 || oh > 8192 || !g_d3d11.ps_rec)
         return NULL;
 
+    /* the world's twin as its records show it (none since: the game was saving) */
+    d3d11_twin_apply(l->twin);
+
     /* its pixels, 565 -> BGRA */
     D3D11TEX pic = {};
     DWORD* bgra = d3d11_scratch((size_t)W * H);
@@ -3572,15 +4082,10 @@ static BYTE* d3d11_offscreen_draw(int* out_w, int* out_h)
 
     /* the back buffer's size stands for the target's while it is drawn */
     int bb_w = g_d3d11.bb_w, bb_h = g_d3d11.bb_h;
-    D3D11_VIEWPORT vp = { 0, 0, (float)ow, (float)oh, 0, 1 };
     static const float black[4] = { 0, 0, 0, 1 };
 
-    g_d3d11.bb_w = ow;
-    g_d3d11.bb_h = oh;
-    g_d3d11.ctx->OMSetRenderTargets(1, rtv.addr(), NULL);
+    d3d11_target(rtv, ow, oh);
     g_d3d11.ctx->ClearRenderTargetView(rtv, black);
-    g_d3d11.ctx->RSSetViewports(1, &vp);
-    g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
 
     float x0 = (float)-r->left * k, y0 = (float)-r->top * k;
 
@@ -3596,14 +4101,9 @@ static BYTE* d3d11_offscreen_draw(int* out_w, int* out_h)
         d3d11_draw_records();
 
     ID3D11ShaderResourceView* none = NULL;
-    D3D11_VIEWPORT bb_vp = { 0, 0, (float)bb_w, (float)bb_h, 0, 1 };
 
     g_d3d11.ctx->PSSetShaderResources(6, 1, &none);
-    g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
-    g_d3d11.ctx->OMSetRenderTargets(1, g_d3d11.rtv.addr(), NULL);
-    g_d3d11.ctx->RSSetViewports(1, &bb_vp);
-    g_d3d11.bb_w = bb_w;
-    g_d3d11.bb_h = bb_h;
+    d3d11_target(g_d3d11.rtv, bb_w, bb_h);
     memset(&g_view, 0, sizeof(g_view));
 
     poqhd_log("offscreen: %dx%d from %d records, %d of %d squares\n", ow, oh, l->n, drawn, tw * th);
@@ -3768,13 +4268,7 @@ DWORD WINAPI d3d11_render_main(LPVOID unused)
         g_d3d11.ctx->OMSetRenderTargets(1, g_d3d11.rtv.addr(), NULL);
         g_d3d11.ctx->ClearRenderTargetView(g_d3d11.rtv, black);
         g_d3d11.ctx->RSSetViewports(1, &vp);
-        g_d3d11.ctx->RSSetState(g_d3d11.raster);
-        g_d3d11.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        g_d3d11.ctx->IASetInputLayout(NULL);
-        g_d3d11.ctx->VSSetShader(g_d3d11.vs, NULL, 0);
-        g_d3d11.ctx->VSSetConstantBuffers(0, 1, g_d3d11.cb.addr());
-        g_d3d11.ctx->PSSetConstantBuffers(0, 1, g_d3d11.cb.addr());
-        g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+        d3d11_quad_state();
         prof_mark(1, "clear");
 
         BOOL video_frame = FALSE;
