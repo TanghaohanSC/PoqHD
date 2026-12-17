@@ -17,7 +17,7 @@
  *   where the page's layout puts them (g_layouts). The other dialogs (and a
  *   page without a layout yet) the game centres, as it centres dialogs.
  * - A page's background is replaced, when the game creates it, by the one
- *   made for the layout (PoqHD\hdart\<hash>_page.png, poqhd_hdart.c).
+ *   made for the layout (PoqHD\hdart\<hash>_page.png, src/draw/pictures.cpp).
  */
 #include <windows.h>
 #include <stdio.h>
@@ -90,8 +90,8 @@ static BOOL menus_patch_size()
 
 /*
  * A dialog of DialogInfo.ini being made: the pictures it loads are looked at
- * by poqhd_hdart.c (its background may be laid out again) even in the game,
- * where the world's pictures are not.
+ * by src/draw/pictures.cpp (its background may be laid out again) even in the
+ * game, where the world's pictures are not.
  */
 #define RVA_DIALOG_CREATE   0xFE7A0     /* cdecl (name, CDialogBox** out, parent, ?, show) */
 typedef int(__cdecl* DIALOGCREATEPROC)(const char* name, void** out, void* parent, int a, int b);

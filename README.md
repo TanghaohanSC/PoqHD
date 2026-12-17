@@ -135,22 +135,21 @@
 | --- | --- |
 | `src/poqhd.c` | 补丁入口：读取设置，在内存中修补 POQ.exe（SteamStub 加壳，代码运行时才解密）及共用的修补函数 |
 | `src/ddraw_obj.c`, `src/core.c` | DirectDraw 对象、窗口、鼠标映射、API 钩子 |
-| `src/render_d3d11.cpp`, `src/shaders.hlsl`, `tools/hlslc.c` | Direct3D 11 渲染、放大滤镜、去色带、截图；`hlslc` 在编译时把着色器编译进 DLL（着色器模型 4.0） |
-| `src/poqhd_text.c`, `src/poqhd_dwrite.cpp`, `src/poqhd_ui.c` | 矢量文字（DirectWrite）、界面图层与放大 |
-| `src/poqhd_light.c`, `src/parallel.c` | 夜间光照（SIMD，按行分给多个线程） |
-| `src/poqhd_weather.c`, `src/poqhd_glow.c` | 高清雨雪、发光特效 |
+| `src/draw/` | 绘制核心（C++23）：接管游戏绘图库 Gfx3D、光照函数和 DirectDraw 的全部绘制，变成一条操作流，全部由 GPU 执行，游戏自己不再用 CPU 画。`follow.cpp`、`light.cpp`、`text.cpp`、`ui.cpp` 跟随游戏的绘制（界面窗口、提示、鼠标分层）；`pictures.cpp` 高清重绘图；`gpu.cpp`、`gpu.hlsl` 在 GPU 上执行并显示；`check.cpp` 开发版逐块对照原版画面。设计见 `docs/architecture.md` |
+| `tools/hlslc.c` | 编译时把着色器编译进 DLL（着色器模型 4.0） |
+| `src/poqhd_dwrite.cpp` | 矢量文字（DirectWrite） |
+| `src/poqhd_weather.c` | 高清雨雪 |
 | `src/poqhd_video.c`, `src/poqhd_mfplay.c` | 视频（Media Foundation 播放 MP4） |
 | `src/poqhd_audio.c` | 音乐流式播放与循环 |
 | `src/poqhd_fix.c`, `src/poqhd_pacing.c` | 原版问题修复、帧同步 |
 | `src/poqhd_data.c` | 原版数据表错误的修正（读取时改正副本） |
 | `src/poqhd_laa.c`, `src/poqhd_memlog.c` | 4 GB 内存、内存日志 |
 | `src/poqhd_locale.c`, `src/poqhd_settings.c`, `src/poqhd_fps.c` | 非中文系统的 GBK 文字、游戏设置面板里的补丁设置、帧率显示 |
-| `src/poqhd_hdart.c` | 高清重绘图：按图片内容识别、读取重绘图包、记录每块画布上画了什么，由 `render_d3d11.cpp` 用 GPU 重画；长时间不用的图片自动释放 |
 | `src/poqhd_menus.c` | 16:9 菜单：页面和面板的重新排版（DialogInfo.ini 的副本） |
-| `src/poqhd_thumb.c` | 存档缩略图：取画面正中，并由 GPU 重画高清图存在存档旁 |
+| `src/poqhd_thumb.c` | 存档缩略图：取画面正中，并从 GPU 读回高清图存在存档旁 |
 | `src/lodepng.c` | PNG 读写（LodePNG） |
-| `src/poqhd_dev.c`, `src/poqhd_hang.c` | 仅开发版（`build.ps1 -Dev`，不发布）：图片导出、逐帧绘制记录、绘制调用统计、卡死时各线程的调用栈 |
-| `docs/renderer.md` | 渲染器的工作方式（英文） |
+| `src/poqhd_dev.c`, `src/poqhd_hang.c` | 仅开发版（`build.ps1 -Dev`，不发布）：图片导出、卡死时各线程的调用栈；开发版还照常运行游戏自己的 CPU 绘制，作为对照检查的基准 |
+| `docs/architecture.md`, `docs/audio.md` | 绘制核心、声音接管的设计（英文） |
 | `hdart/` | 生成重绘图和高清视频的脚本（`upscale.py` 菜单放大、`world_upscale.py` 游戏图片批量放大、`world_pak.py` 打包、`relayout.py` 拼成 16:9 页面、`settings_panel.py` 加高游戏设置面板、`video_encode.py` 视频编码、`common.py` 共用部分）。Real-ESRGAN、FLUX.1 Fill 和 ffmpeg 不在仓库里；工作文件夹和工具文件夹默认在仓库旁边的 `hdart`、`tools`（环境变量 `POQHD_WORK`、`POQHD_TOOLS`） |
 
 ### 编译
