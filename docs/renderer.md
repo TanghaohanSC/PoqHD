@@ -1,12 +1,14 @@
-# GPU renderer: design notes
+# GPU renderer
 
-Goal: the whole picture (menus, UI, world) drawn by the GPU at display resolution in 32-bit colour,
-with redrawn high resolution art, while the game logic stays untouched.
+The whole picture (menus, UI, world) is drawn by the GPU at the display's resolution in 32-bit colour,
+with redrawn high resolution art, while the game logic stays untouched. Direct3D 11 on Windows 10 and
+later, feature level 10_0 or above; the shaders are shader model 4.0.
 
 ## How a game frame is built (frame trace, build 8087562, 1280x720, night village)
 
-Measured with the development build (`build.ps1 -Dev`, file `trace` in the game folder, see
-`src/poqhd_dev.c`). Surfaces are named by the trace (`dds#n`), pictures by the hash the patch uses.
+Measured with the development build (`build.ps1 -Dev`; a file `trace` in the game folder holding the
+number of frames, see `src/poqhd_dev.c`). Surfaces are named by the trace (`dds#n`), pictures by the
+hash the patch uses.
 
 | Step | Operation | Destination | Per frame |
 | --- | --- | --- | --- |
@@ -18,45 +20,51 @@ Measured with the development build (`build.ps1 -Dev`, file `trace` in the game 
 | 6 | cursor: save-under (`CDD::Paint`) and cursor picture | back buffer | 2 |
 | 7 | present (`Blt` to the primary) | | 1 |
 
-Paint modes seen in play so far (count over a 400-frame load): plain RTBMP copy (flags 0/1), 50%
-translucency (0x80), per-pixel alpha (0x100), plain SBMP copy, the five lighting painters, Clear.
-The full mode list of Gfx3D is in `analysis/gfx3d_primitives.md`; the rest (grey, tint, pixel shade,
-stretch, rotate, mirrored) still has to be found in play.
+A whole frame is about 30–150 operations once the map is built, so the GPU redraws all of it every
+frame.
 
-A whole frame is about 30–150 operations once the map is built, so the GPU can redraw all of it
-every frame.
+## How it works
 
-## Design
+GPU drawing is on by default (`gpu_draw=1`); `gpu_draw=0` shows the game's own frame, upscaled, for
+comparison.
 
-1. **Record.** Every drawing operation (the Gfx3D paint entry points, the lighting painters in
-   `poqhd_light.c`, Clear, DirectDraw Blt) appends a command to its destination's list: picture,
-   position, clip, mode, light parameters. Offscreen buffers keep their own lists; painting one buffer
-   onto another carries the commands, moved (as `poqhd_hdart.c` does now).
-2. **Draw.** At present the back buffer's list is drawn by the GPU at display resolution: every
-   picture is a texture (the redrawn one when there is one, else the original), lighting from the
-   light grid as a texture, 32-bit/float blending.
-3. **Check.** While a kind of drawing is new, the CPU frame is still drawn, and the GPU result is
-   compared with it (downscaled) per tile. Tiles that do not match show the CPU frame (upscaled), and
-   the mismatch is logged. Nothing can look broken, and every gap is found.
-4. **Switch off the CPU.** When a kind of drawing has matched everywhere, its CPU drawing is skipped.
-   The pixels the game reads back (`GetPixel`, screenshots, save thumbnails, 50% blends onto what is
-   below, buffers used as pictures) are served first; their list is in
-   `analysis/poq_pixel_access.md`.
-
-Order: menus (replaces the present hdart overlay) → UI → world (ground, objects, characters,
-lighting) → effects.
-
-## As built
-
-GPU drawing is on by default (`gpu_draw=1`); `gpu_draw=0` shows the game's own frame, upscaled, as a
-fallback and a reference.
-
-* **Records.** Each buffer has its list of records (`poqhd_hdart.c`). Copying a buffer onto another
-  carries its records (`hdart_list_carry`). A keyed copy (DirectDraw colour key, CDD paint with a key,
+* **Records.** Every drawing operation (the Gfx3D paint entry points, the lighting painters in
+  `poqhd_light.c`, Clear, DirectDraw Blt, the game's text) appends a record to its destination's list
+  (`poqhd_hdart.c`): picture, position, clip, mode, light. The modes are those the game uses in play:
+  colour key, opaque, 50% (0x80), per-pixel alpha (0x100), levels, fills, mirrored (`InversePaint`),
+  the five lighting painters, text. A way of drawing not followed (a stretched or rotated paint, a
+  buffer of unknown content) is recorded as OTHER: the game's own pixels are shown there.
+* **Carrying.** Offscreen buffers keep their own lists; copying a buffer onto another carries its
+  records, moved (`hdart_list_carry`). A keyed copy (DirectDraw colour key, CDD paint with a key,
   DBUF, the lit carries) lets through what lies under the copy's key colour. Its key-coloured fills
   therefore cut holes through the records below them, cut by the pixel: a mask of what is left,
   merged row by row into rectangles (`hdart_carry_holed`, at most 256). Beyond that, the area becomes
   one picture of what is there.
+* **Keeping lists short.** A record drawn over without anything showing through takes the records it
+  hides out of the list, or cuts one it hides on one side back to the rest (`hdart_list_cover`). The
+  map scrolls by copying its buffer onto itself (`poqhd_hdart_blt`, dst = src: the records are copied
+  first) and painting the strip newly in view; a tile painted again in pieces takes in the older piece
+  it makes one rectangle with (`hdart_list_join`); what the copy left at the edge is pruned. A full list
+  is pruned as well: the records nothing of which is seen any more go (`hdart_list_prune`). A list that
+  still overflows has lost records: it draws none (see Squares).
+* **Drawing.** At present the back buffer's list is drawn by the GPU at display resolution
+  (`render_d3d11.cpp`): every picture is a texture in an atlas (`d3d11_atlas_put`: the redrawn one
+  when there is one, else the original, its edge pixels repeated for the filter), the light grid a
+  texture, blending in 32 bits. All records of a frame go in a few batched draws (`ps_batch`).
+* **Cover depth.** Before the colour, a cover pass (`d3d11_depth_cover`, `ps_cover`) writes each
+  record's number as the depth of its pixels where nothing shows through it (keyed and opaque pictures
+  at full opacity, fills). Each record is then drawn only where it is not covered by a later one (early
+  depth test): covered pixels are never shaded. Leaving a record out of the pass only draws more.
+* **Squares.** The frame is cut into 16x16 squares (`GPU_SQUARE`). A square shows the GPU's drawing
+  unless a record there is one the GPU can not draw as the game did (OTHER, a picture not known, a
+  light not known); there the game's own frame is shown, upscaled. A list that lost records draws
+  none: all of it is the game's frame. The log's `gpu:` line counts them (`3600 of 3600 squares drawn` at 1280x720).
+* **Check (dev build).** The CPU frame is compared with a CPU redo of the records, per square
+  (`different` in the log's `gpu:` line). The first four differing frames are saved as
+  `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone). Known and kept: the place
+  name sign's inner 38x20 (the original darkens it twice through a save and restore).
+* **Lighting.** With GPU drawing the scene is lit by the GPU from the light grid (`light_smooth=2`,
+  smooth); the CPU lighting (`light_smooth` 0, 1) is for the game's own frame (`gpu_draw=0`).
 * **Text.** All of the game's text goes through Gfx3D's `CFontBuffer` (`poqhd_text.c`):
   * `Paint` (a character) is followed as part of the line being drawn. Each line becomes one text
     record in the buffer it is drawn into (`POQHD_REC_TEXT`, its characters in the list's pool).
@@ -70,15 +78,11 @@ fallback and a reference.
     and descent (half-leading).
   * `hdtext=0` (it switches at once) leaves the game's bitmap font, drawn as the pictures it is. There
     is no other text path.
-* **Check (dev build).** The CPU frame is compared with a CPU redo of the records. The first four
-  differing frames are saved as `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone).
-  Known and kept: the place name sign's inner 38x20 (the original darkens it twice through a save and
-  restore).
 * **Save thumbnails.** The game paints the world into the view buffer, shrinks it to 132x100 and
   saves that beside the save (`.scn`). `poqhd_thumb.c` takes the middle of the view at 132:100
   instead of squashing all of it, and gives the view buffer's records, taken over, to
   `d3d11_records_capture`: the render thread draws them once more into a render target of their own
-  (2x, no depth cover), reads it back, and a worker writes `<save>.scn.<hash>.png` (132k x 100k).
+  (2x, no cover depth), reads it back, and a worker writes `<save>.scn.<hash>.png` (132k x 100k).
   The PNG is registered for the hash of the `.scn` picture, so the save dialogs, which read the
   `.scn` back, show it as any redrawn picture. Saving anew deletes the old PNGs; opening a `.scn`
   registers the PNGs beside it.
@@ -97,7 +101,8 @@ fallback and a reference.
 * All pictures: `Res\*.Lib` ("Lib 1.01": +0x10 count, +0x100 (offset, size) per entry; picture entries
   start with `xbm\0`, +0x14 width, +0x18 height; other entries are animation tables pointing at
   picture entries). The development build exports them with the game's own decoder.
-* Redrawn with Real-ESRGAN; scripts in `hdart/`. Menu pages and their pieces are 4x
+* Redrawn with Real-ESRGAN; scripts in `hdart/` (Real-ESRGAN, FLUX.1 Fill and ffmpeg themselves are
+  not in the repository). Menu pages and their pieces are 4x
   (`<hash>.png` files); the rest is 2x, in packs read by `poqhd_hdart.c` (`g_paks`):
   * `world.pak`: ground and objects; ground tiles upscaled as assembled ground.
   * `ui.pak`: in-game UI. Its pictures may stand for a picture drawn whole (OPAQUE), the
@@ -105,7 +110,8 @@ fallback and a reference.
   * `world_upscale.py --src DIR --dst DIR --scale N` upscales (resumable),
     `world_pak.py --src DIR --up DIR out.pak` packs.
   * `sprite.pak`: animation frames (`xbmgroup` entries: characters, monsters, effects; about
-    400,000), exported to `hdart/sprites/<Lib>` by the development build's Lib walk. A character
+    400,000), exported by the development build's Lib walk (`hdart_lib\libs.txt` in the game folder)
+    to `hdart_lib\<Lib>_g`, moved by hand into the work folder's `sprites\<Lib>`. A character
     is painted as a dozen parts, each through the light functions (`poqhd_light.c`), and each
     found by its pixels as the world's pictures are.
   * The world's and the UI's are drawn within the original's outline, texel by texel (they meet
@@ -114,7 +120,7 @@ fallback and a reference.
     for every record: a position interpolated across each record's quad differs by a rounding
     from record to record, and where a pixel's centre fell on a frame pixel's edge (1486×836:
     frame rows 90, 270, 450, 630) two ground tiles could each leave the pixel to the other. The
-    sprites stand alone: they keep the redrawn outline (its
+    sprites stand alone: they keep the redrawn outline (`d3d11_own_outline`: its
     alpha, filtered: kind 512 in `ps_batch`), solid where the original is solid with all eight
     around (`d3d11_art_inside`), the only blocks counted solid; they write no cover depth (their
     edge is seen through where the original's pixel is not).
@@ -150,4 +156,3 @@ fallback and a reference.
   The game's 分辨率 chooser (pictures of 800x600 / 1024x768 / 1280x1024) becomes a text value for
   PoqHD's sizes. `hdart/settings_panel.py` makes the taller panel picture from the 4x upscale.
   There is no separate overlay (the F11 menu is gone).
-* Ground tiles must stay seamless: they are upscaled as assembled ground, not one by one.

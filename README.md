@@ -11,7 +11,7 @@
 
 | 项目 | 原版 | PoqHD |
 | --- | --- | --- |
-| 分辨率 | 独占全屏，把显示器切换到游戏分辨率；只能用显卡驱动为当前显示器列出的分辨率（16:9 屏上没有 1920×1200） | 默认游戏内 1920×1080（16:10 屏 1920×1200），放大到显示器原生分辨率；所有屏幕视野一致，文字、光照、雨雪、界面仍按屏幕原生分辨率绘制。更大的游戏内分辨率可在 ddraw.ini 里手动填写（宽度最大 3200），也可选 16:9 / 16:10 和 720 到 1200 的高度；无边框全屏，不切换显示模式 |
+| 分辨率 | 独占全屏，把显示器切换到游戏分辨率；只能用显卡驱动为当前显示器列出的分辨率（16:9 屏上没有 1920×1200） | 默认游戏内 1920×1080（16:10 屏 1920×1200；更宽的屏幕同样 1080 高，按屏幕比例加宽），放大到显示器原生分辨率，同比例的屏幕视野一致；文字、光照、雨雪、界面仍按屏幕原生分辨率绘制。更大的游戏内分辨率可在 ddraw.ini 里手动填写（宽度最大 3200），也可选 16:9 / 16:10 和 720 到 1200 的高度；无边框全屏，不切换显示模式 |
 | 窗口模式 | 固定大小的小窗口 | Alt+Enter 或游戏设置里的“显示方式”在无边框全屏和窗口之间切换；窗口可拖动边缘调整大小、最大化，画面按比例缩放，记住位置和大小；鼠标不锁在窗口内 |
 | 色深 | 随显卡驱动列出的显示模式，可能是 16 位或 32 位 | 固定 32 位，光照在 GPU 上以全精度完成 |
 | 渲染 | DirectDraw（Windows 10/11 上靠兼容层模拟，常见卡顿、花屏、颜色错误） | 自己实现的 DirectDraw，画面交给 Direct3D 11 显示 |
@@ -109,7 +109,7 @@
 | `gbk_text` | 1 | 非中文系统文字：1 需要时、0 关闭、2 总是 |
 | `memory_4gb` | 1 | 4 GB 内存，0 不改动 POQ.exe |
 
-耳机 3D 音效在游戏设置里开关（写入 `alsoft.ini`）。
+耳机 3D 音效在游戏设置里开关（写入 `alsoft.ini`，下次启动游戏生效）。
 
 ## 下载与安装
 
@@ -118,7 +118,7 @@
    Steam 里右键秦殇 → 管理 → 浏览本地文件，可以打开游戏目录。
 3. 启动游戏。补丁设置在“功能设定 → 游戏设置”里。
 
-系统要求：Windows 10 / 11、支持 Direct3D 11 的显卡、32 位 Visual C++ 2015-2022 运行库
+系统要求：Windows 10 / 11（Direct3D 11 为系统自带）、Direct3D 10 级别以上的显卡（功能级别 10_0，近十多年的独立显卡和核芯显卡都满足）、32 位 Visual C++ 2015-2022 运行库
 （提示缺少 MSVCP140_ATOMIC_WAIT.dll 时安装 [vc_redist.x86.exe](https://aka.ms/vs/17/release/vc_redist.x86.exe)）。
 
 功能列表、设置说明、卸载方法和常见问题见压缩包里的 `PoqHD说明.txt`。
@@ -133,10 +133,11 @@
 
 | 文件 | 内容 |
 | --- | --- |
+| `src/poqhd.c` | 补丁入口：读取设置，在内存中修补 POQ.exe（SteamStub 加壳，代码运行时才解密）及共用的修补函数 |
 | `src/ddraw_obj.c`, `src/core.c` | DirectDraw 对象、窗口、鼠标映射、API 钩子 |
-| `src/render_d3d11.cpp`, `src/shaders.hlsl` | Direct3D 11 渲染、放大滤镜、去色带、截图 |
-| `src/poqhd_text.c`, `src/poqhd_ui.c` | 矢量文字、界面图层与放大 |
-| `src/poqhd_light.c` | 夜间光照（SIMD，多线程） |
+| `src/render_d3d11.cpp`, `src/shaders.hlsl`, `tools/hlslc.c` | Direct3D 11 渲染、放大滤镜、去色带、截图；`hlslc` 在编译时把着色器编译进 DLL（着色器模型 4.0） |
+| `src/poqhd_text.c`, `src/poqhd_dwrite.cpp`, `src/poqhd_ui.c` | 矢量文字（DirectWrite）、界面图层与放大 |
+| `src/poqhd_light.c`, `src/parallel.c` | 夜间光照（SIMD，按行分给多个线程） |
 | `src/poqhd_weather.c`, `src/poqhd_glow.c` | 高清雨雪、发光特效 |
 | `src/poqhd_video.c`, `src/poqhd_mfplay.c` | 视频（Media Foundation 播放 MP4） |
 | `src/poqhd_audio.c` | 音乐流式播放与循环 |
@@ -146,20 +147,22 @@
 | `src/poqhd_locale.c`, `src/poqhd_settings.c`, `src/poqhd_fps.c` | 非中文系统的 GBK 文字、游戏设置面板里的补丁设置、帧率显示 |
 | `src/poqhd_hdart.c` | 高清重绘图：按图片内容识别、读取重绘图包、记录每块画布上画了什么，由 `render_d3d11.cpp` 用 GPU 重画；长时间不用的图片自动释放 |
 | `src/poqhd_menus.c` | 16:9 菜单：页面和面板的重新排版（DialogInfo.ini 的副本） |
-| `src/poqhd_hang.c` | 卡死时记录各线程的调用栈 |
 | `src/poqhd_thumb.c` | 存档缩略图：取画面正中，并由 GPU 重画高清图存在存档旁 |
-| `hdart/` | 生成重绘图的脚本（`upscale.py` 菜单放大、`world_upscale.py` 游戏图片批量放大、`world_pak.py` 打包、`relayout.py` 拼成 16:9 页面、`settings_panel.py` 加高游戏设置面板） |
+| `src/lodepng.c` | PNG 读写（LodePNG） |
+| `src/poqhd_dev.c`, `src/poqhd_hang.c` | 仅开发版（`build.ps1 -Dev`，不发布）：图片导出、逐帧绘制记录、绘制调用统计、卡死时各线程的调用栈 |
+| `docs/renderer.md` | 渲染器的工作方式（英文） |
+| `hdart/` | 生成重绘图和高清视频的脚本（`upscale.py` 菜单放大、`world_upscale.py` 游戏图片批量放大、`world_pak.py` 打包、`relayout.py` 拼成 16:9 页面、`settings_panel.py` 加高游戏设置面板、`video_encode.py` 视频编码、`common.py` 共用部分）。Real-ESRGAN、FLUX.1 Fill 和 ffmpeg 不在仓库里；工作文件夹和工具文件夹默认在仓库旁边的 `hdart`、`tools`（环境变量 `POQHD_WORK`、`POQHD_TOOLS`） |
 
 ### 编译
 
 需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)（ucrt x86_64 主机版），把它的 `bin` 目录加入 PATH，
-或解压到仓库上一级的 `toolchain` 文件夹，然后运行：
+或解压到仓库上一级的 `toolchain` 文件夹，然后在 PowerShell 7.2 以上运行：
 
 ```powershell
 .\build.ps1
 ```
 
-生成的 `ddraw.dll` 是 32 位，放到游戏目录即可。
+生成的 `ddraw.dll` 是 32 位，放到游戏目录即可。`.\build.ps1 -Dev` 生成开发版 `ddraw-dev.dll`。
 
 ## 许可证
 
