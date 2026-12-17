@@ -13,6 +13,10 @@
  *  - StretchPaint (minimap, enlarged monsters, scaled effects): nearest
  *    neighbour; now an area average when shrinking and bilinear when
  *    enlarging, with soft colour key edges.
+ *  - camera pans: the step is truncated every tick (uneven diagonals); the
+ *    remainder is carried.
+ *  - multiplayer: the activation check (a closed service) answers no at
+ *    once; its unused 206 MB animation is not kept mapped.
  */
 #include <windows.h>
 #include <commctrl.h>
@@ -44,8 +48,6 @@ typedef int(__fastcall* STRETCHPROC)(BYTE* self, void* edx, BYTE* dst, int x, in
     int flags, int sw, int sh, GRECT4* clip);
 typedef long(__cdecl* SNDPLAYEXPROC)(DWORD id, int a, DWORD vol, int pan, int mode, int b, int c);
 typedef long(__cdecl* SNDADJUSTPROC)(DWORD id, DWORD vol, int pan, DWORD flags, int a, int b);
-typedef BYTE* (__fastcall* PREPAREPROC)(BYTE* self, void* edx, void* rect);
-typedef void(__fastcall* UNPREPAREPROC)(BYTE* self);
 
 static BYTE* g_base;
 static WEATHERPROC g_weather_orig;
@@ -53,59 +55,6 @@ static FADEPROC g_fade_orig;
 static STRETCHPROC g_stretch_orig;
 static SNDPLAYEXPROC g_play_orig;
 static SNDADJUSTPROC g_adjust_orig;
-
-static void* fix_thunk(BYTE* module, DWORD thunk_rva, DWORD target_rva, void* hook)
-{
-    BYTE* t = module + thunk_rva;
-
-    if (t[0] != 0xE9 || (target_rva && t + 5 + *(int*)(t + 1) != module + target_rva))
-        return NULL;
-
-    void* target = t + 5 + *(int*)(t + 1);
-    DWORD old_protect;
-
-    VirtualProtect(t + 1, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(int*)(t + 1) = (int)((BYTE*)hook - (t + 5));
-    VirtualProtect(t + 1, 4, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), t, 5);
-    return target;
-}
-
-static void* fix_import(BYTE* module, void* fn, void* hook)
-{
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(module + ((IMAGE_DOS_HEADER*)module)->e_lfanew);
-    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-
-    if (!fn || !dir->VirtualAddress)
-        return NULL;
-
-    for (IMAGE_IMPORT_DESCRIPTOR* d = (void*)(module + dir->VirtualAddress); d->Name; d++)
-    {
-        for (void** slot = (void**)(module + d->FirstThunk); *slot; slot++)
-        {
-            if (*slot == fn)
-            {
-                DWORD old_protect;
-                VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
-                *slot = hook;
-                VirtualProtect(slot, 4, old_protect, &old_protect);
-                return fn;
-            }
-        }
-    }
-
-    return NULL;
-}
-
-static BYTE* dbuf_prepare(BYTE* d)
-{
-    return ((PREPAREPROC)(*(void***)d)[0x44 / 4])(d, NULL, NULL);
-}
-
-static void dbuf_unprepare(BYTE* d)
-{
-    ((UNPREPAREPROC)(*(void***)d)[0x48 / 4])(d);
-}
 
 /* -------------------------------------------------------------------------
  * weather
@@ -202,14 +151,6 @@ static long __cdecl fix_snd_adjust(DWORD id, DWORD vol, int pan, DWORD flags, in
  * counter's position in between.
  */
 
-static const BYTE BAYER4[4][4] =
-{
-    {   8, 136,  40, 168 },
-    { 200,  72, 232, 104 },
-    {  56, 184,  24, 152 },
-    { 248, 120, 216,  88 },
-};
-
 static int __fastcall fix_fade(BYTE* self, void* edx, BYTE* dst)
 {
     int mode = *(int*)(self + 0x14);
@@ -218,14 +159,14 @@ static int __fastcall fix_fade(BYTE* self, void* edx, BYTE* dst)
     int part = counter % 3;
 
     /* nothing to mix: before/after the fade, at a whole level, or the next one would be off the end */
-    if (mode < 1 || mode > 3 || part == 0 || counter < 0 || counter + 3 > 23 || !dst || dst[0x40] != 16)
+    if (mode < 1 || mode > 3 || part == 0 || counter < 0 || counter + 3 > 23 || !dst || dst[DBUF_BPP] != 16)
         return g_fade_orig(self, edx, dst);
 
     int ret = g_fade_orig(self, edx, dst);
 
-    BYTE* px = dbuf_prepare(dst);
-    int pitch = *(int*)(dst + 0x5C);
-    int w = *(int*)(dst + 0x0C), h = *(int*)(dst + 0x10);
+    BYTE* px = poqhd_dbuf_lock(dst);
+    int pitch = *(int*)(dst + DBUF_PITCH);
+    int w = *(int*)(dst + DBUF_W), h = *(int*)(dst + DBUF_H);
     WORD* first = px ? malloc((size_t)w * h * 2) : NULL;
 
     if (first)
@@ -233,7 +174,7 @@ static int __fastcall fix_fade(BYTE* self, void* edx, BYTE* dst)
             memcpy(first + (size_t)y * w, px + y * pitch, (size_t)w * 2);
 
     if (px)
-        dbuf_unprepare(dst);
+        poqhd_dbuf_unlock(dst);
 
     if (!first)
         return ret;
@@ -244,7 +185,7 @@ static int __fastcall fix_fade(BYTE* self, void* edx, BYTE* dst)
     g_fade_orig(self, edx, dst);
     *(int*)(self + 0x08) = counter;
 
-    px = dbuf_prepare(dst);
+    px = poqhd_dbuf_lock(dst);
 
     if (px)
     {
@@ -255,13 +196,13 @@ static int __fastcall fix_fade(BYTE* self, void* edx, BYTE* dst)
         {
             WORD* d = (WORD*)(px + y * pitch);
             const WORD* a = first + (size_t)y * w;
-            const BYTE* bayer = BAYER4[y & 3];
+            const BYTE* bayer = g_poqhd_bayer[y & 3];
 
             for (int x = 0; x < w; x++)
                 d[x] = t > bayer[x & 3] ? d[x] : a[x];
         }
 
-        dbuf_unprepare(dst);
+        poqhd_dbuf_unlock(dst);
     }
 
     free(first);
@@ -282,20 +223,20 @@ static inline void unpack565(WORD c, int* r, int* g, int* b)
 static int __fastcall fix_stretch(BYTE* self, void* edx, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
     int flags, int sw, int sh, GRECT4* clip)
 {
-    if (!g_poqhd.filter_stretch || !self || !dst || self[0x40] != 16 || dst[0x40] != 16 || (flags != 0 && flags != 1) ||
+    if (!self || !dst || self[DBUF_BPP] != 16 || dst[DBUF_BPP] != 16 || (flags != 0 && flags != 1) ||
         dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || (dw == sw && dh == sh))
     {
         return g_stretch_orig(self, edx, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
     }
 
-    int src_w = *(int*)(self + 0x0C), src_h = *(int*)(self + 0x10);
+    int src_w = *(int*)(self + DBUF_W), src_h = *(int*)(self + DBUF_H);
 
     if (sx < 0 || sy < 0 || sx + sw > src_w || sy + sh > src_h)
         return g_stretch_orig(self, edx, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
 
     /* destination area: the rectangle within the buffer and the clip */
     int x0 = max(x, 0), y0 = max(y, 0);
-    int x1 = min(x + dw, *(int*)(dst + 0x0C)), y1 = min(y + dh, *(int*)(dst + 0x10));
+    int x1 = min(x + dw, *(int*)(dst + DBUF_W)), y1 = min(y + dh, *(int*)(dst + DBUF_H));
 
     if (clip)
     {
@@ -311,15 +252,15 @@ static int __fastcall fix_stretch(BYTE* self, void* edx, BYTE* dst, int x, int y
     BOOL keyed = flags == 0;
     WORD key = (WORD)*(int*)(self + 0x20);
 
-    BYTE* sp = dbuf_prepare(self);
-    int spitch = *(int*)(self + 0x5C);
-    BYTE* dp = sp ? dbuf_prepare(dst) : NULL;
-    int dpitch = *(int*)(dst + 0x5C);
+    BYTE* sp = poqhd_dbuf_lock(self);
+    int spitch = *(int*)(self + DBUF_PITCH);
+    BYTE* dp = sp ? poqhd_dbuf_lock(dst) : NULL;
+    int dpitch = *(int*)(dst + DBUF_PITCH);
 
     if (!sp || !dp)
     {
         if (sp)
-            dbuf_unprepare(self);
+            poqhd_dbuf_unlock(self);
 
         return g_stretch_orig(self, edx, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
     }
@@ -428,8 +369,8 @@ static int __fastcall fix_stretch(BYTE* self, void* edx, BYTE* dst, int x, int y
         }
     }
 
-    dbuf_unprepare(dst);
-    dbuf_unprepare(self);
+    poqhd_dbuf_unlock(dst);
+    poqhd_dbuf_unlock(self);
     return 1;
 }
 
@@ -483,36 +424,40 @@ static void fix_camera_init()
 
     g_move_for_angle = (MOVEFORANGLEPROC)fn;
 
-    DWORD old_protect;
-    VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old_protect);
-    at[0] = 0xE8;
-    *(int*)(at + 1) = (int)((BYTE*)fix_camera_move - (at + 5));
-    at[5] = 0x90;
-    VirtualProtect(at, 6, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), at, 6);
+    /* call dword ptr [import] -> call fix_camera_move; nop */
+    BYTE call[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
+
+    *(int*)(call + 1) = (int)((BYTE*)fix_camera_move - (at + 5));
+    poqhd_patch(at, call, 6);
 }
 
 /* -------------------------------------------------------------------------
- * multiplayer dialog animation
+ * multiplayer
  *
- * UIWndEx_CreateDlg (called at start up) opens Res\MutliPlayer\cdk_moive.avi
- * in an animation control, which maps the whole 206 MB file for the rest of
- * the session although the dialog is only shown from the multiplayer menu.
- * That is a tenth of the 2 GB address space the game has. The file is now
- * closed right after the dialog is made and open only while it is shown.
- * The game shows it only when the multiplayer check says yes, which PoqHD's
- * answer (poqhd.c) never does: it is opened again only if that patch is not
- * made (another POQ.exe).
+ * The multiplayer button asks the publisher's server whether multiplayer is
+ * activated for this machine (UIWndEx.dll ordinal 7: an HTTP request with the
+ * machine's MAC address, made on the window's thread). The multiplayer
+ * service is closed: the answer was always "no", after many seconds in which
+ * the window stopped answering. It is now "no" at once, and nothing is sent;
+ * the game shows its own "not open yet" message as before.
+ *
+ * UIWndEx_CreateDlg (ordinal 1, called at start up) opens
+ * Res\MutliPlayer\cdk_moive.avi in an animation control of the multiplayer
+ * dialog, which maps the whole 206 MB file for the rest of the session, in
+ * the game's 32 bit address space. The dialog is shown only when
+ * the check says yes, which it no longer does: the file is closed right after
+ * the dialog is made.
  */
 
-#define MP_ANIM_FILE ".\\Res\\MutliPlayer\\cdk_moive.avi"
-
 typedef BYTE(__cdecl* MPCREATEPROC)(HWND main);
-typedef void(__cdecl* MPSHOWPROC)(BYTE show);
 
 static MPCREATEPROC g_mp_create_orig;
-static MPSHOWPROC g_mp_show_orig;
-static HWND g_mp_anim;
+
+static char __cdecl fix_mp_check()
+{
+    poqhd_log("multiplayer: closed (the publisher's service is gone), not asked\n");
+    return 0;
+}
 
 static BOOL CALLBACK fix_mp_find_child(HWND hwnd, LPARAM lp)
 {
@@ -536,41 +481,26 @@ static BOOL CALLBACK fix_mp_find(HWND hwnd, LPARAM lp)
 static BYTE __cdecl fix_mp_create(HWND main)
 {
     BYTE ok = g_mp_create_orig(main);
+    HWND anim = NULL;
 
-    g_mp_anim = NULL;
-    EnumThreadWindows(GetCurrentThreadId(), fix_mp_find, (LPARAM)&g_mp_anim);
+    EnumThreadWindows(GetCurrentThreadId(), fix_mp_find, (LPARAM)&anim);
 
-    if (g_mp_anim)
-        SendMessageA(g_mp_anim, ACM_OPENA, 0, 0);
+    if (anim)
+        SendMessageA(anim, ACM_OPENA, 0, 0);
 
-    poqhd_log("fix: multiplayer animation %s\n", g_mp_anim ? "closed (opened only while its dialog is shown)" : "not found");
+    poqhd_log("fix: multiplayer animation %s\n", anim ? "closed" : "not found");
     return ok;
-}
-
-static void __cdecl fix_mp_show(BYTE show)
-{
-    if (show && g_mp_anim)
-        SendMessageA(g_mp_anim, ACM_OPENA, 0, (LPARAM)MP_ANIM_FILE);
-
-    g_mp_show_orig(show);
-
-    if (!show && g_mp_anim)
-        SendMessageA(g_mp_anim, ACM_OPENA, 0, 0);
 }
 
 static void fix_mp_init()
 {
-    HMODULE ui = GetModuleHandleA("UIWndEx.dll");
-
-    if (!ui)
+    if (!poqhd_patch_import((HMODULE)g_base, "UIWndEx.dll", MAKEINTRESOURCEA(7), (void*)fix_mp_check))
+    {
+        poqhd_log("multiplayer: import not found, check left as it was\n");
         return;
+    }
 
-    g_mp_create_orig = (MPCREATEPROC)fix_import(g_base, (void*)GetProcAddress(ui, MAKEINTRESOURCEA(1)), (void*)fix_mp_create);
-    g_mp_show_orig = (MPSHOWPROC)fix_import(g_base, (void*)GetProcAddress(ui, MAKEINTRESOURCEA(2)), (void*)fix_mp_show);
-
-    /* both or neither */
-    if (g_mp_create_orig && !g_mp_show_orig)
-        fix_import(g_base, (void*)fix_mp_create, (void*)g_mp_create_orig);
+    g_mp_create_orig = (MPCREATEPROC)poqhd_patch_import((HMODULE)g_base, "UIWndEx.dll", MAKEINTRESOURCEA(1), (void*)fix_mp_create);
 }
 
 /* -------------------------------------------------------------------------
@@ -581,18 +511,11 @@ void poqhd_fix_init()
 {
     g_base = (BYTE*)GetModuleHandleA(NULL);
 
-    g_weather_orig = (WEATHERPROC)fix_thunk(g_base, RVA_THUNK_WEATHER, RVA_WEATHER, (void*)fix_weather);
-    g_fade_orig = (FADEPROC)fix_thunk(g_base, RVA_THUNK_FADE, RVA_FADE, (void*)fix_fade);
-
-    HMODULE mfx = GetModuleHandleA("Mfx.dll");
-
-    if (mfx)
-    {
-        g_play_orig = (SNDPLAYEXPROC)fix_import(g_base,
-            (void*)GetProcAddress(mfx, "?Mfx_SND_PlayEx@@YAJKHKHW4ENUM_MFX_PLAYMODE@@HH@Z"), (void*)fix_snd_play);
-        g_adjust_orig = (SNDADJUSTPROC)fix_import(g_base,
-            (void*)GetProcAddress(mfx, "?Mfx_SND_Adjust@@YAJKKHKHH@Z"), (void*)fix_snd_adjust);
-    }
+    g_weather_orig = (WEATHERPROC)poqhd_patch_thunk(g_base, RVA_THUNK_WEATHER, RVA_WEATHER, (void*)fix_weather);
+    g_fade_orig = (FADEPROC)poqhd_patch_thunk(g_base, RVA_THUNK_FADE, RVA_FADE, (void*)fix_fade);
+    g_play_orig = (SNDPLAYEXPROC)poqhd_patch_import((HMODULE)g_base, "Mfx.dll",
+        "?Mfx_SND_PlayEx@@YAJKHKHW4ENUM_MFX_PLAYMODE@@HH@Z", (void*)fix_snd_play);
+    g_adjust_orig = (SNDADJUSTPROC)poqhd_patch_import((HMODULE)g_base, "Mfx.dll", "?Mfx_SND_Adjust@@YAJKKHKHH@Z", (void*)fix_snd_adjust);
 
     fix_camera_init();
     fix_mp_init();
@@ -600,7 +523,7 @@ void poqhd_fix_init()
     HMODULE gfx = poqhd_gfx_module();
 
     if (gfx)
-        g_stretch_orig = (STRETCHPROC)fix_thunk((BYTE*)gfx, RVA_GFX_STRETCH_THUNK, RVA_GFX_STRETCH, (void*)fix_stretch);
+        g_stretch_orig = (STRETCHPROC)poqhd_patch_thunk((BYTE*)gfx, RVA_GFX_STRETCH_THUNK, RVA_GFX_STRETCH, (void*)fix_stretch);
 
     poqhd_log("fix: weather %s, fade %s, sound %s/%s, stretch %s, camera %s\n",
         g_weather_orig ? "ok" : "-", g_fade_orig ? "ok" : "-", g_play_orig ? "ok" : "-", g_adjust_orig ? "ok" : "-",

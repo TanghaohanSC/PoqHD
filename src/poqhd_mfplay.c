@@ -86,6 +86,9 @@ typedef struct
 {
     WCHAR path[MAX_PATH];
     HANDLE thread;
+    HANDLE opened;          /* set once the file is opened or not */
+    volatile LONG open_ok;
+    volatile LONG refs;     /* the player's and the thread's: the last one frees it */
     volatile LONG stop;
     volatile LONG ended;
 
@@ -162,6 +165,13 @@ void poqhd_mf_frame_unlock() { LeaveCriticalSection(&g_cs); }
 static void publish_frame(PLAYBACK* pb, const BYTE* src)
 {
     EnterCriticalSection(&g_cs);
+
+    /* a playback closed while still ending shows nothing more */
+    if (g_current != pb)
+    {
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
 
     if (g_frame_w != pb->w || g_frame_h != pb->h || !g_frame)
     {
@@ -298,10 +308,10 @@ static BOOL setup_reader(PLAYBACK* pb)
         }
     }
 
-    poqhd_log("video: %ls %dx%d%s, audio %d Hz x%d\n", pb->path, pb->w, pb->h, pb->has_video ? "" : " (no video)",
+    poqhd_log("video: %ls %dx%d%s, audio %d Hz x%d\n", pb->path, pb->w, pb->h, pb->has_video ? "" : " (no video: the original is played)",
         pb->rate, pb->channels);
 
-    return pb->has_video || pb->has_audio;
+    return pb->has_video;
 }
 
 /* reads one sample of a stream: data copied out, timestamp in 100 ns; FALSE at the end */
@@ -424,19 +434,23 @@ static BOOL audio_playing(PLAYBACK* pb)
     return FALSE;
 }
 
-static DWORD WINAPI playback_thread(LPVOID param)
+static void playback_release(PLAYBACK* pb)
 {
-    PLAYBACK* pb = param;
-    LARGE_INTEGER freq, start;
-
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-
-    if (!setup_reader(pb))
+    if (InterlockedDecrement(&pb->refs) == 0)
     {
-        InterlockedExchange(&pb->ended, TRUE);
-        CoUninitialize();
-        return 0;
+        if (pb->thread)
+            CloseHandle(pb->thread);
+
+        if (pb->opened)
+            CloseHandle(pb->opened);
+
+        free(pb);
     }
+}
+
+static void playback_loop(PLAYBACK* pb)
+{
+    LARGE_INTEGER freq, start;
 
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
@@ -471,6 +485,18 @@ static DWORD WINAPI playback_thread(LPVOID param)
     }
 
     free(frame);
+}
+
+static DWORD WINAPI playback_thread(LPVOID param)
+{
+    PLAYBACK* pb = param;
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    InterlockedExchange(&pb->open_ok, setup_reader(pb));
+    SetEvent(pb->opened);
+
+    if (pb->open_ok)
+        playback_loop(pb);
 
     if (pb->wo)
     {
@@ -499,6 +525,7 @@ static DWORD WINAPI playback_thread(LPVOID param)
     ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
     InterlockedExchange(&pb->ended, TRUE);
     CoUninitialize();
+    playback_release(pb);
     return 0;
 }
 
@@ -515,16 +542,26 @@ void* poqhd_mf_play(const char* path)
         return NULL;
 
     MultiByteToWideChar(CP_ACP, 0, path, -1, pb->path, MAX_PATH);
+    pb->refs = 2;
+    pb->opened = CreateEventA(NULL, TRUE, FALSE, NULL);
 
     EnterCriticalSection(&g_cs);
     g_current = pb;
     LeaveCriticalSection(&g_cs);
 
-    pb->thread = CreateThread(NULL, 0, playback_thread, pb, 0, NULL);
+    pb->thread = pb->opened ? CreateThread(NULL, 0, playback_thread, pb, 0, NULL) : NULL;
 
     if (!pb->thread)
     {
-        free(pb);
+        pb->refs = 1;
+        poqhd_mf_close(pb);
+        return NULL;
+    }
+
+    /* a file it cannot play: NULL, the original is played instead */
+    if (WaitForSingleObject(pb->opened, 5000) != WAIT_OBJECT_0 || !pb->open_ok)
+    {
+        poqhd_mf_close(pb);
         return NULL;
     }
 
@@ -545,7 +582,9 @@ void poqhd_mf_stop(void* h)
         return;
 
     InterlockedExchange(&pb->stop, TRUE);
-    WaitForSingleObject(pb->thread, 5000);
+
+    if (pb->thread && WaitForSingleObject(pb->thread, 5000) == WAIT_TIMEOUT)
+        poqhd_log("video: %ls does not stop, left to end by itself\n", pb->path);
 }
 
 void poqhd_mf_close(void* h)
@@ -556,7 +595,6 @@ void poqhd_mf_close(void* h)
         return;
 
     poqhd_mf_stop(pb);
-    CloseHandle(pb->thread);
 
     EnterCriticalSection(&g_cs);
     if (g_current == pb)
@@ -566,5 +604,6 @@ void poqhd_mf_close(void* h)
     }
     LeaveCriticalSection(&g_cs);
 
-    free(pb);
+    /* a thread still running frees it when it ends */
+    playback_release(pb);
 }

@@ -1,24 +1,15 @@
 /*
  * PoqHD memory log: a 32-bit game, everything has to fit in its 2 GB (4 GB once
- * poqhd_laa.c has set the flag) of address space. Once a minute the log gets the committed memory,
- * the address space in use and the largest free block (big allocations such
- * as surfaces fail when it gets small, long before the 2 GB are used up), to
- * see over a long session whether anything keeps growing.
+ * poqhd_laa.c has set the flag) of address space. Once a minute the log gets
+ * the committed memory, the address space in use and the largest free block
+ * (big allocations such as surfaces fail when it gets small, long before the
+ * address space is used up), to see over a long session whether anything
+ * keeps growing.
  */
 #include <windows.h>
+#include <psapi.h>
 #include "core.h"
 #include "poqhd.h"
-
-/* psapi.h is not in this SDK: PROCESS_MEMORY_COUNTERS_EX */
-typedef struct
-{
-    DWORD cb;
-    DWORD PageFaultCount;
-    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
-    SIZE_T QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
-} MEMCOUNTERS;
-
-BOOL WINAPI K32GetProcessMemoryInfo(HANDLE, MEMCOUNTERS*, DWORD);
 
 static DWORD WINAPI memlog_thread(LPVOID param)
 {
@@ -27,10 +18,10 @@ static DWORD WINAPI memlog_thread(LPVOID param)
 
     for (;;)
     {
-        MEMCOUNTERS pmc;
+        PROCESS_MEMORY_COUNTERS_EX pmc;
         memset(&pmc, 0, sizeof(pmc));
         pmc.cb = sizeof(pmc);
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc));
+        GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc));
 
         /* walk the address space: used, free, largest free block */
         SIZE_T used = 0, free_total = 0, largest = 0;

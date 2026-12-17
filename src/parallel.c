@@ -16,7 +16,8 @@ typedef struct
 } WORKER;
 
 static WORKER g_workers[MAX_WORKERS];
-static int g_worker_count = -1;
+static int g_worker_count;
+static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;   /* the pool made by the first caller, whichever thread */
 static HANDLE g_done;
 static LONG g_pending;
 static PARALLELFN g_fn;
@@ -37,7 +38,7 @@ static DWORD WINAPI parallel_worker(LPVOID param)
     }
 }
 
-static void parallel_init()
+static BOOL CALLBACK parallel_init(INIT_ONCE* once, void* param, void** ctx)
 {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -64,12 +65,13 @@ static void parallel_init()
         SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         CloseHandle(thread);
     }
+
+    return TRUE;
 }
 
 void core_parallel_for(int count, PARALLELFN fn, void* ctx)
 {
-    if (g_worker_count < 0)
-        parallel_init();
+    InitOnceExecuteOnce(&g_once, parallel_init, NULL, NULL);
 
     /* small jobs are not worth waking anyone */
     if (g_worker_count == 0 || count < 64)

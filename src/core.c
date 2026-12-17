@@ -2,11 +2,11 @@
  * PoqHD DirectDraw layer: settings, window, mouse mapping and API hooks.
  *
  * The game believes it runs in an exclusive full screen mode of its own
- * resolution (1920x1080 in game, 800x600 in the menus). The window really
- * is a borderless window covering the monitor at its native resolution, or a
- * normal resizable window (Alt+Enter, or 显示方式 in the game's settings); the game picture is scaled into
- * the "viewport" and everything the game learns about the mouse and window
- * geometry is translated into its coordinates.
+ * resolution (ddraw.ini's width x height, the menus too). The window really is
+ * a borderless window covering the monitor at its native resolution, or a
+ * normal resizable window (Alt+Enter, or 显示方式 in the game's settings); the
+ * game picture is scaled into the "viewport" and everything the game learns
+ * about the mouse and window geometry is translated into its coordinates.
  */
 #include <windows.h>
 #include <windowsx.h>
@@ -48,6 +48,9 @@ static void core_load_config()
 
     g_config.filter = GetPrivateProfileIntA("PoqHD", "filter", FILTER_LANCZOS, ini);
 
+    if (g_config.filter < FILTER_NEAREST || g_config.filter > FILTER_LANCZOS)
+        g_config.filter = FILTER_LANCZOS;
+
     g_config.vsync = GetPrivateProfileIntA("PoqHD", "vsync", 0, ini);
     g_config.screenshot_key = GetPrivateProfileIntA("PoqHD", "screenshot_key", VK_SNAPSHOT, ini);
 
@@ -63,7 +66,7 @@ static void core_load_config()
     g_config.window_max = GetPrivateProfileIntA("PoqHD", "window_maximized", 0, ini);
 }
 
-static void core_ini_int(const char* key, int value)
+void core_ini_int(const char* key, int value)
 {
     char buf[16];
     _snprintf(buf, sizeof(buf), "%d", value);
@@ -73,37 +76,52 @@ static void core_ini_int(const char* key, int value)
 /* -------------------------------------------------------------------------
  * coordinates
  *
- * "real" = window client pixels, "game" = the game's display mode pixels.
+ * "real" = window client pixels, "game" = the game's display mode pixels. The
+ * game's screen is its display mode, the picture's place in the window.
  */
 
-static void core_real_to_game(int* x, int* y)
+/* the mouse at p in the window on the game's screen */
+static void core_real_to_game(POINT* p)
 {
     VIEWPORT* vp = &g_ddraw.render.viewport;
 
     if (!g_ddraw.width || vp->width <= 0 || vp->height <= 0)
         return;
 
-    int gx = (int)roundf((*x - vp->x) * (float)g_ddraw.width / vp->width);
-    int gy = (int)roundf((*y - vp->y) * (float)g_ddraw.height / vp->height);
+    int gx = (int)roundf((p->x - vp->x) * (float)g_ddraw.width / vp->width);
+    int gy = (int)roundf((p->y - vp->y) * (float)g_ddraw.height / vp->height);
 
     gx = max(0, min(gx, g_ddraw.width - 1));
     gy = max(0, min(gy, g_ddraw.height - 1));
-
     poqhd_ui_map_mouse(&gx, &gy);
-
-    *x = gx;
-    *y = gy;
+    p->x = gx;
+    p->y = gy;
 }
 
-static void core_game_to_real(int* x, int* y)
+/* a point of the real screen on the game's, and back (unclamped); needs core_active */
+static POINT core_screen_to_game(POINT p)
 {
     VIEWPORT* vp = &g_ddraw.render.viewport;
 
-    if (!g_ddraw.width)
-        return;
+    ScreenToClient(g_ddraw.hwnd, &p);
 
-    *x = vp->x + (int)roundf(*x * (float)vp->width / g_ddraw.width);
-    *y = vp->y + (int)roundf(*y * (float)vp->height / g_ddraw.height);
+    if (vp->width > 0 && vp->height > 0)
+    {
+        p.x = (LONG)roundf((p.x - vp->x) * (float)g_ddraw.width / vp->width);
+        p.y = (LONG)roundf((p.y - vp->y) * (float)g_ddraw.height / vp->height);
+    }
+
+    return p;
+}
+
+static POINT core_game_to_screen(POINT p)
+{
+    VIEWPORT* vp = &g_ddraw.render.viewport;
+
+    p.x = vp->x + (LONG)roundf(p.x * (float)vp->width / g_ddraw.width);
+    p.y = vp->y + (LONG)roundf(p.y * (float)vp->height / g_ddraw.height);
+    ClientToScreen(g_ddraw.hwnd, &p);
+    return p;
 }
 
 static BOOL core_active()
@@ -115,6 +133,24 @@ static BOOL core_active()
  * hooks (import address tables of the game's own modules)
  */
 
+/*
+ * The mouse at p on the screen where the game sees it. Only while its window
+ * is in front: else (minimized, another window over it) it rests in the
+ * middle, at an edge it would scroll the map all along.
+ */
+static void core_mouse(POINT* p)
+{
+    if (GetForegroundWindow() != g_ddraw.hwnd || IsIconic(g_ddraw.hwnd))
+    {
+        p->x = g_ddraw.width / 2;
+        p->y = g_ddraw.height / 2;
+        return;
+    }
+
+    if (ScreenToClient(g_ddraw.hwnd, p))
+        core_real_to_game(p);
+}
+
 BOOL WINAPI fake_GetCursorPos(LPPOINT pt)
 {
     POINT p;
@@ -122,13 +158,8 @@ BOOL WINAPI fake_GetCursorPos(LPPOINT pt)
     if (!GetCursorPos(&p))
         return FALSE;
 
-    if (core_active() && ScreenToClient(g_ddraw.hwnd, &p))
-    {
-        int x = p.x, y = p.y;
-        core_real_to_game(&x, &y);
-        p.x = x;
-        p.y = y;
-    }
+    if (core_active())
+        core_mouse(&p);
 
     if (pt)
         *pt = p;
@@ -141,22 +172,46 @@ static BOOL WINAPI fake_SetCursorPos(int x, int y)
     if (!core_active())
         return SetCursorPos(x, y);
 
-    POINT p;
-    core_game_to_real(&x, &y);
-    p.x = x;
-    p.y = y;
+    POINT p = core_game_to_screen((POINT){ x, y });
 
-    return ClientToScreen(g_ddraw.hwnd, &p) && SetCursorPos(p.x, p.y);
+    return SetCursorPos(p.x, p.y);
 }
 
-/* the game's "screen" is its display mode, so for its window screen and client coordinates are the same */
+/*
+ * Other windows (an MFC prompt centring itself) keep their real size on the
+ * game's screen and are placed there by their middle: from the real screen to
+ * the game's, a point in one moves as the middle of its top level window does.
+ */
+static POINT core_window_shift(HWND hwnd)
+{
+    RECT r;
+    POINT c = { 0, 0 };
+
+    if (!GetWindowRect(GetAncestor(hwnd, GA_ROOT), &r))
+        return c;
+
+    c.x = (r.left + r.right) / 2;
+    c.y = (r.top + r.bottom) / 2;
+
+    POINT g = core_screen_to_game(c);
+
+    return (POINT){ g.x - c.x, g.y - c.y };
+}
+
+/* the game's screen is its display mode, so for its window screen and client coordinates are the same */
 static BOOL WINAPI fake_ScreenToClient(HWND hwnd, LPPOINT pt)
 {
     if (!core_active())
         return ScreenToClient(hwnd, pt);
 
     if (hwnd != g_ddraw.hwnd)
-        return ClientToScreen(g_ddraw.hwnd, pt) && ScreenToClient(hwnd, pt);
+    {
+        POINT s = core_window_shift(hwnd);
+
+        pt->x -= s.x;
+        pt->y -= s.y;
+        return ScreenToClient(hwnd, pt);
+    }
 
     return TRUE;
 }
@@ -167,35 +222,46 @@ static BOOL WINAPI fake_ClientToScreen(HWND hwnd, LPPOINT pt)
         return ClientToScreen(hwnd, pt);
 
     if (hwnd != g_ddraw.hwnd)
-        return ClientToScreen(hwnd, pt) && ScreenToClient(g_ddraw.hwnd, pt);
+    {
+        if (!ClientToScreen(hwnd, pt))
+            return FALSE;
+
+        POINT s = core_window_shift(hwnd);
+
+        pt->x += s.x;
+        pt->y += s.y;
+    }
 
     return TRUE;
 }
 
 static int WINAPI fake_MapWindowPoints(HWND from, HWND to, LPPOINT pts, UINT n)
 {
-    if (core_active())
+    BOOL game_from = from == HWND_DESKTOP || from == g_ddraw.hwnd;
+    BOOL game_to = to == HWND_DESKTOP || to == g_ddraw.hwnd;
+
+    if (!core_active() || (!game_from && !game_to))
+        return MapWindowPoints(from, to, pts, n);
+
+    if (game_from && game_to)
+        return 0;
+
+    POINT s = core_window_shift(game_from ? to : from);
+
+    if (game_from)
     {
-        if (to == HWND_DESKTOP)
-        {
-            if (from == g_ddraw.hwnd)
-                return 0;
+        for (UINT i = 0; i < n; i++)
+            pts[i] = (POINT){ pts[i].x - s.x, pts[i].y - s.y };
 
-            MapWindowPoints(from, to, pts, n);
-            return MapWindowPoints(HWND_DESKTOP, g_ddraw.hwnd, pts, n);
-        }
-
-        if (from == HWND_DESKTOP)
-        {
-            if (to == g_ddraw.hwnd)
-                return 0;
-
-            MapWindowPoints(g_ddraw.hwnd, HWND_DESKTOP, pts, n);
-            return MapWindowPoints(from, to, pts, n);
-        }
+        return MapWindowPoints(HWND_DESKTOP, to, pts, n);
     }
 
-    return MapWindowPoints(from, to, pts, n);
+    int r = MapWindowPoints(from, HWND_DESKTOP, pts, n);
+
+    for (UINT i = 0; i < n; i++)
+        pts[i] = (POINT){ pts[i].x + s.x, pts[i].y + s.y };
+
+    return r;
 }
 
 static BOOL WINAPI fake_GetClientRect(HWND hwnd, LPRECT rc)
@@ -219,13 +285,13 @@ static BOOL WINAPI fake_GetWindowRect(HWND hwnd, LPRECT rc)
             return TRUE;
         }
 
-        if (GetWindowRect(hwnd, rc))
-        {
-            MapWindowPoints(HWND_DESKTOP, g_ddraw.hwnd, (LPPOINT)rc, 2);
-            return TRUE;
-        }
+        if (!GetWindowRect(hwnd, rc))
+            return FALSE;
 
-        return FALSE;
+        POINT s = core_window_shift(hwnd);
+
+        OffsetRect(rc, s.x, s.y);
+        return TRUE;
     }
 
     return GetWindowRect(hwnd, rc);
@@ -245,53 +311,48 @@ static int WINAPI fake_GetSystemMetrics(int index)
     return GetSystemMetrics(index);
 }
 
-/* the game window is placed by us; other top level windows are positioned in game coordinates */
+/*
+ * Where the game places a window of w x h: its own is placed by us (FALSE);
+ * another top level one at a place of the game's screen, by its middle (see
+ * core_window_shift), made the real one.
+ */
+static BOOL core_window_pos(HWND hwnd, int* x, int* y, int w, int h)
+{
+    if (!core_active())
+        return TRUE;
+
+    if (hwnd == g_ddraw.hwnd)
+        return FALSE;
+
+    if (!(GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD))
+    {
+        POINT c = core_game_to_screen((POINT){ *x + w / 2, *y + h / 2 });
+
+        *x = c.x - w / 2;
+        *y = c.y - h / 2;
+    }
+
+    return TRUE;
+}
+
 static BOOL WINAPI fake_SetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
-    if (core_active())
-    {
-        if (hwnd == g_ddraw.hwnd)
-        {
-            UINT keep = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER;
+    UINT keep = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER;
+    RECT r = { 0, 0, cx, cy };
 
-            if ((flags & keep) != keep)
-                return TRUE;
-        }
-        else if (!IsChild(g_ddraw.hwnd, hwnd) && !(GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD))
-        {
-            POINT pt = { 0, 0 };
+    if (flags & SWP_NOSIZE)
+        GetWindowRect(hwnd, &r);
 
-            if (ClientToScreen(g_ddraw.hwnd, &pt))
-            {
-                x += pt.x;
-                y += pt.y;
-            }
-        }
-    }
+    /* the game's own window: only what leaves its place, size and order alone */
+    if (!core_window_pos(hwnd, &x, &y, r.right - r.left, r.bottom - r.top) && (flags & keep) != keep)
+        return TRUE;
 
     return SetWindowPos(hwnd, after, x, y, cx, cy, flags);
 }
 
 static BOOL WINAPI fake_MoveWindow(HWND hwnd, int x, int y, int cx, int cy, BOOL repaint)
 {
-    if (core_active())
-    {
-        if (hwnd == g_ddraw.hwnd)
-            return TRUE;
-
-        if (!IsChild(g_ddraw.hwnd, hwnd) && !(GetWindowLongA(hwnd, GWL_STYLE) & WS_CHILD))
-        {
-            POINT pt = { 0, 0 };
-
-            if (ClientToScreen(g_ddraw.hwnd, &pt))
-            {
-                x += pt.x;
-                y += pt.y;
-            }
-        }
-    }
-
-    return MoveWindow(hwnd, x, y, cx, cy, repaint);
+    return !core_window_pos(hwnd, &x, &y, cx, cy) || MoveWindow(hwnd, x, y, cx, cy, repaint);
 }
 
 static BOOL WINAPI fake_ClipCursor(const RECT* rc)
@@ -302,10 +363,7 @@ static BOOL WINAPI fake_ClipCursor(const RECT* rc)
 
 static HWND WINAPI fake_WindowFromPoint(POINT pt)
 {
-    if (!core_active())
-        return WindowFromPoint(pt);
-
-    return ClientToScreen(g_ddraw.hwnd, &pt) ? WindowFromPoint(pt) : NULL;
+    return WindowFromPoint(core_active() ? core_game_to_screen(pt) : pt);
 }
 
 /* keys only count while the game is in front */
@@ -337,13 +395,8 @@ static SHORT WINAPI fake_GetKeyState(int key)
 
 static void core_map_msg(LPMSG msg)
 {
-    if (msg && core_active() && ScreenToClient(g_ddraw.hwnd, &msg->pt))
-    {
-        int x = msg->pt.x, y = msg->pt.y;
-        core_real_to_game(&x, &y);
-        msg->pt.x = x;
-        msg->pt.y = y;
-    }
+    if (msg && core_active())
+        core_mouse(&msg->pt);
 }
 
 static BOOL WINAPI fake_PeekMessageA(LPMSG msg, HWND hwnd, UINT min, UINT max, UINT remove)
@@ -402,33 +455,31 @@ static LONG WINAPI fake_GetWindowLongA(HWND hwnd, int index)
     return GetWindowLongA(hwnd, index);
 }
 
-static void core_hook_modules();
-
 static HMODULE WINAPI fake_LoadLibraryA(LPCSTR name)
 {
     HMODULE mod = LoadLibraryA(name);
-    core_hook_modules();
+    core_hook_all();
     return mod;
 }
 
 static HMODULE WINAPI fake_LoadLibraryW(LPCWSTR name)
 {
     HMODULE mod = LoadLibraryW(name);
-    core_hook_modules();
+    core_hook_all();
     return mod;
 }
 
 static HMODULE WINAPI fake_LoadLibraryExA(LPCSTR name, HANDLE file, DWORD flags)
 {
     HMODULE mod = LoadLibraryExA(name, file, flags);
-    core_hook_modules();
+    core_hook_all();
     return mod;
 }
 
 static HMODULE WINAPI fake_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
 {
     HMODULE mod = LoadLibraryExW(name, file, flags);
-    core_hook_modules();
+    core_hook_all();
     return mod;
 }
 
@@ -479,17 +530,6 @@ static const char* g_hook_modules[] =
 #define MAX_LOCALE_HOOKS 32
 static void* g_locale_real[MAX_LOCALE_HOOKS];
 
-static void core_hook_slot(void** slot, void* hook)
-{
-    DWORD old_protect;
-
-    if (VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect))
-    {
-        *slot = hook;
-        VirtualProtect(slot, 4, old_protect, &old_protect);
-    }
-}
-
 static void core_hook_module(HMODULE mod)
 {
     BYTE* base = (BYTE*)mod;
@@ -507,7 +547,7 @@ static void core_hook_module(HMODULE mod)
             {
                 if (g_hooks[i].real && *slot == g_hooks[i].real)
                 {
-                    core_hook_slot(slot, g_hooks[i].hook);
+                    poqhd_patch_ptr(slot, g_hooks[i].hook);
                     break;
                 }
             }
@@ -516,7 +556,7 @@ static void core_hook_module(HMODULE mod)
             {
                 if (g_locale_real[i] && *slot == g_locale_real[i])
                 {
-                    core_hook_slot(slot, g_locale_hooks[i].hook);
+                    poqhd_patch_ptr(slot, g_locale_hooks[i].hook);
                     break;
                 }
             }
@@ -525,11 +565,6 @@ static void core_hook_module(HMODULE mod)
 }
 
 void core_hook_all()
-{
-    core_hook_modules();
-}
-
-static void core_hook_modules()
 {
     for (int i = 0; i < (int)(sizeof(g_hook_modules) / sizeof(g_hook_modules[0])); i++)
     {
@@ -561,8 +596,9 @@ static void core_stop_renderer()
 
 /*
  * Window modes. Borderless: the window covers its monitor. Windowed: a normal
- * resizable window; it keeps its size through the game's mode changes (the
- * 800x600 menus are letterboxed in it) and its place is kept in ddraw.ini.
+ * resizable window; it keeps its size through the game's mode changes (each
+ * mode's picture is fitted into it, keeping its shape) and its place is kept
+ * in ddraw.ini.
  */
 static BOOL g_placed;           /* the window has the frame and place of the current mode */
 static BOOL g_in_layout;        /* our own SetWindowPos, its WM_SIZE is not a user resize */
@@ -575,22 +611,7 @@ static BOOL g_sizing;           /* the user is dragging the window frame */
 /* window size for a client size, at the window's DPI */
 static void core_frame_rect(RECT* rc, LONG style, LONG exstyle)
 {
-    static BOOL(WINAPI * adjust_dpi)(RECT*, DWORD, BOOL, DWORD, UINT);
-    static UINT(WINAPI * dpi_for_window)(HWND);
-    static BOOL resolved;
-
-    if (!resolved)
-    {
-        HMODULE user32 = GetModuleHandleA("user32.dll");
-        adjust_dpi = (void*)GetProcAddress(user32, "AdjustWindowRectExForDpi");
-        dpi_for_window = (void*)GetProcAddress(user32, "GetDpiForWindow");
-        resolved = TRUE;
-    }
-
-    if (adjust_dpi && dpi_for_window)
-        adjust_dpi(rc, style, FALSE, exstyle, dpi_for_window(g_ddraw.hwnd));
-    else
-        AdjustWindowRectEx(rc, style, FALSE, exstyle);
+    AdjustWindowRectExForDpi(rc, style, FALSE, exstyle, GetDpiForWindow(g_ddraw.hwnd));
 }
 
 static void core_save_window()
@@ -616,23 +637,28 @@ static void core_save_window()
     }
 }
 
+/* out of a maximized window before its frame changes: with the style alone Windows would still take it for one */
+static void core_unmaximize()
+{
+    if (IsZoomed(g_ddraw.hwnd))
+        ShowWindow(g_ddraw.hwnd, SW_RESTORE);
+}
+
 static void core_place_borderless()
 {
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoA(MonitorFromWindow(g_ddraw.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    core_unmaximize();
 
     LONG style = GetWindowLongA(g_ddraw.hwnd, GWL_STYLE);
     LONG exstyle = GetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE);
 
     SetWindowLongA(g_ddraw.hwnd, GWL_STYLE,
-        (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME | WS_MAXIMIZE)) |
+        (style & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) |
         WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE);
 
     SetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE,
         exstyle & ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE | WS_EX_TOPMOST));
-
-    if (IsIconic(g_ddraw.hwnd) || IsZoomed(g_ddraw.hwnd))
-        ShowWindow(g_ddraw.hwnd, SW_RESTORE);
 
     SetWindowPos(g_ddraw.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
         mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
@@ -648,17 +674,15 @@ static void core_place_windowed()
 {
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoA(MonitorFromWindow(g_ddraw.hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    core_unmaximize();
 
     LONG style = GetWindowLongA(g_ddraw.hwnd, GWL_STYLE);
     LONG exstyle = GetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE);
 
-    style = (style & ~(WS_POPUP | WS_MAXIMIZE | WS_MINIMIZE)) | WINDOW_STYLE;
+    style = (style & ~WS_POPUP) | WINDOW_STYLE;
     exstyle &= ~WS_EX_TOPMOST;
     SetWindowLongA(g_ddraw.hwnd, GWL_STYLE, style);
     SetWindowLongA(g_ddraw.hwnd, GWL_EXSTYLE, exstyle);
-
-    if (IsIconic(g_ddraw.hwnd) || IsZoomed(g_ddraw.hwnd))
-        ShowWindow(g_ddraw.hwnd, SW_RESTORE);
 
     int work_w = mi.rcWork.right - mi.rcWork.left, work_h = mi.rcWork.bottom - mi.rcWork.top;
     int cw = g_config.window.right, ch = g_config.window.bottom;
@@ -700,6 +724,7 @@ static void core_place_windowed()
         w = cw + fw;
         h = ch + fh;
     }
+
     int x = g_config.window.left, y = g_config.window.top;
     RECT place = { x, y, x + w, y + h };
 
@@ -732,13 +757,22 @@ static void core_place_windowed()
         ShowWindow(g_ddraw.hwnd, SW_MAXIMIZE);
 }
 
-/* places the window for the current mode (once per mode) and fits the game picture into its client area */
+/*
+ * Places the window for the current mode (once per mode) and fits the game
+ * picture into its client area. Minimized: when it is shown again (core_refit).
+ */
 static void core_layout()
 {
     if (!g_ddraw.hwnd || !g_ddraw.width || !g_ddraw.exclusive)
         return;
 
     core_stop_renderer();
+
+    if (IsIconic(g_ddraw.hwnd))
+    {
+        g_ddraw.render.width = g_ddraw.render.height = 0;
+        return;
+    }
 
     if (!g_placed)
     {
@@ -790,24 +824,23 @@ static void core_layout()
         return;
     }
 
-    g_ddraw.renderer = d3d11_render_main;
     g_ddraw.render.run = TRUE;
-    g_ddraw.render.thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)d3d11_render_main, NULL, 0, NULL);
+    g_ddraw.render.thread = CreateThread(NULL, 0, d3d11_render_main, NULL, 0, NULL);
     SetThreadPriority(g_ddraw.render.thread, THREAD_PRIORITY_ABOVE_NORMAL);
 
     poqhd_log("core: %dx%d %dbpp shown at %d,%d %dx%d in a %dx%d %s\n", g_ddraw.width, g_ddraw.height, g_ddraw.bpp,
         vp->x, vp->y, vp->width, vp->height, w, h, g_config.windowed ? "window" : "borderless full screen window");
 }
 
-/* the client area changed size (user resize, maximize, DPI change) */
+/* the client area changed size (user resize, maximize, DPI change, shown again) */
 static void core_refit()
 {
     RECT cr;
 
-    if (!g_placed || IsIconic(g_ddraw.hwnd) || !GetClientRect(g_ddraw.hwnd, &cr) || cr.right <= 0 || cr.bottom <= 0)
+    if (IsIconic(g_ddraw.hwnd) || !GetClientRect(g_ddraw.hwnd, &cr) || cr.right <= 0 || cr.bottom <= 0)
         return;
 
-    if (cr.right != g_ddraw.render.width || cr.bottom != g_ddraw.render.height)
+    if (!g_placed || cr.right != g_ddraw.render.width || cr.bottom != g_ddraw.render.height)
         core_layout();
 }
 
@@ -824,9 +857,9 @@ void core_set_windowed(BOOL windowed)
     g_placed = FALSE;
     core_layout();
 }
+
 static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-
     switch (msg)
     {
     case WM_KEYDOWN:
@@ -862,11 +895,10 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (core_active())
         {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            ScreenToClient(hwnd, &pt);
 
-            int x = pt.x, y = pt.y;
-            core_real_to_game(&x, &y);
-            lp = MAKELPARAM(x, y);
+            ScreenToClient(hwnd, &pt);
+            core_real_to_game(&pt);
+            lp = MAKELPARAM(pt.x, pt.y);
         }
 
         break;
@@ -886,9 +918,10 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_XBUTTONDBLCLK:
         if (core_active())
         {
-            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-            core_real_to_game(&x, &y);
-            lp = MAKELPARAM(x, y);
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+
+            core_real_to_game(&pt);
+            lp = MAKELPARAM(pt.x, pt.y);
         }
 
         break;
@@ -947,7 +980,7 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
 
         /* while the frame is dragged the swap chain is stretched, the picture is rebuilt when it is let go */
-        if (g_config.windowed && !g_in_layout && !g_sizing && wp != SIZE_MINIMIZED)
+        if (!g_in_layout && !g_sizing && wp != SIZE_MINIMIZED)
         {
             core_refit();
             core_save_window();
@@ -1018,11 +1051,9 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         core_layout();
         break;
 
-#ifdef POQHD_DEV
     case WM_CLOSE:
-        poqhd_log("exit: the window is asked to close\n");
+        POQHD_DEV_LOG("exit: the window is asked to close\n");
         break;
-#endif
 
     case WM_DESTROY:
         /* dev: each step of the way out in the log, a process that does not end shows where it stopped */
@@ -1032,13 +1063,9 @@ static LRESULT CALLBACK core_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 #endif
         core_save_window();
         core_stop_renderer();
-#ifdef POQHD_DEV
-        poqhd_log("exit: render thread stopped\n");
-#endif
+        POQHD_DEV_LOG("exit: render thread stopped\n");
         d3d11_release();
-#ifdef POQHD_DEV
-        poqhd_log("exit: renderer released\n");
-#endif
+        POQHD_DEV_LOG("exit: renderer released\n");
         break;
     }
 
@@ -1071,6 +1098,10 @@ void core_set_window(HWND hwnd, BOOL exclusive)
 
 void core_set_mode(int width, int height, int bpp)
 {
+    /* the game sets its mode again on entering play: nothing to do when that is the one shown */
+    if (width == g_ddraw.width && height == g_ddraw.height && bpp == g_ddraw.bpp && g_placed && g_ddraw.render.thread)
+        return;
+
     EnterCriticalSection(&g_ddraw.cs);
     g_ddraw.width = width;
     g_ddraw.height = height;
@@ -1089,13 +1120,6 @@ void core_signal_frame()
 
 void core_init()
 {
-    static BOOL done;
-
-    if (done)
-        return;
-
-    done = TRUE;
-
     core_load_config();
     InitializeCriticalSection(&g_ddraw.cs);
     g_ddraw.render.sem = CreateSemaphoreA(NULL, 0, 1, NULL);
@@ -1113,40 +1137,8 @@ void core_init()
         }
     }
 
-    core_hook_modules();
+    core_hook_all();
     poqhd_video_early();
-}
-
-/* -------------------------------------------------------------------------
- * blitting helpers for the renderer
- */
-
-void blt_clean(BYTE* dst, int dst_x, int dst_y, int width, int height, int dst_pitch,
-    const BYTE* src, int src_x, int src_y, int src_pitch, int bpp)
-{
-    int bytes = bpp / 8;
-
-    for (int y = 0; y < height; y++)
-    {
-        memcpy(dst + (dst_y + y) * dst_pitch + dst_x * bytes,
-            src + (src_y + y) * src_pitch + src_x * bytes, (size_t)width * bytes);
-    }
-}
-
-void blt_rgb565_to_rgba8888(DWORD* dst, int dst_x, int dst_y, int width, int height, int dst_pitch,
-    const WORD* src, int src_x, int src_y, int src_pitch)
-{
-    for (int y = 0; y < height; y++)
-    {
-        const WORD* s = (const WORD*)((const BYTE*)src + (src_y + y) * src_pitch) + src_x;
-        DWORD* d = (DWORD*)((BYTE*)dst + (dst_y + y) * dst_pitch) + dst_x;
-
-        for (int x = 0; x < width; x++)
-        {
-            DWORD r = (s[x] >> 11) & 0x1F, g = (s[x] >> 5) & 0x3F, b = s[x] & 0x1F;
-            d[x] = 0xFF000000 | (((b << 3) | (b >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((r << 3) | (r >> 2));
-        }
-    }
 }
 
 /* -------------------------------------------------------------------------
@@ -1160,11 +1152,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(inst);
 
         /* physical pixels everywhere; the game window is laid out by us */
-        BOOL(WINAPI * set_context)(HANDLE) =
-            (void*)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
-
-        if (set_context)
-            set_context((HANDLE)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */);
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         /* the game paces itself with Sleep, which needs a 1 ms timer */
         timeBeginPeriod(1);
@@ -1174,9 +1162,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
-#ifdef POQHD_DEV
-        poqhd_log("exit: ddraw detached (%s)\n", reserved ? "process exit" : "unloaded");
-#endif
+        POQHD_DEV_LOG("exit: ddraw detached (%s)\n", reserved ? "process exit" : "unloaded");
         timeEndPeriod(1);
         SetThreadExecutionState(ES_CONTINUOUS);
     }

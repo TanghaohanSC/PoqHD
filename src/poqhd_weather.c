@@ -36,41 +36,36 @@
 #define P_VX    0x28
 #define P_VY    0x2C
 
-/* DBUF: +0Ch/+10h size, +40h bits per pixel, +5Ch pitch; virtuals +44h Prepare, +48h Unprepare */
-typedef BYTE* (__fastcall* DBUFPREPAREPROC)(BYTE* self, void* edx, void* rect);
-typedef int(__fastcall* DBUFUNPREPAREPROC)(BYTE* self, void* edx);
+/* DBUF: +0Ch/+10h size, +40h bits per pixel, +5Ch pitch */
 typedef void(__fastcall* WEATHERPAINTPROC)(BYTE* self, void* edx, BYTE* dst);
-
-#define MAX_PARTICLES 8192
 
 static CRITICAL_SECTION g_cs;
 static BOOL g_hooked;
 static WEATHERPAINTPROC g_rain_paint, g_snow_paint;
 static int* g_clip;
 
-static POQHD_PARTICLE g_pending[MAX_PARTICLES];
+static POQHD_PARTICLE g_pending[POQHD_MAX_PARTICLES];
 static int g_pending_n;
 static BOOL g_painted;            /* a weather paint ran since the last hand-over */
 static DWORD g_last_paint;
-static POQHD_PARTICLE g_shown[MAX_PARTICLES];
+static POQHD_PARTICLE g_shown[POQHD_MAX_PARTICLES];
 static int g_shown_n;
-static DWORD g_shown_serial;
 
 /* average colour of a particle sprite (premultiplied by nothing, 0..1) */
 static void sprite_colour(BYTE* sprite, float* rgb)
 {
     rgb[0] = rgb[1] = rgb[2] = 0.8f;
 
-    if (!sprite || sprite[0x40] != 16)
+    if (!sprite || sprite[DBUF_BPP] != 16)
         return;
 
-    int w = *(int*)(sprite + 0x0C), h = *(int*)(sprite + 0x10);
-    BYTE* pixels = ((DBUFPREPAREPROC)(*(void***)sprite)[0x44 / 4])(sprite, NULL, NULL);
+    int w = *(int*)(sprite + DBUF_W), h = *(int*)(sprite + DBUF_H);
+    BYTE* pixels = poqhd_dbuf_lock(sprite);
 
     if (!pixels)
         return;
 
-    int pitch = *(int*)(sprite + 0x5C);
+    int pitch = *(int*)(sprite + DBUF_PITCH);
     float r = 0, g = 0, b = 0;
     int n = 0;
 
@@ -91,7 +86,7 @@ static void sprite_colour(BYTE* sprite, float* rgb)
         }
     }
 
-    ((DBUFUNPREPAREPROC)(*(void***)sprite)[0x48 / 4])(sprite, NULL);
+    poqhd_dbuf_unlock(sprite);
 
     if (n)
     {
@@ -106,15 +101,15 @@ static BOOL on_screen(BYTE* dst, int x, int y, int w, int h)
 {
     int x0 = max(max(x, g_clip[0]), 0);
     int y0 = max(max(y, g_clip[1]), 0);
-    int x1 = min(min(x + w, g_clip[0] + g_clip[2]), *(int*)(dst + 0x0C));
-    int y1 = min(min(y + h, g_clip[1] + g_clip[3]), *(int*)(dst + 0x10));
+    int x1 = min(min(x + w, g_clip[0] + g_clip[2]), *(int*)(dst + DBUF_W));
+    int y1 = min(min(y + h, g_clip[1] + g_clip[3]), *(int*)(dst + DBUF_H));
 
     return x1 > x0 && y1 > y0;
 }
 
 static void add_particle(float x0, float y0, float x1, float y1, float width, float kind, const float* rgb, float alpha)
 {
-    if (g_pending_n >= MAX_PARTICLES)
+    if (g_pending_n >= POQHD_MAX_PARTICLES)
         return;
 
     POQHD_PARTICLE* p = &g_pending[g_pending_n++];
@@ -169,11 +164,9 @@ static void __fastcall rain_paint(BYTE* self, void* edx, BYTE* dst)
          * the distance covered in one tick (at least the original length).
          */
         float hx = x + w * 0.5f, hy = (float)(y + h);
-        float len2 = vx * vx + vy * vy;
-        float k = len2 > 1.0f ? 1.0f : 0.0f;
-        float tx = hx - vx * k, ty = hy - vy * k;
+        float tx = hx - vx, ty = hy - vy;
 
-        if ((hx - tx) * (hx - tx) + (hy - ty) * (hy - ty) < (float)(h * h))
+        if (vx * vx + vy * vy < (float)(h * h))
         {
             tx = hx;
             ty = hy - h;
@@ -239,14 +232,12 @@ void poqhd_weather_frame()
     {
         memcpy(g_shown, g_pending, g_pending_n * sizeof(POQHD_PARTICLE));
         g_shown_n = g_pending_n;
-        g_shown_serial++;
         g_pending_n = 0;
         g_painted = FALSE;
     }
     else if (g_shown_n && GetTickCount() - g_last_paint > 100)
     {
         g_shown_n = 0;
-        g_shown_serial++;
     }
 
     LeaveCriticalSection(&g_cs);
@@ -265,25 +256,6 @@ int poqhd_weather_particles(POQHD_PARTICLE* out, int max_n)
     return n;
 }
 
-static BOOL patch_vtable(BYTE* slot, void* hook, void** orig, const BYTE* base)
-{
-    void* cur = *(void**)slot;
-
-    /* the slot must point into the game */
-    if ((BYTE*)cur < base || (BYTE*)cur >= base + 0x600000)
-        return FALSE;
-
-    DWORD old_protect;
-
-    if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect))
-        return FALSE;
-
-    *orig = cur;
-    *(void**)slot = hook;
-    VirtualProtect(slot, 4, old_protect, &old_protect);
-    return TRUE;
-}
-
 void poqhd_weather_init()
 {
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
@@ -295,20 +267,14 @@ void poqhd_weather_init()
     BYTE* rain = *(BYTE**)(base + RVA_RAIN_VTBL + VT_PAINT);
     BYTE* snow = *(BYTE**)(base + RVA_SNOW_VTBL + VT_PAINT);
 
-    if (rain[0] != 0xE9 || rain + 5 + *(int*)(rain + 1) != base + 0x45700 ||
-        snow[0] != 0xE9 || snow + 5 + *(int*)(snow + 1) != base + 0x460B0)
+    if (poqhd_jump_target(rain) != base + 0x45700 || poqhd_jump_target(snow) != base + 0x460B0)
     {
         poqhd_log("weather: paint functions not recognized, original drawing kept\n");
         return;
     }
 
-    if (!patch_vtable(base + RVA_RAIN_VTBL + VT_PAINT, (void*)rain_paint, (void**)&g_rain_paint, base) ||
-        !patch_vtable(base + RVA_SNOW_VTBL + VT_PAINT, (void*)snow_paint, (void**)&g_snow_paint, base))
-    {
-        poqhd_log("weather: hook failed\n");
-        return;
-    }
-
+    g_rain_paint = poqhd_patch_ptr(base + RVA_RAIN_VTBL + VT_PAINT, (void*)rain_paint);
+    g_snow_paint = poqhd_patch_ptr(base + RVA_SNOW_VTBL + VT_PAINT, (void*)snow_paint);
     g_hooked = TRUE;
     poqhd_log("weather: rain and snow drawn by the renderer (%s)\n", g_poqhd.weather_hd ? "on" : "off, original");
 }

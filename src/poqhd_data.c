@@ -58,9 +58,9 @@ typedef enum
 {
     FIX_CELL,       /* row whose cell `key_col` is `key`: cell `col` from `from` to `to` */
     FIX_ID,         /* the first row whose first cell is `from`: named `to` (when `to` is not a row yet) */
-    FIX_ROW,        /* a row as the row whose first cell is `key`, named `to`, its cells `from` made `value` */
+    FIX_ROW,        /* a row as the row whose first cell is `key`, named `to`, its `count` cells `from` made `value` */
     FIX_DROP,       /* a later row whose first cell is `key` again, its cell `col` `from`: left out (the first is the one read) */
-    FIX_TEXT        /* cells of column `col` (below the header, `key_col` rows) that are text, not a number: made `to` */
+    FIX_TEXT        /* the `count` cells of column `col` (below the header, `key_col` rows) that are text, not a number: made `to` */
 } FIX_KIND;
 
 typedef struct
@@ -73,12 +73,13 @@ typedef struct
     const char* from;
     const char* to;
     const char* value;
+    int count;              /* FIX_ROW, FIX_TEXT: the cells it changes in the table as it is */
 } FIX;
 
 static const FIX g_fixes[] = {
     { "attribT.txt", FIX_ID, 0, NULL, 0, "Tmap4min%_30", "Tmap4min%_40", NULL },
     { "attribT.txt", FIX_ID, 0, NULL, 0, "Tmap4max%_30", "Tmap4max%_40", NULL },
-    { "attribT.txt", FIX_ROW, 0, "Tfoodhp300", 0, "300", "Tfoodhp100", "100" },
+    { "attribT.txt", FIX_ROW, 0, "Tfoodhp300", 0, "300", "Tfoodhp100", "100", 18 },
     { "item_51.txt", FIX_CELL, 2, "dabuwan", 32, "2131", "2011", NULL },
     { "npc_jr.txt", FIX_CELL, 2, "zhuyan_super", 51, "朱厌_攻击", "朱厌_攻击土", NULL },
     { "npc_jr.txt", FIX_CELL, 2, "zhuyan_super", 52, "朱厌_血舞狂风", "朱厌_血舞狂风土", NULL },
@@ -92,8 +93,8 @@ static const FIX g_fixes[] = {
     { "item_22.txt", FIX_CELL, 2, "putongduange", 24, "", "20", NULL },
     { "item_8.txt", FIX_CELL, 2, "longlindao", 24, "", "8", NULL },
     { "npc_jr.txt", FIX_CELL, 2, "songji", 5, "210", "400", NULL },
-    { "npc_jr.txt", FIX_TEXT, 4, NULL, 3, NULL, "6", NULL },
-    { "npc_bxw.txt", FIX_TEXT, 4, NULL, 3, NULL, "6", NULL },
+    { "npc_jr.txt", FIX_TEXT, 4, NULL, 3, NULL, "6", NULL, 42 },
+    { "npc_bxw.txt", FIX_TEXT, 4, NULL, 3, NULL, "6", NULL, 5 },
     { "music.txt", FIX_DROP, 0, "zgfd_level1", 2, "fight1", NULL, NULL },
     { "music.txt", FIX_DROP, 0, "zgfd_level2", 2, "fight1", NULL, NULL },
     { "music.txt", FIX_DROP, 0, "zgfd_level3", 2, "fight1", NULL, NULL },
@@ -109,18 +110,30 @@ typedef struct
     int n;
 } TABLE;
 
-/* UTF-8 to the tables' GBK (static buffers, a few at a time) */
-static const char* data_gbk(const char* s)
+/* the fixes' strings in the tables' GBK (data_init); the cells a fix changes point at them */
+typedef struct
 {
-    static char buf[8][128];
-    static int next;
-    WCHAR w[128];
-    char* out = buf[next++ & 7];
+    char key[64], from[64], to[64], value[64];
+} FIX_GBK;
 
-    if (!s || !MultiByteToWideChar(CP_UTF8, 0, s, -1, w, 128) || !WideCharToMultiByte(936, 0, w, -1, out, 128, NULL, NULL))
-        return s;
+static FIX_GBK g_gbk[FIXES];
 
-    return out;
+/* each table by its first fix: its copy made (at its first read in a process: the game may have been updated), or read as it is */
+enum { TABLE_UNREAD, TABLE_MENDED, TABLE_AS_IT_IS };
+static BYTE g_table_state[FIXES];
+static SRWLOCK g_table_lock = SRWLOCK_INIT;
+
+static BOOL data_gbk(const char* s, char* out, int size)
+{
+    WCHAR w[64];
+
+    if (!s)
+    {
+        out[0] = 0;
+        return TRUE;
+    }
+
+    return MultiByteToWideChar(CP_UTF8, 0, s, -1, w, 64) && WideCharToMultiByte(936, 0, w, -1, out, size, NULL, NULL);
 }
 
 static void table_free(TABLE* t)
@@ -202,7 +215,16 @@ static int table_find(const TABLE* t, int col, const char* key)
     return -1;
 }
 
-/* applies the fixes for one table; the changed cells point at static strings, an added row is a new row */
+/* a cell that is text, not a number */
+static BOOL table_text(const char* s)
+{
+    char* end;
+
+    strtod(s, &end);
+    return *s && *end;
+}
+
+/* applies the fixes for one table; the changed cells point at the fixes' strings, an added row is a new row */
 static int table_mend(TABLE* t, const char* table, int* skipped)
 {
     int done = 0;
@@ -214,11 +236,10 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
         if (_stricmp(f->table, table) != 0)
             continue;
 
-        /* each converted once: data_gbk's buffers are reused */
-        const char* from = data_gbk(f->from);
-        const char* to = data_gbk(f->to);
-        const char* value = data_gbk(f->value);
-        const char* key = data_gbk(f->key);
+        char* from = g_gbk[i].from;
+        char* to = g_gbk[i].to;
+        char* value = g_gbk[i].value;
+        const char* key = g_gbk[i].key;
         BOOL ok = FALSE;
 
         if (f->kind == FIX_CELL)
@@ -227,12 +248,8 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
 
             if (r >= 0 && f->col < t->cells[r] && strcmp(t->rows[r][f->col], from) == 0)
             {
-                char* d = _strdup(to);
-
-                if (d)
-                    t->rows[r][f->col] = d;
-
-                ok = d != NULL;
+                t->rows[r][f->col] = to;
+                ok = TRUE;
             }
         }
         else if (f->kind == FIX_ID)
@@ -242,28 +259,21 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
             /* only while the name is taken twice and the right one missing */
             if (r >= 0 && table_find(t, 0, to) < 0)
             {
-                int again = -1;
+                for (int k = r + 1; k < t->n && !ok; k++)
+                    ok = t->cells[k] > 0 && strcmp(t->rows[k][0], from) == 0;
 
-                for (int k = r + 1; k < t->n && again < 0; k++)
-                    if (t->cells[k] > 0 && strcmp(t->rows[k][0], from) == 0)
-                        again = k;
-
-                if (again >= 0)
-                {
-                    char* d = _strdup(to);
-
-                    if (d)
-                        t->rows[r][0] = d;
-
-                    ok = d != NULL;
-                }
+                if (ok)
+                    t->rows[r][0] = to;
             }
         }
         else if (f->kind == FIX_ROW)
         {
-            int r = table_find(t, 0, key);
+            int r = table_find(t, 0, key), found = 0;
 
-            if (r >= 0 && table_find(t, 0, to) < 0)
+            for (int c = 1; r >= 0 && c < t->cells[r]; c++)
+                found += strcmp(t->rows[r][c], from) == 0;
+
+            if (r >= 0 && found == f->count && table_find(t, 0, to) < 0)
             {
                 char*** rows = realloc(t->rows, (t->n + 1) * sizeof(char**));
                 int* cells = realloc(t->cells, (t->n + 1) * sizeof(int));
@@ -277,9 +287,9 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
 
                 if (rows && cells && row)
                 {
-                    /* after the row it is made from; the cells it shares are its own */
+                    /* after the row it is made from */
                     for (int c = 0; c < t->cells[r]; c++)
-                        row[c] = c == 0 ? _strdup(to) : strcmp(t->rows[r][c], from) == 0 ? _strdup(value) : t->rows[r][c];
+                        row[c] = c == 0 ? to : strcmp(t->rows[r][c], from) == 0 ? value : t->rows[r][c];
 
                     row[t->cells[r]] = NULL;
 
@@ -318,26 +328,16 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
         }
         else if (f->kind == FIX_TEXT)
         {
-            int made = 0;
+            int found = 0;
 
             for (int r = f->key_col; r < t->n; r++)
-            {
-                const char* s = f->col < t->cells[r] ? t->rows[r][f->col] : "";
-                char* end;
+                found += f->col < t->cells[r] && table_text(t->rows[r][f->col]);
 
-                strtod(s, &end);
+            ok = found == f->count;
 
-                char* d = *s && *end ? _strdup(to) : NULL;
-
-                if (d)
-                {
-                    t->rows[r][f->col] = d;
-                    made++;
-                }
-            }
-
-            poqhd_log("data: %s column %d: %d notes made %s\n", table, f->col, made, f->to);
-            ok = made > 0;
+            for (int r = f->key_col; ok && r < t->n; r++)
+                if (f->col < t->cells[r] && table_text(t->rows[r][f->col]))
+                    t->rows[r][f->col] = to;
         }
 
         if (ok)
@@ -352,46 +352,9 @@ static int table_mend(TABLE* t, const char* table, int* skipped)
     return done;
 }
 
-/* the mended copy's path, or "" when the table needs no fix or cannot be mended */
-static void data_mend(FOPENPROC open, const char* name, char* path, size_t size)
+/* reads a table, mends it and writes its copy to path: FALSE when it is to be read as it is */
+static BOOL data_make(FOPENPROC open, const char* name, const char* base, const char* path)
 {
-    const char* base = name;
-
-    for (const char* p = name; *p; p++)
-        if (*p == '\\' || *p == '/')
-            base = p + 1;
-
-    path[0] = 0;
-
-    BOOL wanted = FALSE;
-
-    for (int i = 0; i < FIXES && !wanted; i++)
-        wanted = _stricmp(g_fixes[i].table, base) == 0;
-
-    if (!wanted)
-        return;
-
-    /* the copy is made again at the table's first read in a process (the game may have been updated), then reused */
-    static char made[FIXES][MAX_PATH];
-    char dir[MAX_PATH];
-
-    if (!GetTempPathA(sizeof(dir), dir))
-        return;
-
-    _snprintf(path, size, "%sPoqHD_%s", dir, base);
-
-    for (int i = 0; i < FIXES; i++)
-    {
-        if (_stricmp(made[i], path) == 0)
-            return;
-
-        if (!made[i][0])
-        {
-            strncpy(made[i], path, MAX_PATH - 1);
-            break;
-        }
-    }
-
     FILE* in = open(name, "rb");
     TABLE t = { 0 };
     long n = -1;
@@ -435,19 +398,48 @@ static void data_mend(FOPENPROC open, const char* name, char* path, size_t size)
     }
 
     if (out)
-        fclose(out);
+        written &= fclose(out) == 0;
 
     table_free(&t);
 
-    if (!written)
-    {
-        if (out)
-            DeleteFileA(path);
-
-        path[0] = 0;
-    }
+    if (!written && out)
+        DeleteFileA(path);
 
     poqhd_log("data: %s %s (%d fixes%s)\n", base, written ? "mended" : "as it is", done, skipped ? ", some not made" : "");
+    return written;
+}
+
+/* the mended copy's path, or "" when the table needs no fix or is read as it is */
+static void data_mend(FOPENPROC open, const char* name, char* path, size_t size)
+{
+    const char* base = name;
+    char dir[MAX_PATH];
+    int first = 0;
+
+    for (const char* p = name; *p; p++)
+        if (*p == '\\' || *p == '/')
+            base = p + 1;
+
+    path[0] = 0;
+
+    while (first < FIXES && _stricmp(g_fixes[first].table, base) != 0)
+        first++;
+
+    if (first == FIXES || !GetTempPathA(sizeof(dir), dir) || snprintf(path, size, "%sPoqHD_%s", dir, base) >= (int)size)
+    {
+        path[0] = 0;
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_table_lock);
+
+    if (g_table_state[first] == TABLE_UNREAD)
+        g_table_state[first] = data_make(open, name, base, path) ? TABLE_MENDED : TABLE_AS_IT_IS;
+
+    if (g_table_state[first] != TABLE_MENDED)
+        path[0] = 0;
+
+    ReleaseSRWLockExclusive(&g_table_lock);
 }
 
 /* a table with fixes is given as its mended copy */
@@ -493,6 +485,19 @@ static void WINAPI data_debug_string(const char* s)
 
 void poqhd_data_init()
 {
+    for (int i = 0; i < FIXES; i++)
+    {
+        const FIX* f = &g_fixes[i];
+        FIX_GBK* g = &g_gbk[i];
+
+        if (!data_gbk(f->key, g->key, sizeof(g->key)) || !data_gbk(f->from, g->from, sizeof(g->from)) ||
+            !data_gbk(f->to, g->to, sizeof(g->to)) || !data_gbk(f->value, g->value, sizeof(g->value)))
+        {
+            poqhd_log("data: fix %d not in GBK, tables as they are\n", i);
+            return;
+        }
+    }
+
     /* POQ.exe reads a few tables itself (music); after the menus: its fopen goes on to theirs */
     g_poq_fopen = (FOPENPROC)poqhd_patch_import(GetModuleHandleA(NULL), "api-ms-win-crt-stdio-l1-1-0.dll", "fopen", (void*)data_poq_fopen);
 

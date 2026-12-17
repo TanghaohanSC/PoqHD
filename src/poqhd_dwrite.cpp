@@ -62,25 +62,16 @@ static IDWriteFontFace* dw_family_face(const WCHAR* family, int weight)
     return face;
 }
 
-static const WCHAR* g_init_family;
-static int g_init_weight;
-
-static BOOL CALLBACK dw_init_once(PINIT_ONCE, PVOID, PVOID*);
-
-extern "C" BOOL poqhd_dw_init(const WCHAR* family, int weight)
+struct DWINIT
 {
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    const WCHAR* family;
+    int weight;
+};
 
-    g_init_family = family;
-    g_init_weight = weight;
-    InitOnceExecuteOnce(&once, dw_init_once, NULL, NULL);
-    return g_format != NULL;
-}
-
-static BOOL CALLBACK dw_init_once(PINIT_ONCE, PVOID, PVOID*)
+static BOOL CALLBACK dw_init_once(PINIT_ONCE, PVOID param, PVOID*)
 {
-    const WCHAR* family = g_init_family;
-    int weight = g_init_weight;
+    const WCHAR* family = ((const DWINIT*)param)->family;
+    int weight = ((const DWINIT*)param)->weight;
 
     static const WCHAR* const fallback[] = { L"Microsoft YaHei", L"SimSun" };
     const WCHAR* use = family;
@@ -107,6 +98,15 @@ static BOOL CALLBACK dw_init_once(PINIT_ONCE, PVOID, PVOID*)
     dw_face(g_main);
     poqhd_log("dwrite: text in %ls, weight %d\n", use, weight);
     return TRUE;
+}
+
+extern "C" BOOL poqhd_dw_init(const WCHAR* family, int weight)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    DWINIT init = { family, weight };
+
+    InitOnceExecuteOnce(&once, dw_init_once, &init, NULL);
+    return g_format != NULL;
 }
 
 /* the glyphs a layout draws: where they are, which characters they are of */
@@ -250,7 +250,7 @@ extern "C" BOOL poqhd_dw_raster(int face, int gid, float em, float phase, BYTE* 
     DWRITE_GLYPH_OFFSET offset = { 0, 0 };
     DWRITE_GLYPH_RUN run;
     IDWriteGlyphRunAnalysis* a = NULL;
-    RECT b;
+    RECT b = { 0, 0, 0, 0 };
 
     memset(&run, 0, sizeof(run));
     run.fontFace = g_faces[face];
@@ -296,7 +296,7 @@ static BOOL dw_ink(UINT32 cp, float* top, float* bottom)
     return *top > *bottom;
 }
 
-extern "C" BOOL poqhd_dw_ref(const WCHAR* body, float* ink_h, float* ink_mid)
+extern "C" BOOL poqhd_dw_ref(const WCHAR* body, float* ink_h)
 {
     float t = -1e9f, b = 1e9f;
 
@@ -316,7 +316,6 @@ extern "C" BOOL poqhd_dw_ref(const WCHAR* body, float* ink_h, float* ink_mid)
         return FALSE;
 
     *ink_h = t - b;
-    *ink_mid = (t + b) / 2;
     return TRUE;
 }
 

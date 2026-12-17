@@ -109,12 +109,11 @@ static void hang_log_thread(const char* what, DWORD tid)
     CloseHandle(t);
 }
 
-
 /* -------------------------------------------------------------------------
- * sampling profiler (development build only): about 1000 times a second the game thread and the render
- * thread are stopped for a moment and where they are is counted; every minute
- * the busiest places are written to poqhd.log (64-byte blocks of code, the
- * module totals, and for the game thread the game code that made the call).
+ * sampling profiler: about 1000 times a second where the game thread and the
+ * render thread are is counted (their context, see above); every minute the
+ * busiest places are written to poqhd.log (16-byte blocks of code, the module
+ * totals, and for the game thread the game code that made the call).
  */
 
 #define PROF_SLOTS      8192

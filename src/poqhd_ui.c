@@ -44,12 +44,8 @@
 #define DLG_W           0x11C
 #define DLG_H           0x120
 #define DLG_DEVICE      0x18C
-/* CGfxRenderDevice -> DBUF; DBUF clip rect (left, top, right, bottom), pitch, pixels */
+/* CGfxRenderDevice -> its DBUF */
 #define DEV_DBUF        0x04
-#define DBUF_CLIP       0x04
-#define DBUF_PITCH      0x5C
-#define DBUF_HEIGHT     0x60
-#define DBUF_PIXELS     0x68
 
 #define MAX_LAYERS      POQHD_MAX_UI_LAYERS
 #define MAX_TIPS        8
@@ -64,15 +60,13 @@ typedef int(__fastcall* DEVSTRETCHPROC)(
 typedef int(__fastcall* TIPSPAINTPROC)(void* self, void* edx, BYTE* dst, int pass);
 typedef int(__fastcall* XMOUSEPAINTPROC)(void* self, void* edx, BYTE* dst);
 typedef int(__fastcall* DLGGETPROC)(void* self, void* edx);
-typedef BYTE* (__fastcall* DBUFPREPAREPROC)(BYTE* self, void* edx, void* rect);
-typedef int(__fastcall* DBUFUNPREPAREPROC)(BYTE* self, void* edx);
 
 static BYTE* g_base;
 static BOOL g_enabled;
 static MGRPAINTPROC g_mgr_paint_tramp;
-static DEVPAINTPROC g_dev_paint_orig;
-static DEVSTRETCHPROC g_dev_stretch_orig;
-static TIPSPAINTPROC g_tips_paint_orig;
+static DEVPAINTPROC g_device_paint;
+static DEVSTRETCHPROC g_device_stretch;
+static TIPSPAINTPROC g_tips_paint;
 static XMOUSEPAINTPROC g_xmouse_paint_orig;
 static DLGGETPROC g_dlg_isshow;
 static DLGGETPROC g_dlg_style;
@@ -84,7 +78,6 @@ static int g_layer_count;
 /* tooltip layers captured during the current CUIWinManager::Paint */
 static POQHD_UI_LAYER g_tips[MAX_TIPS];
 static int g_tip_count;
-
 
 /* devices whose blit to the screen is suppressed this frame */
 static void* g_devices[MAX_LAYERS];
@@ -135,7 +128,7 @@ typedef struct
 {
     void* dev;          /* scratch device */
     int layer;          /* index into g_paint_dlgs */
-    RECT r;             /* the copied area, window coordinates */
+    POINT org;          /* where the scratch buffer's 0, 0 is, in window coordinates */
 } SCRATCH;
 
 static void* g_mgr_dst;
@@ -160,31 +153,6 @@ static BOOL poqhd_ui_active()
         g_enabled &&
         poqhd_ui_scale_now() > 1.0f &&
         (g_poqhd.menu || ((int)g_ddraw.width == g_poqhd.width && (int)g_ddraw.height == g_poqhd.height));
-}
-
-BOOL poqhd_ui_layered()
-{
-    return poqhd_ui_active();
-}
-
-static BYTE* poqhd_dbuf_pixels(BYTE* dbuf)
-{
-    return ((DBUFPREPAREPROC)(*(void***)dbuf)[0x44 / 4])(dbuf, NULL, NULL);
-}
-
-static void poqhd_dbuf_release(BYTE* dbuf)
-{
-    ((DBUFUNPREPAREPROC)(*(void***)dbuf)[0x48 / 4])(dbuf, NULL);
-}
-
-static DWORD poqhd_fnv(DWORD h, const void* data, size_t len)
-{
-    const BYTE* p = data;
-
-    for (size_t i = 0; i < len; i++)
-        h = (h ^ p[i]) * 16777619u;
-
-    return h;
 }
 
 static void poqhd_ui_anchor(POQHD_UI_LAYER* l, int sw, int sh)
@@ -230,12 +198,22 @@ static void poqhd_layer_free(POQHD_UI_LAYER* l)
     l->recs = NULL;
 }
 
-/* the layer's serial: its pixels and size hashed */
+/*
+ * The layer's serial: its size and pixels hashed, FNV-1a a 32 bit word at a
+ * time (each step one to one in the hash: any one change shows).
+ */
 static void poqhd_layer_finish(POQHD_UI_LAYER* l)
 {
-    DWORD h = 2166136261u;
-    h = poqhd_fnv(h, l->pixels, (size_t)l->w * l->h * 2);
-    h = poqhd_fnv(h, &l->w, sizeof(int) * 2);
+    size_t n = (size_t)l->w * l->h;
+    const DWORD* p = (const DWORD*)l->pixels;
+    DWORD h = ((2166136261u ^ (DWORD)l->w) * 16777619u ^ (DWORD)l->h) * 16777619u;
+
+    for (size_t i = 0; i < n / 2; i++)
+        h = (h ^ p[i]) * 16777619u;
+
+    if (n & 1)
+        h = (h ^ l->pixels[n - 1]) * 16777619u;
+
     l->serial = h | 1;
 }
 
@@ -317,10 +295,10 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
         BYTE* dlg = dlgs[i];
         BYTE* dbuf = *(BYTE**)(*(BYTE**)(dlg + DLG_DEVICE) + DEV_DBUF);
 
-        if (!dbuf || dbuf[0x40] != 16)
+        if (!dbuf || dbuf[DBUF_BPP] != 16)
             continue;
 
-        BYTE* src = poqhd_dbuf_pixels(dbuf);
+        BYTE* src = poqhd_dbuf_lock(dbuf);
         int pitch = *(int*)(dbuf + DBUF_PITCH);
 
         POQHD_UI_LAYER* l = &next[count];
@@ -338,18 +316,18 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
         if (*(int*)(dlg + 0x198) && (*(DWORD*)(dlg + 0x19C) & 0x10))
         {
             l->w = min(*(int*)(dlg + 0x17C), pitch / 2);
-            l->h = min(*(int*)(dlg + 0x180), *(int*)(dbuf + DBUF_HEIGHT));
+            l->h = min(*(int*)(dlg + 0x180), *(int*)(dbuf + DBUF_ROWS));
         }
         else
         {
             l->w = min(l->rw, pitch / 2);
-            l->h = min(l->rh, *(int*)(dbuf + DBUF_HEIGHT));
+            l->h = min(l->rh, *(int*)(dbuf + DBUF_ROWS));
         }
 
         if (!src || l->w <= 0 || l->h <= 0 || l->rw <= 0 || l->rh <= 0 || !(l->pixels = malloc((size_t)l->w * l->h * 2)))
         {
             if (src)
-                poqhd_dbuf_release(dbuf);
+                poqhd_dbuf_unlock(dbuf);
 
             continue;
         }
@@ -357,12 +335,11 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
         for (int y = 0; y < l->h; y++)
             memcpy(l->pixels + y * l->w, src + y * pitch, (size_t)l->w * 2);
 
-        poqhd_dbuf_release(dbuf);
+        poqhd_dbuf_unlock(dbuf);
         poqhd_ui_anchor(l, g_ddraw.width, g_ddraw.height);
 
         if (poqhd_gpu_draw())
             l->recs = poqhd_hdart_buffer_records(dbuf);
-
 
         l->dim_count = g_dim_counts[i];
         memcpy(l->dims, g_dims[i], sizeof(l->dims));
@@ -394,100 +371,101 @@ static int __fastcall poqhd_mgr_paint(void* self, void* edx, void* dst, int pass
     return ret;
 }
 
+/* how much DeclineByPixelShade darkens (rgb, 0..1), tried on one white pixel of self at x, y */
+static BOOL ui_decline_rgb(BYTE* self, void* edx, int x, int y, float* rgb)
+{
+    BYTE* px = poqhd_dbuf_lock(self);
+
+    if (!px)
+        return FALSE;
+
+    WORD* p = (WORD*)(px + y * *(int*)(self + DBUF_PITCH)) + x;
+    WORD save = *p;
+
+    *p = 0xFFFF;
+    poqhd_dbuf_unlock(self);
+    g_decline_orig(self, edx, x, y, 1, 1);
+
+    if (!(px = poqhd_dbuf_lock(self)))
+        return FALSE;
+
+    p = (WORD*)(px + y * *(int*)(self + DBUF_PITCH)) + x;
+
+    WORD r = *p;
+
+    *p = save;
+    poqhd_dbuf_unlock(self);
+    rgb[0] = (r >> 11) / 31.0f;
+    rgb[1] = ((r >> 5) & 63) / 63.0f;
+    rgb[2] = (r & 31) / 31.0f;
+    return TRUE;
+}
+
+/*
+ * The layer a darkening of self's x, y, w, h belongs to (-1: none) and where
+ * self's 0, 0 is in that window: a scratch buffer (its latest copy), else on
+ * the screen the topmost window containing the rectangle, unless self is a
+ * window's own buffer.
+ */
+static int ui_dim_layer(BYTE* self, int x, int y, int w, int h, POINT* org)
+{
+    for (int s = g_scratch_n - 1; s >= 0; s--)
+    {
+        if (*(BYTE**)((BYTE*)g_scratch[s].dev + DEV_DBUF) == self)
+        {
+            *org = g_scratch[s].org;
+            return g_scratch[s].layer;
+        }
+    }
+
+    for (int i = g_paint_n - 1; i >= 0; i--)
+    {
+        BYTE* dlg = g_paint_dlgs[i];
+        int dx = *(int*)(dlg + DLG_X), dy = *(int*)(dlg + DLG_Y);
+        int dw = *(int*)(dlg + DLG_W), dh = *(int*)(dlg + DLG_H);
+
+        if (self == *(BYTE**)(*(BYTE**)(dlg + DLG_DEVICE) + DEV_DBUF))
+            return -1;
+
+        if (x >= dx && y >= dy && x + w <= dx + dw && y + h <= dy + dh)
+        {
+            *org = (POINT){ -dx, -dy };
+            return i;
+        }
+    }
+
+    return -1;
+}
+
 static void __fastcall poqhd_decline(BYTE* self, void* edx, int x, int y, int w, int h)
 {
-    if (g_in_mgr_paint && poqhd_ui_active() && self && self[0x40] == 16 && w > 0 && h > 0)
+    POINT org;
+    int i;
+
+    if (g_in_mgr_paint && poqhd_ui_active() && self && self[DBUF_BPP] == 16 && w > 0 && h > 0 && x >= 0 && y >= 0 &&
+        x < *(int*)(self + DBUF_W) && y < *(int*)(self + DBUF_H) && (i = ui_dim_layer(self, x, y, w, h, &org)) >= 0 &&
+        g_dim_counts[i] < 8 && ui_decline_rgb(self, edx, x, y, g_dim_rgb[i]))
     {
-        for (int s = 0; s < g_scratch_n; s++)
-        {
-            SCRATCH* sc = &g_scratch[s];
-            BYTE* sb = *(BYTE**)((BYTE*)sc->dev + DEV_DBUF);
-            int i = sc->layer;
-
-            if (sb != self || g_dim_counts[i] >= 8)
-                continue;
-
-            int bw = *(int*)(self + 0x0C), bh = *(int*)(self + 0x10);
-
-            if (x < 0 || y < 0 || x >= bw || y >= bh)
-                break;
-
-            /* how much it darkens: run it on one white pixel of the scratch buffer */
-            BYTE* px = poqhd_dbuf_pixels(self);
-
-            if (!px)
-                break;
-
-            WORD* p = (WORD*)(px + y * *(int*)(self + DBUF_PITCH)) + x;
-            WORD save = *p;
-
-            *p = 0xFFFF;
-            poqhd_dbuf_release(self);
-            g_decline_orig(self, edx, x, y, 1, 1);
-            px = poqhd_dbuf_pixels(self);
-            p = (WORD*)(px + y * *(int*)(self + DBUF_PITCH)) + x;
-
-            WORD r = *p;
-            *p = save;
-            poqhd_dbuf_release(self);
-
-            g_dim_rgb[i][0] = (r >> 11) / 31.0f;
-            g_dim_rgb[i][1] = ((r >> 5) & 63) / 63.0f;
-            g_dim_rgb[i][2] = (r & 31) / 31.0f;
-            SetRect(&g_dims[i][g_dim_counts[i]++], sc->r.left + x, sc->r.top + y, sc->r.left + x + w, sc->r.top + y + h);
-            return;
-        }
-
-        /* the topmost window that contains the rectangle, not on the window's own buffer */
-        for (int i = g_paint_n - 1; i >= 0; i--)
-        {
-            BYTE* dlg = g_paint_dlgs[i];
-            BYTE* own = *(BYTE**)(*(BYTE**)(dlg + DLG_DEVICE) + DEV_DBUF);
-            int dx = *(int*)(dlg + DLG_X), dy = *(int*)(dlg + DLG_Y);
-            int dw = *(int*)(dlg + DLG_W), dh = *(int*)(dlg + DLG_H);
-
-            if (self == own)
-                break;
-
-            if (x < dx || y < dy || x + w > dx + dw || y + h > dy + dh)
-                continue;
-
-            int bw = *(int*)(self + 0x0C), bh = *(int*)(self + 0x10);
-
-            if (g_dim_counts[i] >= 8 || x < 0 || y < 0 || x >= bw || y >= bh)
-                break;
-
-            /* how much it darkens: run it on one white pixel */
-            BYTE* px = poqhd_dbuf_pixels(self);
-
-            if (!px)
-                break;
-
-            WORD* p = (WORD*)(px + y * *(int*)(self + DBUF_PITCH)) + x;
-            WORD save = *p;
-
-            *p = 0xFFFF;
-            poqhd_dbuf_release(self);
-            g_decline_orig(self, edx, x, y, 1, 1);
-            px = poqhd_dbuf_pixels(self);
-            p = (WORD*)(px + y * *(int*)(self + DBUF_PITCH)) + x;
-
-            WORD r = *p;
-            *p = save;
-            poqhd_dbuf_release(self);
-
-            g_dim_rgb[i][0] = (r >> 11) / 31.0f;
-            g_dim_rgb[i][1] = ((r >> 5) & 63) / 63.0f;
-            g_dim_rgb[i][2] = (r & 31) / 31.0f;
-            SetRect(&g_dims[i][g_dim_counts[i]++], x - dx, y - dy, x - dx + w, y - dy + h);
-            return;
-        }
+        SetRect(&g_dims[i][g_dim_counts[i]++], org.x + x, org.y + y, org.x + x + w, org.y + y + h);
+        return;
     }
 
     g_decline_orig(self, edx, x, y, w, h);
 }
 
-static int __fastcall poqhd_dev_paint(
+/* a window's device that is a layer of its own: its paint onto the screen is dropped (the renderer draws it scaled) */
+static BOOL ui_layered_device(void* dev)
+{
+    for (int i = 0; poqhd_ui_active() && i < g_device_count; i++)
+    {
+        if (g_devices[i] == dev)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static int __fastcall ui_device_paint(
     void* self, void* edx, void* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {
     if (g_in_mgr_paint && poqhd_ui_active() && dst)
@@ -504,12 +482,7 @@ static int __fastcall poqhd_dev_paint(
                 if (sx >= dx && sy >= dy && sx + w <= dx + dw && sy + h <= dy + dh)
                 {
                     if (g_scratch_n < 8)
-                    {
-                        SCRATCH* s = &g_scratch[g_scratch_n++];
-                        s->dev = dst;
-                        s->layer = i;
-                        SetRect(&s->r, sx - dx, sy - dy, sx - dx + w, sy - dy + h);
-                    }
+                        g_scratch[g_scratch_n++] = (SCRATCH){ dst, i, { sx - dx - x, sy - dy - y } };
 
                     break;
                 }
@@ -526,32 +499,19 @@ static int __fastcall poqhd_dev_paint(
         }
     }
 
-    if (poqhd_ui_active())
-    {
-        for (int i = 0; i < g_device_count; i++)
-        {
-            if (g_devices[i] == self)
-                return 1;
-        }
-    }
+    if (ui_layered_device(self))
+        return 1;
 
-
-    return g_dev_paint_orig(self, edx, dst, x, y, w, h, sx, sy, flags, clip);
+    return g_device_paint(self, edx, dst, x, y, w, h, sx, sy, flags, clip);
 }
 
-static int __fastcall poqhd_dev_stretch(
+static int __fastcall ui_device_stretch(
     void* self, void* edx, void* dst, int x, int y, int w, int h, int sx, int sy, int sw, int sh, void* clip)
 {
-    if (poqhd_ui_active())
-    {
-        for (int i = 0; i < g_device_count; i++)
-        {
-            if (g_devices[i] == self)
-                return 1;
-        }
-    }
+    if (ui_layered_device(self))
+        return 1;
 
-    return g_dev_stretch_orig(self, edx, dst, x, y, w, h, sx, sy, sw, sh, clip);
+    return g_device_stretch(self, edx, dst, x, y, w, h, sx, sy, sw, sh, clip);
 }
 
 /*
@@ -559,29 +519,29 @@ static int __fastcall poqhd_dev_stretch(
  * the change into connected regions (one per tooltip), turn each into a layer
  * and undo it in the screen buffer.
  */
-static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pass)
+static int __fastcall ui_tips_paint(void* self, void* edx, BYTE* dst, int pass)
 {
     if (!poqhd_ui_active() || !(pass & 2) || !dst)
-        return g_tips_paint_orig(self, edx, dst, pass);
+        return g_tips_paint(self, edx, dst, pass);
 
     BYTE* dbuf = *(BYTE**)(dst + DEV_DBUF);
 
-    if (!dbuf || dbuf[0x40] != 16)
-        return g_tips_paint_orig(self, edx, dst, pass);
+    if (!dbuf || dbuf[DBUF_BPP] != 16)
+        return g_tips_paint(self, edx, dst, pass);
 
     int sw = g_ddraw.width, sh = g_ddraw.height;
-    int* clip = (int*)(dbuf + DBUF_CLIP);
+    int* clip = (int*)(dbuf + DBUF_X);
     int x0 = max(clip[0], 0), y0 = max(clip[1], 0);
-    int x1 = min(clip[2], sw), y1 = min(clip[3], sh);
+    int x1 = min(clip[0] + clip[2], sw), y1 = min(clip[1] + clip[3], sh);
     int pitch = *(int*)(dbuf + DBUF_PITCH);
-    BYTE* pixels = poqhd_dbuf_pixels(dbuf);
+    BYTE* pixels = poqhd_dbuf_lock(dbuf);
 
     if (!pixels || x1 <= x0 || y1 <= y0 || pitch < x1 * 2)
     {
         if (pixels)
-            poqhd_dbuf_release(dbuf);
+            poqhd_dbuf_unlock(dbuf);
 
-        return g_tips_paint_orig(self, edx, dst, pass);
+        return g_tips_paint(self, edx, dst, pass);
     }
 
     int w = x1 - x0, h = y1 - y0;
@@ -597,21 +557,19 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
 
     if (!before)
     {
-        poqhd_dbuf_release(dbuf);
-        return g_tips_paint_orig(self, edx, dst, pass);
+        poqhd_dbuf_unlock(dbuf);
+        return g_tips_paint(self, edx, dst, pass);
     }
 
     for (int y = 0; y < h; y++)
         memcpy(before + y * w, pixels + (y0 + y) * pitch + x0 * 2, (size_t)w * 2);
 
-
     /* GPU drawing: what the tooltips draw is their records, not the screen's */
     if (poqhd_gpu_draw())
         poqhd_hdart_divert(dbuf);
 
-    int ret = g_tips_paint_orig(self, edx, dst, pass);
+    int ret = g_tips_paint(self, edx, dst, pass);
     POQHD_ART_LIST* tip_recs = poqhd_gpu_draw() ? poqhd_hdart_divert_end() : NULL;
-
 
     /* changed cells */
     int gw = (w + TIP_CELL - 1) / TIP_CELL, gh = (h + TIP_CELL - 1) / TIP_CELL;
@@ -723,7 +681,7 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
     free(stack);
     free(grid);
     free(tip_recs);
-    poqhd_dbuf_release(dbuf);
+    poqhd_dbuf_unlock(dbuf);
 
     return ret;
 }
@@ -736,7 +694,7 @@ static int __fastcall poqhd_tips_paint(void* self, void* edx, BYTE* dst, int pas
  */
 static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
 {
-    if (!poqhd_ui_active() || !dst || dst[0x40] != 16)
+    if (!poqhd_ui_active() || !dst || dst[DBUF_BPP] != 16)
         return g_xmouse_paint_orig(self, edx, dst);
 
     POINT pt;
@@ -744,9 +702,9 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
     if (!fake_GetCursorPos(&pt))
         return g_xmouse_paint_orig(self, edx, dst);
 
-    BYTE* pixels = poqhd_dbuf_pixels(dst);
+    BYTE* pixels = poqhd_dbuf_lock(dst);
     int pitch = *(int*)(dst + DBUF_PITCH);
-    int bw = min(pitch / 2, (int)g_ddraw.width), bh = min(*(int*)(dst + DBUF_HEIGHT), (int)g_ddraw.height);
+    int bw = min(pitch / 2, (int)g_ddraw.width), bh = min(*(int*)(dst + DBUF_ROWS), (int)g_ddraw.height);
 
     if (bh <= 0)
         bh = g_ddraw.height;
@@ -760,7 +718,7 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
 
     if (w <= 0 || h <= 0)
     {
-        poqhd_dbuf_release(dst);
+        poqhd_dbuf_unlock(dst);
         return g_xmouse_paint_orig(self, edx, dst);
     }
 
@@ -802,7 +760,10 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
         POQHD_UI_CURSOR* c = &g_cursor;
         int cw = maxx - minx + 1, ch = maxy - miny + 1;
 
-        if (c->w != cw || c->h != ch)
+        /* a new size is a new texture for the renderer, uploaded only on a new serial */
+        BOOL changed = c->w != cw || c->h != ch;
+
+        if (changed)
         {
             free(c->pixels);
             c->pixels = malloc((size_t)cw * ch * sizeof(DWORD));
@@ -812,7 +773,7 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
 
         if (c->pixels)
         {
-            BOOL changed = c->ox != x0 + minx - pt.x || c->oy != y0 + miny - pt.y;
+            changed |= c->ox != x0 + minx - pt.x || c->oy != y0 + miny - pt.y;
 
             c->ox = x0 + minx - pt.x;
             c->oy = y0 + miny - pt.y;
@@ -825,13 +786,7 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
 
                 for (int x = 0; x < cw; x++)
                 {
-                    DWORD v = 0;
-
-                    if (p[x] != b[x])
-                    {
-                        DWORD r = (p[x] >> 11) & 0x1F, g = (p[x] >> 5) & 0x3F, bl = p[x] & 0x1F;
-                        v = 0xFF000000 | (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((bl << 3) | (bl >> 2));
-                    }
+                    DWORD v = p[x] != b[x] ? 0xFF000000 | rgb565_to_xrgb(p[x]) : 0;
 
                     if (out[x] != v)
                     {
@@ -861,7 +816,7 @@ static int __fastcall poqhd_xmouse_paint(void* self, void* edx, BYTE* dst)
     LeaveCriticalSection(&g_cs);
     free(recs);
 
-    poqhd_dbuf_release(dst);
+    poqhd_dbuf_unlock(dst);
 
     return ret;
 }
@@ -919,48 +874,6 @@ void poqhd_ui_map_mouse(int* x, int* y)
     LeaveCriticalSection(&g_cs);
 }
 
-static BOOL poqhd_patch_slot(DWORD rva, DWORD thunk_rva, void* hook, void** orig)
-{
-    void** slot = (void**)(g_base + rva);
-    DWORD old_protect;
-
-    if (*slot != g_base + thunk_rva)
-        return FALSE;
-
-    *orig = *slot;
-    VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
-    *slot = hook;
-    VirtualProtect(slot, 4, old_protect, &old_protect);
-    return TRUE;
-}
-
-/* redirects the executable's import of fn (found by its current address) */
-static void* ui_patch_import(void* fn, void* hook)
-{
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(g_base + ((IMAGE_DOS_HEADER*)g_base)->e_lfanew);
-    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-
-    if (!fn || !dir->VirtualAddress)
-        return NULL;
-
-    for (IMAGE_IMPORT_DESCRIPTOR* d = (void*)(g_base + dir->VirtualAddress); d->Name; d++)
-    {
-        for (void** slot = (void**)(g_base + d->FirstThunk); *slot; slot++)
-        {
-            if (*slot == fn)
-            {
-                DWORD old_protect;
-                VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
-                *slot = hook;
-                VirtualProtect(slot, 4, old_protect, &old_protect);
-                return fn;
-            }
-        }
-    }
-
-    return NULL;
-}
-
 void poqhd_ui_init()
 {
     /* installed even at scale 1: the settings panel may raise it later (poqhd_ui_active checks) */
@@ -975,7 +888,7 @@ void poqhd_ui_init()
         *(void**)(g_base + RVA_DEVICE_PAINT_SLOT) != g_base + RVA_DEVICE_PAINT_THUNK ||
         *(void**)(g_base + RVA_TIPS_PAINT_SLOT) != g_base + RVA_TIPS_PAINT_THUNK ||
         *(void**)(g_base + RVA_DEVICE_STRETCH_SLOT) != g_base + RVA_DEVICE_STRETCH_THUNK ||
-        xthunk[0] != 0xE9 || xthunk + 5 + *(int*)(xthunk + 1) != g_base + RVA_XMOUSE_PAINT)
+        poqhd_jump_target(xthunk) != g_base + RVA_XMOUSE_PAINT)
     {
         poqhd_log("ui: signature mismatch, UI scaling disabled\n");
         return;
@@ -984,38 +897,17 @@ void poqhd_ui_init()
     g_dlg_isshow = (DLGGETPROC)(g_base + RVA_DLG_ISSHOW);
     g_dlg_style = (DLGGETPROC)(g_base + RVA_DLG_STYLE);
 
-    /* trampoline: original prologue + jmp back */
-    BYTE* tramp = VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    g_mgr_paint_tramp = (MGRPAINTPROC)poqhd_patch_detour(paint, prologue, 6, (void*)poqhd_mgr_paint);
 
-    if (!tramp)
+    if (!g_mgr_paint_tramp)
         return;
 
-    memcpy(tramp, prologue, 6);
-    tramp[6] = 0xE9;
-    *(int*)(tramp + 7) = (int)((paint + 6) - (tramp + 11));
-    g_mgr_paint_tramp = (MGRPAINTPROC)tramp;
-
-    DWORD old_protect;
-    VirtualProtect(paint, 5, PAGE_EXECUTE_READWRITE, &old_protect);
-    paint[0] = 0xE9;
-    *(int*)(paint + 1) = (int)((BYTE*)poqhd_mgr_paint - (paint + 5));
-    VirtualProtect(paint, 5, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), paint, 5);
-
-    poqhd_patch_slot(RVA_DEVICE_PAINT_SLOT, RVA_DEVICE_PAINT_THUNK, (void*)poqhd_dev_paint, (void**)&g_dev_paint_orig);
-    poqhd_patch_slot(RVA_DEVICE_STRETCH_SLOT, RVA_DEVICE_STRETCH_THUNK, (void*)poqhd_dev_stretch, (void**)&g_dev_stretch_orig);
-    poqhd_patch_slot(RVA_TIPS_PAINT_SLOT, RVA_TIPS_PAINT_THUNK, (void*)poqhd_tips_paint, (void**)&g_tips_paint_orig);
-
-    g_xmouse_paint_orig = (XMOUSEPAINTPROC)(g_base + RVA_XMOUSE_PAINT);
-    VirtualProtect(xthunk + 1, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(int*)(xthunk + 1) = (int)((BYTE*)poqhd_xmouse_paint - (xthunk + 5));
-    VirtualProtect(xthunk + 1, 4, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), xthunk, 5);
-
-    HMODULE gfx = poqhd_gfx_module();
-
-    g_decline_orig = (DECLINEPROC)ui_patch_import(
-        gfx ? (void*)GetProcAddress(gfx, "?DeclineByPixelShade@DBUF@@QAEXHHHH@Z") : NULL, (void*)poqhd_decline);
+    g_device_paint = poqhd_patch_ptr(g_base + RVA_DEVICE_PAINT_SLOT, (void*)ui_device_paint);
+    g_device_stretch = poqhd_patch_ptr(g_base + RVA_DEVICE_STRETCH_SLOT, (void*)ui_device_stretch);
+    g_tips_paint = poqhd_patch_ptr(g_base + RVA_TIPS_PAINT_SLOT, (void*)ui_tips_paint);
+    g_xmouse_paint_orig = (XMOUSEPAINTPROC)poqhd_patch_rel32(xthunk, (void*)poqhd_xmouse_paint);
+    g_decline_orig = (DECLINEPROC)poqhd_patch_import((HMODULE)g_base, "Gfx3D.dll", "?DeclineByPixelShade@DBUF@@QAEXHHHH@Z",
+        (void*)poqhd_decline);
 
     g_enabled = TRUE;
     poqhd_log("ui: layered UI enabled, scale %.2f in game%s\n", g_poqhd.ui_scale, g_decline_orig ? ", window backgrounds" : "");

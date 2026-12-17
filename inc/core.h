@@ -23,8 +23,6 @@ extern "C" {
 #define FILTER_CUBIC 2
 #define FILTER_LANCZOS 3
 
-#define FILE_EXISTS(a) (GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES)
-
 typedef struct CLIPPER CLIPPER;
 
 /* IDirectDrawSurface7 */
@@ -43,7 +41,6 @@ typedef struct SURFACE
     DWORD colorkey;
     CLIPPER* clipper;
     void* dc;                   /* GetDC state */
-    CRITICAL_SECTION cs;
 
     /*
      * Light records of a 16 bit surface the engine lights (poqhd_light.c):
@@ -67,7 +64,9 @@ typedef struct SURFACE
      * Primary only, triple buffered frames: the game's frame copy fills a slot
      * nobody reads and makes it the latest (surface/gl then point at it), the
      * renderer uploads the latest one without holding g_ddraw.cs, so neither
-     * waits for the other. slot_count 0 = not set up yet (single buffer).
+     * waits for the other; only a direct write into the latest one (Lock,
+     * GetDC) waits for its upload. slot_count 0 = not set up yet, -1 = could
+     * not be (single buffer).
      */
     int slot_count;
     BYTE* slot_bits[3];
@@ -110,8 +109,6 @@ typedef struct
         HANDLE thread;
         LONG surface_updated;
     } render;
-
-    DWORD(WINAPI* renderer)(void);
 } DDSTATE;
 
 typedef struct
@@ -131,12 +128,6 @@ typedef struct
 extern DDSTATE g_ddraw;
 extern CONFIG g_config;
 
-/* our own module calls the real functions, hooks only patch the game's modules */
-#define real_LoadLibraryA LoadLibraryA
-#define real_GetProcAddress GetProcAddress
-#define real_GetCursorPos GetCursorPos
-#define real_ScreenToClient ScreenToClient
-
 void core_init();
 void core_set_window(HWND hwnd, BOOL exclusive);
 void core_set_mode(int width, int height, int bpp);
@@ -145,7 +136,12 @@ void core_set_mode(int width, int height, int bpp);
 void core_set_windowed(BOOL windowed);
 void core_signal_frame();
 BOOL dd_is_surface(void* p);    /* one of our IDirectDrawSurface7 objects */
+
+/* the coordinate and window hooks into the game's modules loaded so far */
 void core_hook_all();
+
+/* a setting written to ddraw.ini */
+void core_ini_int(const char* key, int value);
 
 /* the surface whose pixel memory contains p, or NULL */
 SURFACE* core_surface_from_bits(const void* p);
@@ -162,11 +158,13 @@ void core_parallel_for(int count, PARALLELFN fn, void* ctx);
 /* game (logical) coordinates of the mouse */
 BOOL WINAPI fake_GetCursorPos(LPPOINT pt);
 
-/* blitting helpers */
-void blt_clean(BYTE* dst, int dst_x, int dst_y, int width, int height, int dst_pitch,
-    const BYTE* src, int src_x, int src_y, int src_pitch, int bpp);
-void blt_rgb565_to_rgba8888(DWORD* dst, int dst_x, int dst_y, int width, int height, int dst_pitch,
-    const WORD* src, int src_x, int src_y, int src_pitch);
+/* an RGB565 colour as X8R8G8B8 (BGRA in memory), each channel's top bits repeated below it */
+static inline DWORD rgb565_to_xrgb(DWORD c)
+{
+    DWORD r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+
+    return (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+}
 
 #ifdef __cplusplus
 }

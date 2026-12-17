@@ -44,8 +44,6 @@ typedef void(__attribute__((thiscall))* VIEWPAINTPROC)(BYTE* views, BYTE* dst);
 typedef BYTE*(__cdecl* CREATESBMPPROC)(int w, int h);
 typedef int(__attribute__((thiscall))* STRETCHPROC)(BYTE* self, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
     DWORD flags, int sw, int sh, void* clip);
-typedef BYTE*(__attribute__((thiscall))* PREPAREPROC)(BYTE* self, void* rect);
-typedef int(__attribute__((thiscall))* UNPREPAREPROC)(BYTE* self);
 typedef LONG(__fastcall* SAVEXBMPROC)(BYTE* self, void* edx, const char* name);
 typedef FILE*(__cdecl* FOPENPROC)(const char* name, const char* mode);
 
@@ -194,12 +192,20 @@ static DWORD WINAPI thumb_encode(LPVOID param)
         for (int i = 0; i < w * h; i++)
             memmove(out + i * 3, out + i * 4, 3);
 
-        unsigned error = lodepng_encode24_file(j->png, out, w, h);
+        /* written beside it, then put in its place: a dialog reading it meanwhile never finds part of it */
+        char tmp[sizeof(j->png) + 4];
 
-        if (!error)
+        sprintf(tmp, "%s.tmp", j->png);
+
+        unsigned error = lodepng_encode24_file(tmp, out, w, h);
+        BOOL placed = !error && MoveFileExA(tmp, j->png, MOVEFILE_REPLACE_EXISTING);
+
+        if (placed)
             poqhd_hdart_redrawn_file(j->hash, j->png);
+        else
+            DeleteFileA(tmp);
 
-        poqhd_log("thumb: %s %s\n", j->png, error ? lodepng_error_text(error) : "written");
+        poqhd_log("thumb: %s %s\n", j->png, error ? lodepng_error_text(error) : placed ? "written" : "not put in place");
     }
 
     free(out);
@@ -295,12 +301,12 @@ static LONG __fastcall thumb_save(BYTE* self, void* edx, const char* name)
 /* a 16 bit buffer's pixels (malloc), NULL if it is not one */
 static WORD* thumb_pixels(BYTE* buf, int w, int h)
 {
-    if (buf[0x40] != 16)
+    if (buf[DBUF_BPP] != 16)
         return NULL;
 
     WORD* px = malloc((size_t)w * h * 2);
-    BYTE* p = px ? ((PREPAREPROC)(*(void***)buf)[0x44 / 4])(buf, NULL) : NULL;
-    int pitch = *(int*)(buf + 0x5C);
+    BYTE* p = px ? poqhd_dbuf_lock(buf) : NULL;
+    int pitch = *(int*)(buf + DBUF_PITCH);
 
     if (p && abs(pitch) >= w * 2)
     {
@@ -314,7 +320,7 @@ static WORD* thumb_pixels(BYTE* buf, int w, int h)
     }
 
     if (p)
-        ((UNPREPAREPROC)(*(void***)buf)[0x48 / 4])(buf);
+        poqhd_dbuf_unlock(buf);
 
     return px;
 }
@@ -340,7 +346,7 @@ static BYTE* __cdecl thumb_make(void)
         return NULL;
 
     /* the middle of the view at the picture's shape */
-    int sw = *(int*)(src + 0xC), sh = *(int*)(src + 0x10);
+    int sw = *(int*)(src + DBUF_W), sh = *(int*)(src + DBUF_H);
     int cw = sw, ch = sh;
 
     if (sw * THUMB_H > sh * THUMB_W)
@@ -356,14 +362,7 @@ static BYTE* __cdecl thumb_make(void)
     void** vtbl = *(void***)dst;
 
     if (!g_save_orig)
-    {
-        DWORD old_protect;
-
-        g_save_orig = (SAVEXBMPROC)vtbl[0x40 / 4];
-        VirtualProtect(&vtbl[0x40 / 4], 4, PAGE_READWRITE, &old_protect);
-        vtbl[0x40 / 4] = (void*)thumb_save;
-        VirtualProtect(&vtbl[0x40 / 4], 4, old_protect, &old_protect);
-    }
+        g_save_orig = (SAVEXBMPROC)poqhd_patch_ptr(&vtbl[0x40 / 4], (void*)thumb_save);
 
     /* what the GPU draws it from: the view's records and pixels */
     if (poqhd_gpu_draw())
@@ -389,11 +388,7 @@ void poqhd_thumb_init()
 
     HMODULE gfx = GetModuleHandleA("Gfx3D.dll");
     BYTE* call = g_base + RVA_THUMB_CALL;
-    BYTE* target = call[0] == 0xE8 ? call + 5 + *(int*)(call + 1) : NULL;
-
-    /* through its jump */
-    if (target && target[0] == 0xE9)
-        target = target + 5 + *(int*)(target + 1);
+    BYTE* target = call[0] == 0xE8 ? poqhd_jump_target(call + 5 + *(int*)(call + 1)) : NULL;   /* through its jump */
 
     g_create_sbmp = gfx ? (CREATESBMPPROC)GetProcAddress(gfx, "?CreateSbmp@@YAPAVSBMP@@HH@Z") : NULL;
 
@@ -416,11 +411,6 @@ void poqhd_thumb_init()
     if (!g_delete)
         poqhd_log("thumb: DeleteFileA import not found, a deleted save's redrawn thumbnails stay\n");
 
-    DWORD old_protect;
-
-    VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(int*)(call + 1) = (int)((BYTE*)thumb_make - (call + 5));
-    VirtualProtect(call, 5, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    poqhd_patch_rel32(call, (void*)thumb_make);
     poqhd_log("thumb: the middle of the view, redrawn beside the save\n");
 }

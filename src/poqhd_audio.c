@@ -4,7 +4,7 @@
  * The game's music player (an OpenAL source driven through freealut) loads
  * every track it plays into one AL buffer with alutCreateBufferFromFile and
  * never frees it: after a long session the cache holds most of the ~392 MB in
- * Music\, inside a process that is not large address aware.
+ * Music\, inside a 32 bit process.
  *
  * Play / Stop / IsPlaying are replaced with a player that streams the same
  * WAV files through the same AL source in short buffers. Behaviour is kept:
@@ -387,23 +387,6 @@ static BOOL __cdecl poqhd_alut_exit()
     return g_alut_exit();
 }
 
-/* redirects an E9 thunk that must currently jump to expected_rva, returns the old target */
-static void* poqhd_thunk(BYTE* base, DWORD thunk_rva, DWORD expected_rva, void* hook)
-{
-    BYTE* thunk = base + thunk_rva;
-
-    if (thunk[0] != 0xE9 || thunk + 5 + *(int*)(thunk + 1) != base + expected_rva)
-        return NULL;
-
-    DWORD old_protect;
-    VirtualProtect(thunk + 1, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(int*)(thunk + 1) = (int)((BYTE*)hook - (thunk + 5));
-    VirtualProtect(thunk + 1, 4, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), thunk, 5);
-
-    return base + expected_rva;
-}
-
 void poqhd_audio_init()
 {
     if (!g_poqhd.music_stream)
@@ -449,7 +432,7 @@ void poqhd_audio_init()
     {
         BYTE* t = base + thunks[i][0];
 
-        if (t[0] != 0xE9 || t + 5 + *(int*)(t + 1) != base + thunks[i][1])
+        if (poqhd_jump_target(t) != base + thunks[i][1])
         {
             poqhd_log("music: unexpected code at %08X, streaming disabled\n", (unsigned)thunks[i][0]);
             return;
@@ -466,10 +449,10 @@ void poqhd_audio_init()
 
     CloseHandle(thread);
 
-    g_alut_exit = (ALUTEXIT)poqhd_thunk(base, RVA_THUNK_ALUTEXIT, RVA_ALUTEXIT, (void*)poqhd_alut_exit);
-    poqhd_thunk(base, RVA_THUNK_STOP, RVA_STOP, (void*)poqhd_music_stop);
-    poqhd_thunk(base, RVA_THUNK_ISPLAYING, RVA_ISPLAYING, (void*)poqhd_music_is_playing);
-    poqhd_thunk(base, RVA_THUNK_PLAY, RVA_PLAY, (void*)poqhd_music_play);
+    g_alut_exit = (ALUTEXIT)poqhd_patch_thunk(base, RVA_THUNK_ALUTEXIT, RVA_ALUTEXIT, (void*)poqhd_alut_exit);
+    poqhd_patch_thunk(base, RVA_THUNK_STOP, RVA_STOP, (void*)poqhd_music_stop);
+    poqhd_patch_thunk(base, RVA_THUNK_ISPLAYING, RVA_ISPLAYING, (void*)poqhd_music_is_playing);
+    poqhd_patch_thunk(base, RVA_THUNK_PLAY, RVA_PLAY, (void*)poqhd_music_play);
 
     poqhd_log("music: streaming%s\n", g_poqhd.music_loop ? ", seamless loop" : "");
 }

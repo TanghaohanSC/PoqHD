@@ -59,14 +59,16 @@ int main(int argc, char** argv)
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    char* text = malloc(size + 1);
+    char* text = size > 0 ? malloc(size) : NULL;
 
     if (!text || fread(text, 1, size, f) != (size_t)size)
+    {
+        fprintf(stderr, "hlslc: can not read %s\n", argv[1]);
         return 1;
+    }
 
     fclose(f);
 
-    /* file name for messages: the path as given */
     FILE* out = fopen(argv[2], "wb");
     int failed = 0;
 
@@ -95,6 +97,7 @@ int main(int argc, char** argv)
 
         D3DBLOB* code = NULL;
         D3DBLOB* errors = NULL;
+        /* argv[1]: the file name in the compiler's messages, the path as given */
         HRESULT hr = compile(text, size, argv[1], NULL, NULL, entry, colon + 1,
             OPTIMIZATION_LEVEL3 | WARNINGS_ARE_ERRORS, 0, &code, &errors);
 

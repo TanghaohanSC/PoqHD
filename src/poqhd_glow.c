@@ -12,10 +12,12 @@
  * (smoke, shadows) stay a 50% mix, in between is a smooth transition; the
  * result is dithered to 16 bit instead of truncated.
  *
- * The sprite is painted keyed and opaque over a copy of the area it covers,
- * the pixels that changed are its pixels; they are then blended with the copy.
- * If the sprite reaches past the area (an offset not accounted for), the area
- * is restored and painted as the original did.
+ * The sprite is painted keyed and opaque, clipped to the area it is to cover
+ * (with a margin), over a copy of it: the pixels that changed are its pixels,
+ * they are then blended with the copy. If the sprite is not where it was
+ * looked for (it reaches the margin's edge, or is not in the area: an offset
+ * not accounted for), the area is restored and it is painted as the original
+ * did.
  *
  * Scaled effects go through StretchPaint, see glow_stretch.
  */
@@ -33,31 +35,11 @@
 
 typedef int(__fastcall* FRAMEPAINTPROC)(BYTE* frames, void* edx, BYTE* dst, int x, int y, int flags, void* clip);
 typedef BYTE* (__fastcall* FRAMESPRITEPROC)(BYTE* entry, void* edx);
-typedef BYTE* (__fastcall* PREPAREPROC)(BYTE* self, void* edx, void* rect);
-typedef int(__fastcall* UNPREPAREPROC)(BYTE* self, void* edx);
 
 static FRAMEPAINTPROC g_frame_paint;
 static FRAMESPRITEPROC g_frame_sprite;
 static WORD* g_copy;
 static size_t g_copy_size;
-
-static const float BAYER4[16] =
-{
-    0 / 16.0f, 8 / 16.0f, 2 / 16.0f, 10 / 16.0f,
-    12 / 16.0f, 4 / 16.0f, 14 / 16.0f, 6 / 16.0f,
-    3 / 16.0f, 11 / 16.0f, 1 / 16.0f, 9 / 16.0f,
-    15 / 16.0f, 7 / 16.0f, 13 / 16.0f, 5 / 16.0f,
-};
-
-static BYTE* prepare(BYTE* buf)
-{
-    return ((PREPAREPROC)(*(void***)buf)[0x44 / 4])(buf, NULL, NULL);
-}
-
-static void unprepare(BYTE* buf)
-{
-    ((UNPREPAREPROC)(*(void***)buf)[0x48 / 4])(buf, NULL);
-}
 
 /* the glow blend of effect pixel s over background d (RGB565), dithered at (x, y) */
 static WORD glow(WORD d, WORD s, int x, int y)
@@ -76,7 +58,7 @@ static WORD glow(WORD d, WORD s, int x, int y)
     g += t * ((1 - (1 - dg) * (1 - sg)) - g);
     b += t * ((1 - (1 - db) * (1 - sb)) - b);
 
-    float k = BAYER4[(y & 3) * 4 + (x & 3)];
+    float k = (g_poqhd_bayer[y & 3][x & 3] - 8) / 256.0f;    /* 0..15/16 */
     int ri = (int)(r * 31 + k), gi = (int)(g * 63 + k), bi = (int)(b * 31 + k);
 
     ri = ri > 31 ? 31 : ri;
@@ -85,104 +67,131 @@ static WORD glow(WORD d, WORD s, int x, int y)
     return (WORD)(ri << 11 | gi << 5 | bi);
 }
 
-/* the effect's frame paint (0xA98332): frames, dst, x, y, flags, clip */
-static int __fastcall glow_frame_paint(BYTE* frames, void* edx, BYTE* dst, int x, int y, int flags, int* clip)
+/* a rectangle of a 16 bit drawing buffer */
+typedef struct
 {
-    if (!g_poqhd.effect_glow || flags != FLAG_HALF || !frames || !dst || dst[0x40] != 16)
-        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
+    BYTE* dst;
+    int x, y, w, h;
+} AREA;
 
-    /* where the sprite goes (as 0xB2E2E0 places it), with a margin all round */
-    BYTE* entry = *(BYTE**)frames + *(int*)(frames + 4) * 0x16;
-    BYTE* sprite = g_frame_sprite(entry, NULL);
-
-    if (!sprite)
-        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
-
-    int sx = x + *(short*)(entry + 0x0E) - *(short*)(entry + 0x12);
-    int sy = y + *(short*)(entry + 0x10) - *(short*)(entry + 0x14);
-    int sw = *(int*)(sprite + 0x0C), sh = *(int*)(sprite + 0x10);
-    int margin = 16;
-
-    int dw = *(int*)(dst + 0x0C), dh = *(int*)(dst + 0x10);
-    int x0 = max(sx - margin, 0), y0 = max(sy - margin, 0);
-    int x1 = min(sx + sw + margin, dw), y1 = min(sy + sh + margin, dh);
-
-    if (sw <= 0 || sh <= 0 || sw > 2048 || sh > 2048)
-        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
-
-    if (x1 <= x0 || y1 <= y0)
-        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
-
-    int w = x1 - x0, h = y1 - y0;
-    size_t need = (size_t)w * h;
+/* the area's pixels kept in g_copy */
+static BOOL area_save(const AREA* a)
+{
+    size_t need = (size_t)a->w * a->h;
 
     if (g_copy_size < need)
     {
         free(g_copy);
         g_copy = malloc(need * 2);
         g_copy_size = g_copy ? need : 0;
-
-        if (!g_copy)
-            return g_frame_paint(frames, edx, dst, x, y, flags, clip);
     }
 
-    BYTE* pixels = prepare(dst);
+    BYTE* pixels = g_copy ? poqhd_dbuf_lock(a->dst) : NULL;
 
     if (!pixels)
-        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
+        return FALSE;
 
-    int pitch = *(int*)(dst + 0x5C);
+    int pitch = *(int*)(a->dst + DBUF_PITCH);
 
-    for (int j = 0; j < h; j++)
-        memcpy(g_copy + j * w, pixels + (y0 + j) * pitch + x0 * 2, (size_t)w * 2);
+    for (int j = 0; j < a->h; j++)
+        memcpy(g_copy + j * a->w, pixels + (a->y + j) * pitch + a->x * 2, (size_t)a->w * 2);
 
-    unprepare(dst);
+    poqhd_dbuf_unlock(a->dst);
+    return TRUE;
+}
 
-    /* the sprite as it is, keyed and opaque */
-    int ret = g_frame_paint(frames, edx, dst, x, y, 0, clip);
-
-    pixels = prepare(dst);
+/*
+ * The pixels of the area a sprite painted keyed and opaque changed, blended
+ * with the kept ones. When it changed none, or one on an edge watched (1 left,
+ * 2 top, 4 right, 8 bottom: it reaches past the area), the area is given back
+ * its kept pixels instead: FALSE.
+ */
+static BOOL area_glow(const AREA* a, int edges)
+{
+    BYTE* pixels = poqhd_dbuf_lock(a->dst);
 
     if (!pixels)
-        return ret;
+        return TRUE;
 
-    /* a change on the border: the sprite reaches beyond the area, do it the original way */
-    BOOL outside = FALSE;
+    int pitch = *(int*)(a->dst + DBUF_PITCH), changed = 0, edge = 0;
 
-    for (int j = 0; j < h && !outside; j++)
+    for (int j = 0; j < a->h; j++)
     {
-        WORD* row = (WORD*)(pixels + (y0 + j) * pitch) + x0;
-        WORD* old = g_copy + j * w;
+        WORD* row = (WORD*)(pixels + (a->y + j) * pitch) + a->x;
+        WORD* old = g_copy + j * a->w;
 
-        if (j == 0 || j == h - 1)
-            outside = (y0 + j > 0 && y0 + j < dh - 1) && memcmp(row, old, (size_t)w * 2) != 0;
-        else
-            outside = (x0 > 0 && row[0] != old[0]) || (x1 < dw && row[w - 1] != old[w - 1]);
-    }
-
-    if (outside)
-    {
-        for (int j = 0; j < h; j++)
-            memcpy(pixels + (y0 + j) * pitch + x0 * 2, g_copy + j * w, (size_t)w * 2);
-
-        unprepare(dst);
-        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
-    }
-
-    for (int j = 0; j < h; j++)
-    {
-        WORD* row = (WORD*)(pixels + (y0 + j) * pitch) + x0;
-        WORD* old = g_copy + j * w;
-
-        for (int i = 0; i < w; i++)
+        for (int i = 0; i < a->w; i++)
         {
             if (row[i] != old[i])
-                row[i] = glow(old[i], row[i], x0 + i, y0 + j);
+            {
+                changed++;
+                edge |= (i == 0) | (j == 0) << 1 | (i == a->w - 1) << 2 | (j == a->h - 1) << 3;
+            }
         }
     }
 
-    unprepare(dst);
-    return ret;
+    BOOL ok = changed && !(edge & edges);
+
+    for (int j = 0; j < a->h; j++)
+    {
+        WORD* row = (WORD*)(pixels + (a->y + j) * pitch) + a->x;
+        WORD* old = g_copy + j * a->w;
+
+        if (!ok)
+            memcpy(row, old, (size_t)a->w * 2);
+        else
+            for (int i = 0; i < a->w; i++)
+                if (row[i] != old[i])
+                    row[i] = glow(old[i], row[i], a->x + i, a->y + j);
+    }
+
+    poqhd_dbuf_unlock(a->dst);
+    return ok;
+}
+
+/* the effect's frame paint (0xA98332): frames, dst, x, y, flags, clip (GRECT x, y, w, h or NULL) */
+static int __fastcall glow_frame_paint(BYTE* frames, void* edx, BYTE* dst, int x, int y, int flags, int* clip)
+{
+    if (!g_poqhd.effect_glow || flags != FLAG_HALF || !frames || !dst || dst[DBUF_BPP] != 16)
+        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
+
+    /* where the sprite goes (as 0xB2E2E0 places it) */
+    BYTE* entry = *(BYTE**)frames + *(int*)(frames + 4) * 0x16;
+    BYTE* sprite = g_frame_sprite(entry, NULL);
+    int sw = sprite ? *(int*)(sprite + DBUF_W) : 0, sh = sprite ? *(int*)(sprite + DBUF_H) : 0;
+
+    if (sw <= 0 || sh <= 0 || sw > 2048 || sh > 2048)
+        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
+
+    /* the area: the sprite with a margin all round, within dst and the clip; edges watched where the margin is inside them */
+    int mx0 = x + *(short*)(entry + 0x0E) - *(short*)(entry + 0x12) - 16;
+    int my0 = y + *(short*)(entry + 0x10) - *(short*)(entry + 0x14) - 16;
+    int mx1 = mx0 + sw + 32, my1 = my0 + sh + 32;
+    int cx0 = 0, cy0 = 0, cx1 = *(int*)(dst + DBUF_W), cy1 = *(int*)(dst + DBUF_H);
+
+    if (clip)
+    {
+        cx0 = max(cx0, clip[0]);
+        cy0 = max(cy0, clip[1]);
+        cx1 = min(cx1, clip[0] + clip[2]);
+        cy1 = min(cy1, clip[1] + clip[3]);
+    }
+
+    AREA a = { dst, max(mx0, cx0), max(my0, cy0) };
+    int edges = (mx0 > cx0) | (my0 > cy0) << 1 | (mx1 < cx1) << 2 | (my1 < cy1) << 3;
+
+    a.w = min(mx1, cx1) - a.x;
+    a.h = min(my1, cy1) - a.y;
+
+    if (a.w <= 0 || a.h <= 0 || !area_save(&a))
+        return g_frame_paint(frames, edx, dst, x, y, flags, clip);
+
+    /* the sprite as it is, keyed and opaque, within the area only */
+    int area_clip[4] = { a.x, a.y, a.w, a.h };
+    int ret = g_frame_paint(frames, edx, dst, x, y, 0, area_clip);
+
+    /* not where it was looked for (an offset not accounted for): painted as the original did */
+    return area_glow(&a, edges) ? ret : g_frame_paint(frames, edx, dst, x, y, flags, clip);
 }
 
 /*
@@ -200,11 +209,11 @@ static int __fastcall glow_stretch(BYTE* self, void* edx, BYTE* dst, int x, int 
 {
     STRETCHPROC orig = (STRETCHPROC)(*(void***)self)[0x1C / 4];
 
-    if (!g_poqhd.effect_glow || flags != FLAG_HALF || !dst || dst[0x40] != 16 || dw <= 0 || dh <= 0)
+    if (!g_poqhd.effect_glow || flags != FLAG_HALF || !dst || dst[DBUF_BPP] != 16 || dw <= 0 || dh <= 0)
         return orig(self, edx, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
 
     int x0 = max(x, 0), y0 = max(y, 0);
-    int x1 = min(x + dw, *(int*)(dst + 0x0C)), y1 = min(y + dh, *(int*)(dst + 0x10));
+    int x1 = min(x + dw, *(int*)(dst + DBUF_W)), y1 = min(y + dh, *(int*)(dst + DBUF_H));
 
     if (clip)
     {
@@ -214,58 +223,20 @@ static int __fastcall glow_stretch(BYTE* self, void* edx, BYTE* dst, int x, int 
         y1 = min(y1, clip[1] + clip[3]);
     }
 
-    if (x1 <= x0 || y1 <= y0)
+    AREA a = { dst, x0, y0, x1 - x0, y1 - y0 };
+
+    if (a.w <= 0 || a.h <= 0)
         return 1;
 
-    int w = x1 - x0, h = y1 - y0;
-    size_t need = (size_t)w * h;
-
-    if (g_copy_size < need)
-    {
-        free(g_copy);
-        g_copy = malloc(need * 2);
-        g_copy_size = g_copy ? need : 0;
-
-        if (!g_copy)
-            return orig(self, edx, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
-    }
-
-    BYTE* pixels = prepare(dst);
-
-    if (!pixels)
+    if (!area_save(&a))
         return orig(self, edx, dst, x, y, dw, dh, sx, sy, flags, sw, sh, clip);
-
-    int pitch = *(int*)(dst + 0x5C);
-
-    for (int j = 0; j < h; j++)
-        memcpy(g_copy + j * w, pixels + (y0 + j) * pitch + x0 * 2, (size_t)w * 2);
-
-    unprepare(dst);
 
     /* the scaled sprite, keyed and opaque (stays within its rectangle) */
     int ret = orig(self, edx, dst, x, y, dw, dh, sx, sy, 0, sw, sh, clip);
 
-    pixels = prepare(dst);
-
-    if (!pixels)
-        return ret;
-
-    for (int j = 0; j < h; j++)
-    {
-        WORD* row = (WORD*)(pixels + (y0 + j) * pitch) + x0;
-        WORD* old = g_copy + j * w;
-
-        for (int i = 0; i < w; i++)
-        {
-            if (row[i] != old[i])
-                row[i] = glow(old[i], row[i], x0 + i, y0 + j);
-        }
-    }
-
-    unprepare(dst);
+    area_glow(&a, 0);
     return ret;
 }
-
 /*
  * At 0xACD5C8 "push [ebp+8]; call [edi+1Ch]" (6 bytes) becomes "call stub; nop":
  * the stub pushes dst itself and continues in glow_stretch with ecx = the sprite.
@@ -295,11 +266,7 @@ void poqhd_glow_init()
     g_frame_paint = (FRAMEPAINTPROC)(base + RVA_FRAME_PAINT_THUNK);
     g_frame_sprite = (FRAMESPRITEPROC)(base + RVA_FRAME_SPRITE_THUNK);
 
-    DWORD old_protect;
-    VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(int*)(call + 1) = (int)((BYTE*)glow_frame_paint - (call + 5));
-    VirtualProtect(call + 1, 4, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    poqhd_patch_rel32(call, (void*)glow_frame_paint);
 
     /* scaled effects */
     BYTE* site = base + RVA_EFFECT_STRETCH_CALL;
@@ -310,12 +277,9 @@ void poqhd_glow_init()
         g_glow_stretch_target = (void*)glow_stretch;
 
         BYTE code[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
-        *(int*)(code + 1) = (int)((BYTE*)glow_stretch_stub - (site + 5));
 
-        VirtualProtect(site, 6, PAGE_EXECUTE_READWRITE, &old_protect);
-        memcpy(site, code, 6);
-        VirtualProtect(site, 6, old_protect, &old_protect);
-        FlushInstructionCache(GetCurrentProcess(), site, 6);
+        *(int*)(code + 1) = (int)((BYTE*)glow_stretch_stub - (site + 5));
+        poqhd_patch(site, code, 6);
     }
     else
     {

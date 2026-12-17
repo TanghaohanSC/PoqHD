@@ -15,6 +15,7 @@
  */
 #include <windows.h>
 #include <stdio.h>
+#include <math.h>
 #include "core.h"
 #include "poqhd.h"
 
@@ -38,6 +39,7 @@
 /* the game's settings panel class and what it uses */
 #define RVA_PANEL_VTABLE    0x1FA10C
 #define RVA_PANEL_MAP       0x1FA0B0    /* its message map: { base map, entries } */
+#define RVA_PANEL_GET_MAP   0x147450    /* its GetMessageMap: mov eax, <its map>; ret */
 #define RVA_GET_DLG_ITEM    0x180F80    /* thiscall (id) -> control */
 #define RVA_DDX_CHECK       0x184260    /* cdecl (data exchange, id, int* value) */
 #define RVA_SET_STATE       0x8A30      /* a control's state (a check box: checked), thiscall (state); a jump */
@@ -63,6 +65,11 @@ enum { TG_WEATHER, TG_GLOW, TG_MUSIC_LOOP, TG_DEBAND, TG_FPS, TG_HRTF, TG_SKIP_I
 static const char* g_choice_label[CH_COUNT] = { "显示方式", "画面比例", "界面大小", "画面放大", "帧同步" };
 static const char* g_toggle_label[TG_COUNT] = { "高清雨雪", "特效发光", "音乐无缝循环", "暗部去色带", "显示帧率", "耳机3D音效", "跳过片头", "高清文字" };
 
+static const WCHAR* const FILTERS[] = { L"最近邻", L"双线性", L"双三次", L"Lanczos" };      /* FILTER_* */
+static const WCHAR* const PACINGS[] = { L"标准", L"可变刷新率", L"锁定刷新率" };           /* frame_pacing */
+#define COUNT_OF(a) (int)(sizeof(a) / sizeof((a)[0]))
+_Static_assert(COUNT_OF(FILTERS) == FILTER_LANCZOS + 1, "a name per filter");
+
 static const int UI_SIZES[] = { 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
 #define UI_SIZE_COUNT 10
 static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200 };
@@ -72,6 +79,7 @@ static const int HEIGHTS[] = { 0 /* automatic */, 720, 900, 1080, 1200 };
 _Static_assert(CH_COUNT == SETTINGS_CHOICE_COUNT, "the panel picture has a box per chooser");
 static int g_choice[CH_COUNT];      /* CH_ASPECT: POQHD_ASPECT_*, CH_UI_SIZE: percent, the others an index */
 static int g_height;                /* 0: automatic */
+static int g_custom_width;          /* a size by hand (POQHD_ASPECT_CUSTOM): its width */
 static int g_toggle[TG_COUNT];
 
 typedef struct
@@ -103,16 +111,8 @@ static SETSTATEPROC g_set_state;
 static SETSTATEPROC g_check_box;
 static GETSTATEPROC g_get_state;
 static MESSAGE_MAP g_map;
-static MAP_ENTRY g_entries[3 * CH_COUNT + TG_COUNT + 7 + 5];
 
 /* ---- the settings ---- */
-
-static void settings_ini(const char* key, int value)
-{
-    char buf[16];
-    _snprintf(buf, sizeof(buf), "%d", value);
-    WritePrivateProfileStringA("PoqHD", key, buf, g_config.ini_path);
-}
 
 static int settings_ini_get(const char* key, int def)
 {
@@ -147,11 +147,12 @@ static void settings_hrtf_set(BOOL on)
 static void settings_load()
 {
     g_choice[CH_WINDOW] = g_config.windowed ? 1 : 0;
-    g_choice[CH_FILTER] = g_config.filter >= 0 && g_config.filter <= FILTER_LANCZOS ? g_config.filter : FILTER_LANCZOS;
+    g_choice[CH_FILTER] = g_config.filter;
     g_choice[CH_PACING] = g_poqhd.frame_pacing;
-    g_choice[CH_ASPECT] = settings_ini_get("aspect", POQHD_ASPECT_DISPLAY);
-    g_choice[CH_UI_SIZE] = settings_ini_get("ui_size", g_poqhd.ui_size);
+    g_custom_width = settings_ini_get("width", 0);
     g_height = settings_ini_get("height", 0);
+    g_choice[CH_ASPECT] = poqhd_aspect_of(settings_ini_get("aspect", POQHD_ASPECT_DISPLAY), g_custom_width, g_height);
+    g_choice[CH_UI_SIZE] = settings_ini_get("ui_size", g_poqhd.ui_size);
 
     g_toggle[TG_WEATHER] = g_poqhd.weather_hd;
     g_toggle[TG_GLOW] = g_poqhd.effect_glow;
@@ -177,7 +178,7 @@ static void settings_defaults()
     g_toggle[TG_MUSIC_LOOP] = 1;
     g_toggle[TG_DEBAND] = 1;
     g_toggle[TG_FPS] = 0;
-    g_toggle[TG_HRTF] = settings_hrtf() == 1;
+    g_toggle[TG_HRTF] = 0;
     g_toggle[TG_SKIP_INTRO] = 0;
     g_toggle[TG_HDTEXT] = 1;
 }
@@ -200,7 +201,7 @@ static int settings_shape()
 
 static void settings_step(int item, int dir)
 {
-    static const int counts[CH_COUNT] = { 2, POQHD_ASPECT_COUNT, 0, 4, 3 };
+    static const int counts[CH_COUNT] = { [CH_WINDOW] = 2, [CH_ASPECT] = POQHD_ASPECT_COUNT, [CH_FILTER] = COUNT_OF(FILTERS), [CH_PACING] = COUNT_OF(PACINGS) };
 
     if (item == CH_UI_SIZE)
     {
@@ -249,8 +250,6 @@ static void settings_step_height(int dir)
 
 static void settings_text(int item, WCHAR* s, int n)
 {
-    static const WCHAR* filters[] = { L"最近邻", L"双线性", L"双三次", L"Lanczos" };
-    static const WCHAR* pacing[] = { L"标准", L"可变刷新率", L"锁定刷新率" };
     int v = g_choice[item];
 
     switch (item)
@@ -259,16 +258,27 @@ static void settings_text(int item, WCHAR* s, int n)
         wcsncpy(s, v ? L"窗口" : L"无边框全屏", n);
         break;
     case CH_FILTER:
-        wcsncpy(s, filters[v], n);
+        wcsncpy(s, FILTERS[v], n);
         break;
     case CH_PACING:
-        wcsncpy(s, pacing[v], n);
+        wcsncpy(s, PACINGS[v], n);
         break;
     case CH_ASPECT:
         if (v == POQHD_ASPECT_DISPLAY)
         {
+            /* the common shape nearest the monitor's */
+            static const struct { float a; const WCHAR* name; } shapes[] =
+            {
+                { 4 / 3.0f, L"4:3" }, { 16 / 10.0f, L"16:10" }, { 16 / 9.0f, L"16:9" }, { 21 / 9.0f, L"21:9" }, { 32 / 9.0f, L"32:9" },
+            };
             float a = poqhd_display_aspect();
-            _snwprintf(s, n, L"自动 %s", a > 1.7f ? L"16:9" : a > 1.5f ? L"16:10" : L"4:3");
+            int k = 0;
+
+            for (int i = 1; i < COUNT_OF(shapes); i++)
+                if (fabsf(shapes[i].a - a) < fabsf(shapes[k].a - a))
+                    k = i;
+
+            _snwprintf(s, n, L"自动 %s", shapes[k].name);
         }
         else
             wcsncpy(s, v == POQHD_ASPECT_16_9 ? L"16:9" : v == POQHD_ASPECT_16_10 ? L"16:10" : L"自定义", n);
@@ -285,7 +295,9 @@ static void settings_height_text(WCHAR* s, int n)
 {
     int w, h;
 
-    if (g_height > 0)
+    if (g_choice[CH_ASPECT] == POQHD_ASPECT_CUSTOM)
+        _snwprintf(s, n, L"%d×%d", g_custom_width, g_height);
+    else if (g_height > 0)
         _snwprintf(s, n, L"%d×%d", poqhd_aspect_width(settings_shape(), g_height), g_height);
     else
     {
@@ -299,62 +311,66 @@ static void settings_height_text(WCHAR* s, int n)
 /* 确定: what the panel shows becomes the settings */
 static void settings_apply()
 {
-    int aspect = settings_ini_get("aspect", POQHD_ASPECT_DISPLAY);
     int height = settings_ini_get("height", 0);
+    int aspect = poqhd_aspect_of(settings_ini_get("aspect", POQHD_ASPECT_DISPLAY), settings_ini_get("width", 0), height);
     int ui_size = settings_ini_get("ui_size", g_poqhd.ui_size);
 
     if (g_choice[CH_FILTER] != g_config.filter)
     {
         g_config.filter = g_choice[CH_FILTER];
-        settings_ini("filter", g_config.filter);
+        core_ini_int("filter", g_config.filter);
     }
 
     if (g_choice[CH_PACING] != g_poqhd.frame_pacing)
     {
         g_poqhd.frame_pacing = g_choice[CH_PACING];
-        settings_ini("frame_pacing", g_poqhd.frame_pacing);
+        core_ini_int("frame_pacing", g_poqhd.frame_pacing);
     }
 
-    /* the size: on loading */
+    /* the size: on loading (one by hand stays as written: only the UI size) */
     if (g_choice[CH_ASPECT] != aspect || g_height != height || g_choice[CH_UI_SIZE] != ui_size)
     {
-        int w, h, shape = settings_shape();
+        if (g_choice[CH_ASPECT] != POQHD_ASPECT_CUSTOM)
+        {
+            int w, h;
 
-        if (g_height > 0)
-            w = poqhd_aspect_width(shape, g_height);
-        else
-            poqhd_auto_size(shape, &w, &h);
+            if (g_height > 0)
+                w = poqhd_aspect_width(g_choice[CH_ASPECT], g_height);
+            else
+                poqhd_auto_size(g_choice[CH_ASPECT], &w, &h);
 
-        settings_ini("aspect", g_choice[CH_ASPECT]);
-        settings_ini("height", g_height);
-        settings_ini("width", w);
-        settings_ini("ui_size", g_choice[CH_UI_SIZE]);
+            core_ini_int("aspect", g_choice[CH_ASPECT]);
+            core_ini_int("height", g_height);
+            core_ini_int("width", w);
+        }
+
+        core_ini_int("ui_size", g_choice[CH_UI_SIZE]);
         poqhd_set_size(g_choice[CH_ASPECT], g_height, g_choice[CH_UI_SIZE]);
     }
 
     if (g_toggle[TG_WEATHER] != g_poqhd.weather_hd)
-        settings_ini("weather_hd", g_poqhd.weather_hd = g_toggle[TG_WEATHER]);
+        core_ini_int("weather_hd", g_poqhd.weather_hd = g_toggle[TG_WEATHER]);
 
     if (g_toggle[TG_GLOW] != g_poqhd.effect_glow)
-        settings_ini("effect_glow", g_poqhd.effect_glow = g_toggle[TG_GLOW]);
+        core_ini_int("effect_glow", g_poqhd.effect_glow = g_toggle[TG_GLOW]);
 
     if (g_toggle[TG_MUSIC_LOOP] != g_poqhd.music_loop)
-        settings_ini("music_loop", g_poqhd.music_loop = g_toggle[TG_MUSIC_LOOP]);
+        core_ini_int("music_loop", g_poqhd.music_loop = g_toggle[TG_MUSIC_LOOP]);
 
     if (g_toggle[TG_DEBAND] != (g_poqhd.deband > 0))
-        settings_ini("deband", g_poqhd.deband = g_toggle[TG_DEBAND] ? 8 : 0);
+        core_ini_int("deband", g_poqhd.deband = g_toggle[TG_DEBAND] ? 8 : 0);
 
     if (g_toggle[TG_FPS] != g_poqhd.fps)
-        settings_ini("fps", g_poqhd.fps = g_toggle[TG_FPS]);
+        core_ini_int("fps", g_poqhd.fps = g_toggle[TG_FPS]);
 
     if (settings_hrtf() >= 0 && g_toggle[TG_HRTF] != settings_hrtf())
         settings_hrtf_set(g_toggle[TG_HRTF]);
 
     /* on the next start */
-    settings_ini("skip_intro", g_toggle[TG_SKIP_INTRO]);
+    core_ini_int("skip_intro", g_toggle[TG_SKIP_INTRO]);
 
     if (g_toggle[TG_HDTEXT] != g_poqhd.hdtext)
-        settings_ini("hdtext", g_poqhd.hdtext = g_toggle[TG_HDTEXT]);
+        core_ini_int("hdtext", g_poqhd.hdtext = g_toggle[TG_HDTEXT]);
 
     /* last: it restarts the renderer */
     if (g_choice[CH_WINDOW] != (g_config.windowed ? 1 : 0))
@@ -394,10 +410,12 @@ static void __fastcall settings_ddx(void* dlg, void* edx, void* dx)
 {
     g_ddx(dlg, edx, dx);
 
+    /* the panel as the game lays it out (our layout not read): without our controls */
+    if (!poqhd_menus_laid_out())
+        return;
+
     BOOL save = ((int*)dx)[1] != 0;
-#ifdef POQHD_DEV
-    poqhd_log("settings: data exchange %s, check box %p\n", save ? "from the panel" : "to the panel", g_get_item(dlg, NULL, ID_TOGGLE));
-#endif
+    POQHD_DEV_LOG("settings: data exchange %s, check box %p\n", save ? "from the panel" : "to the panel", g_get_item(dlg, NULL, ID_TOGGLE));
 
     if (!save)
         settings_load();
@@ -413,6 +431,8 @@ static int __fastcall settings_init(void* dlg, void* edx)
 {
     int r = g_init(dlg, edx);
 
+    if (!poqhd_menus_laid_out())
+        return r;
 
     /* the check boxes: as the panel makes its own */
     for (int i = 0; i < TG_COUNT; i++)
@@ -457,8 +477,11 @@ static const GAME_LABEL g_game_labels[] =
     { 441, 223, 283, 104 },     /* 目标被摧毁 */
     { 442, 403, 283, 104 },     /* 生命值过低 */
 };
-#define GAME_LABEL_COUNT 7
+#define GAME_LABEL_COUNT COUNT_OF(g_game_labels)
 #define LABEL_COUNT (TG_COUNT + GAME_LABEL_COUNT)
+
+/* the panel's message map: ◀ ▶ and the value of each chooser, the size chooser's three, the labels, 默认设置, the end */
+static MAP_ENTRY g_entries[3 * CH_COUNT + 3 + LABEL_COUNT + 1 + 1];
 
 static int settings_label_box(int i)
 {
@@ -515,7 +538,7 @@ static void __fastcall settings_on_defaults(void* dlg, void* edx)
 
 static const void* __fastcall settings_map(void* dlg, void* edx)
 {
-    return &g_map;
+    return poqhd_menus_laid_out() ? &g_map : g_map.base;
 }
 
 /* ---- the panel's lines in DialogInfo.ini ---- */
@@ -594,29 +617,17 @@ int poqhd_settings_lines(const char* section, char* buf, int size)
     return n < size ? n : 0;
 }
 
-
 /* ---- hooks ---- */
-
-static void settings_patch_slot(void** vtable, int slot, void* fn, void** orig)
-{
-    DWORD old_protect;
-
-    *orig = vtable[slot];
-    VirtualProtect(&vtable[slot], 4, PAGE_READWRITE, &old_protect);
-    vtable[slot] = fn;
-    VirtualProtect(&vtable[slot], 4, old_protect, &old_protect);
-}
 
 void poqhd_settings_init()
 {
     BYTE* base = (BYTE*)GetModuleHandleA(NULL);
     void** vtable = (void**)(base + RVA_PANEL_VTABLE);
     const MESSAGE_MAP* game_map = (const MESSAGE_MAP*)(base + RVA_PANEL_MAP);
-    void* map_fn = (BYTE*)base + 0x147450;      /* the panel's GetMessageMap: mov eax, <its map>; ret */
+    BYTE* map_fn = base + RVA_PANEL_GET_MAP;
 
-
-    /* the panel's class as expected: its GetMessageMap returns its map */
-    if (*(BYTE*)map_fn != 0xB8 || *(void**)((BYTE*)map_fn + 1) != (void*)game_map)
+    /* the panel's class as expected: its vtable's GetMessageMap (through its jump) returns its map */
+    if (poqhd_jump_target(vtable[SLOT_MAP]) != map_fn || map_fn[0] != 0xB8 || *(const void**)(map_fn + 1) != game_map)
     {
         poqhd_log("settings: the game's settings panel is not as expected, PoqHD's settings not added\n");
         return;
@@ -657,9 +668,8 @@ void poqhd_settings_init()
     g_map.base = game_map;
     g_map.entries = g_entries;
 
-    void* orig;
-    settings_patch_slot(vtable, SLOT_DDX, (void*)settings_ddx, (void**)&g_ddx);
-    settings_patch_slot(vtable, SLOT_INIT, (void*)settings_init, (void**)&g_init);
-    settings_patch_slot(vtable, SLOT_MAP, (void*)settings_map, &orig);
+    g_ddx = poqhd_patch_ptr(&vtable[SLOT_DDX], (void*)settings_ddx);
+    g_init = poqhd_patch_ptr(&vtable[SLOT_INIT], (void*)settings_init);
+    poqhd_patch_ptr(&vtable[SLOT_MAP], (void*)settings_map);
     poqhd_log("settings: PoqHD's settings in the game's settings panel\n");
 }

@@ -15,7 +15,9 @@
  *    simply counts as finished, as it did with VLC.
  *
  * The game's state machine moves on once will_play reports the player done;
- * Esc stops the playing video, which the game handles like its end.
+ * Esc stops the playing video, which the game handles like its end. Videos are
+ * stopped on the game's thread only: libvlc's stop waits for its video window,
+ * which is the game window's child.
  */
 #include <windows.h>
 #include <string.h>
@@ -62,6 +64,7 @@ typedef struct
     void* hwnd;
     void* real;             /* real libvlc player (fallback) */
     void* mf;               /* Media Foundation playback */
+    BOOL skip;              /* skip_intro: a publisher logo, stopped once it has started */
 } VPLAYER;
 
 static CRITICAL_SECTION g_cs;
@@ -116,37 +119,19 @@ static BOOL file_exists(const char* path)
     return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
 }
 
-/* skip_intro=1: the publisher logos are stopped once they have started */
-static DWORD WINAPI skip_intro_thread(LPVOID param)
+/* whether the player plays: Media Foundation's or libvlc's */
+static BOOL video_playing(VPLAYER* mp)
 {
-    VPLAYER* mp = param;
+    return mp->mf ? poqhd_mf_playing(mp->mf) : mp->real && r_will_play(mp->real);
+}
 
-    for (int i = 0; i < 100; i++)
-    {
-        Sleep(20);
-        EnterCriticalSection(&g_cs);
+static void video_stop(VPLAYER* mp)
+{
+    if (mp->mf)
+        poqhd_mf_stop(mp->mf);
 
-        BOOL done = g_active != mp;
-
-        if (!done && mp->mf && poqhd_mf_playing(mp->mf))
-        {
-            poqhd_mf_stop(mp->mf);
-            done = TRUE;
-        }
-        else if (!done && mp->real && r_will_play(mp->real))
-        {
-            r_stop(mp->real);
-            done = TRUE;
-        }
-
-        LeaveCriticalSection(&g_cs);
-
-        if (done)
-            break;
-    }
-
-    poqhd_log("video: intro skipped\n");
-    return 0;
+    if (mp->real)
+        r_stop(mp->real);
 }
 
 /* --- the libvlc functions ----------------------------------------------------- */
@@ -302,14 +287,7 @@ static int __cdecl v_play(void* p)
         return 0;
     }
 
-    if (intro && g_poqhd.skip_intro)
-    {
-        HANDLE thread = CreateThread(NULL, 0, skip_intro_thread, mp, 0, NULL);
-
-        if (thread)
-            CloseHandle(thread);
-    }
-
+    mp->skip = intro && g_poqhd.skip_intro;
     return result;
 }
 
@@ -317,27 +295,24 @@ static int __cdecl v_will_play(void* p)
 {
     VPLAYER* mp = p;
 
-    if (!mp)
+    if (!mp || !video_playing(mp))
         return 0;
 
-    if (mp->mf)
-        return poqhd_mf_playing(mp->mf);
+    if (mp->skip)
+    {
+        mp->skip = FALSE;
+        video_stop(mp);
+        poqhd_log("video: intro skipped\n");
+        return 0;
+    }
 
-    return mp->real ? r_will_play(mp->real) : 0;
+    return 1;
 }
 
 static void __cdecl v_stop(void* p)
 {
-    VPLAYER* mp = p;
-
-    if (!mp)
-        return;
-
-    if (mp->mf)
-        poqhd_mf_stop(mp->mf);
-
-    if (mp->real)
-        r_stop(mp->real);
+    if (p)
+        video_stop(p);
 }
 
 static void __cdecl v_player_release(void* p)
@@ -375,14 +350,9 @@ BOOL poqhd_video_key(WPARAM key)
 
     VPLAYER* mp = g_active;
 
-    if (mp && mp->mf && poqhd_mf_playing(mp->mf))
+    if (mp && video_playing(mp))
     {
-        poqhd_mf_stop(mp->mf);
-        skipped = TRUE;
-    }
-    else if (mp && mp->real && r_will_play(mp->real))
-    {
-        r_stop(mp->real);
+        video_stop(mp);
         skipped = TRUE;
     }
 
@@ -445,25 +415,11 @@ void poqhd_video_early()
     }
 
     /* all imports or none: the game must never mix our objects with libvlc's */
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
-    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     void** slots[32] = { 0 };
-
-    for (IMAGE_IMPORT_DESCRIPTOR* d = (void*)(base + dir->VirtualAddress); d->Name; d++)
-    {
-        for (void** slot = (void**)(base + d->FirstThunk); *slot; slot++)
-        {
-            for (int i = 0; i < n; i++)
-            {
-                if (fns[i].hook && *slot == *fns[i].real)
-                    slots[i] = slot;
-            }
-        }
-    }
 
     for (int i = 0; i < n; i++)
     {
-        if (fns[i].hook && !slots[i])
+        if (fns[i].hook && !(slots[i] = poqhd_import_slot((HMODULE)base, "libvlc.dll", fns[i].name)))
         {
             poqhd_log("video: import of %s not found, videos left as they are\n", fns[i].name);
             return;
@@ -474,13 +430,8 @@ void poqhd_video_early()
 
     for (int i = 0; i < n; i++)
     {
-        if (!fns[i].hook)
-            continue;
-
-        DWORD old_protect;
-        VirtualProtect(slots[i], 4, PAGE_READWRITE, &old_protect);
-        *slots[i] = fns[i].hook;
-        VirtualProtect(slots[i], 4, old_protect, &old_protect);
+        if (fns[i].hook)
+            poqhd_patch_ptr(slots[i], fns[i].hook);
     }
 
     g_hooked = TRUE;

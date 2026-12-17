@@ -31,7 +31,7 @@ typedef struct
     LONG ref;
 } DDOBJ;
 
-static void* g_dd1_vtbl[22];
+static void* g_dd1_vtbl[23];       /* IDirectDraw, up to WaitForVerticalBlank */
 static void* g_dd7_vtbl[30];
 static void* g_dds_vtbl[49];
 
@@ -39,6 +39,7 @@ BOOL dd_is_surface(void* p)
 {
     return p && !IsBadReadPtr(p, sizeof(SURFACE)) && ((SURFACE*)p)->lpVtbl == g_dds_vtbl;
 }
+
 static void* g_ddc_vtbl[9];
 
 static int g_surface_log;
@@ -122,55 +123,45 @@ BOOL core_surface_light_alloc(SURFACE* s)
     return TRUE;
 }
 
-/* the renderer must not GPU light pixels of the primary written by anything but the frame copy */
-static void dd_gl_invalidate(SURFACE* s, const RECT* rc)
-{
-    if (!s->primary || !s->gl || !s->gl_valid)
-        return;
-
-    if (!rc)
-    {
-        s->gl_valid = FALSE;
-        return;
-    }
-
-    RECT r = { 0, 0, s->width, s->height };
-    IntersectRect(&r, &r, rc);
-
-    for (int y = r.top; y < r.bottom; y++)
-        for (int x = r.left; x < r.right; x++)
-            s->gl[y * s->width + x] = (DWORD)LIGHT_NONE << 16;
-}
 /*
- * The same for the frame's records: the game drawing on the primary itself
- * (not the frame copy) changes the latest frame, whose records were taken with
- * it; there they no longer say what is drawn. All of it: no records (the GPU
- * shows the frame as it is); a part: the frame shows through there.
+ * The game drawing on the primary itself, not by a whole frame copy (see
+ * dd_present_frame), changes the frame on it, in rc (NULL: all of it). There
+ * the records taken with the frame no longer say what is drawn: all of it, none
+ * are left (the GPU shows the frame as it is); a part, the frame shows through
+ * there. Nor may the renderer GPU light those pixels, unless lit: a 16 bit copy
+ * fills the light buffer itself. Between dd_draw_begin and dd_draw_end.
  */
-static void dd_hd_invalidate(SURFACE* s, const RECT* rc)
+static void dd_drawn(SURFACE* s, const RECT* rc, BOOL lit)
 {
-    if (!s->primary || s->slot_count <= 0)
+    RECT all = { 0, 0, (LONG)s->width, (LONG)s->height }, r = all;
+
+    if (!s->primary || (rc && !IntersectRect(&r, &all, rc)))
         return;
 
-    EnterCriticalSection(&g_ddraw.cs);
-
-    POQHD_ART_LIST* l = s->slot_latest >= 0 ? s->slot_hd[s->slot_latest] : NULL;
+    BOOL whole = EqualRect(&r, &all);
+    POQHD_ART_LIST* l = s->slot_count > 0 ? s->slot_hd[s->slot_latest] : s->hd;
 
     if (l && l->n)
     {
-        RECT r = { 0, 0, (LONG)s->width, (LONG)s->height };
-
-        if (rc)
-            IntersectRect(&r, &r, rc);
-
-        if (r.left <= 0 && r.top <= 0 && r.right >= (LONG)s->width && r.bottom >= (LONG)s->height)
+        if (whole)
             l->n = 0;
-        else if (!IsRectEmpty(&r))
+        else
             poqhd_hdart_list_other(l, s->width, s->height, r);
     }
 
-    LeaveCriticalSection(&g_ddraw.cs);
+    if (lit || !s->gl || !s->gl_valid)
+        return;
+
+    if (whole)
+        s->gl_valid = FALSE;
+    else
+    {
+        for (int y = r.top; y < r.bottom; y++)
+            for (int x = r.left; x < r.right; x++)
+                s->gl[y * s->width + x] = (DWORD)LIGHT_NONE << 16;
+    }
 }
+
 /* -------------------------------------------------------------------------
  * pixel formats
  */
@@ -235,10 +226,7 @@ static DWORD dd_convert(DWORD c, int from, int to)
         return c;
 
     if (from == 16)
-    {
-        DWORD r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
-        return (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
-    }
+        return rgb565_to_xrgb(c);
 
     return ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F);
 }
@@ -302,11 +290,7 @@ static void dd_convert_rows(void* ctx, int begin, int end)
         }
 
         for (; x < j->w; x++)
-        {
-            DWORD c = s[x];
-            DWORD r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
-            d[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
-        }
+            d[x] = rgb565_to_xrgb(s[x]);
 
         if (j->gl)
         {
@@ -354,6 +338,38 @@ static void dd_convert_rows(void* ctx, int begin, int end)
 
     _mm_sfence();
 }
+
+/* the frame copy lights on the GPU: the source has fresh light records of the engine's lighting */
+static BOOL dd_frame_lit(const SURFACE* src)
+{
+    return src->lt_expect && src->lt_fresh && g_poqhd.light_smooth == 2;
+}
+
+/*
+ * The frame copy: src's w x h at s (16 bit) to bits (32 bit), its light
+ * records along into gl when given (the pixels at the same place, gl_pitch
+ * apart).
+ */
+static void dd_frame_rows(BYTE* bits, int pitch, SURFACE* src, const RECT* s, int w, int h, DWORD* gl, int gl_pitch)
+{
+    CONVERTJOB j = { bits, pitch, src->surface + s->top * src->pitch + s->left * 2, src->pitch, w };
+
+    if (gl)
+    {
+        int o = s->top * (src->pitch / 2) + s->left;
+
+        j.lt_expect = src->lt_expect + o;
+        j.lt_unlit = src->lt_unlit + o;
+        j.lt_level = src->lt_level + o;
+        j.lt_pitch = src->pitch / 2;
+        j.gl = gl;
+        j.gl_pitch = gl_pitch;
+    }
+
+    core_parallel_for(h, dd_convert_rows, &j);
+    src->lt_fresh = FALSE;
+}
+
 typedef struct
 {
     SURFACE* dst;
@@ -484,14 +500,10 @@ static void dd_copy(SURFACE* dst, RECT* d, SURFACE* src, RECT* s, BOOL keyed, DW
 
         int w = d->right - d->left, h = d->bottom - d->top;
 
-        /* the game's frame: 16 bit back buffer to the 32 bit primary, every frame */
+        /* 16 bit to 32 bit: a part of the game's frame, or all of it when dd_present_frame can not take it */
         if (!keyed && src->bpp == 16 && dst->bpp == 32)
         {
-            CONVERTJOB j = {
-                dst->surface + d->top * dst->pitch + d->left * 4, dst->pitch,
-                src->surface + s->top * src->pitch + s->left * 2, src->pitch, w };
-
-            BOOL light = dst->primary && src->lt_expect && src->lt_fresh && g_poqhd.light_smooth == 2;
+            BOOL light = dst->primary && dd_frame_lit(src);
 
             if (light && !dst->gl)
             {
@@ -501,31 +513,21 @@ static void dd_copy(SURFACE* dst, RECT* d, SURFACE* src, RECT* s, BOOL keyed, DW
                     dst->slot_gl[dst->slot_latest] = dst->gl;
             }
 
-            if (light && dst->gl)
+            light = light && dst->gl;
+
+            /* outside the copied rectangle nothing is GPU lit */
+            if (light && (d->left || d->top || w != dst->width || h != dst->height))
             {
-                int o = s->top * (src->pitch / 2) + s->left;
-
-                j.lt_expect = src->lt_expect + o;
-                j.lt_unlit = src->lt_unlit + o;
-                j.lt_level = src->lt_level + o;
-                j.lt_pitch = src->pitch / 2;
-                j.gl = dst->gl + d->top * dst->width + d->left;
-                j.gl_pitch = dst->width;
-
-                /* outside the copied rectangle nothing is GPU lit */
-                if (d->left || d->top || w != dst->width || h != dst->height)
-                {
-                    for (int i = 0; i < dst->width * dst->height; i++)
-                        dst->gl[i] = (DWORD)LIGHT_NONE << 16;
-                }
+                for (int i = 0; i < dst->width * dst->height; i++)
+                    dst->gl[i] = (DWORD)LIGHT_NONE << 16;
             }
 
-            core_parallel_for(h, dd_convert_rows, &j);
+            dd_frame_rows(dst->surface + d->top * dst->pitch + d->left * 4, dst->pitch, src, s, w, h,
+                light ? dst->gl + d->top * dst->width + d->left : NULL, dst->width);
 
             if (dst->primary)
-                dst->gl_valid = light && dst->gl;
+                dst->gl_valid = light;
 
-            src->lt_fresh = FALSE;
             return;
         }
 
@@ -648,13 +650,28 @@ static void dd_copy(SURFACE* dst, RECT* d, SURFACE* src, RECT* s, BOOL keyed, DW
     }
 }
 
-static void dd_lock_pair(SURFACE* dst)
+/*
+ * The game drawing on dst. On the primary: under g_ddraw.cs, and not while the
+ * renderer uploads the latest frame without it (that is the one drawn on). A
+ * Lock is not held up so: the renderer may upload a frame with only some of
+ * the writes until Unlock, whose frame has them all.
+ */
+static void dd_draw_begin(SURFACE* dst)
 {
-    if (dst->primary)
+    if (!dst->primary)
+        return;
+
+    EnterCriticalSection(&g_ddraw.cs);
+
+    while (dst->slot_count > 0 && dst->slot_reading == dst->slot_latest)
+    {
+        LeaveCriticalSection(&g_ddraw.cs);
+        Sleep(1);
         EnterCriticalSection(&g_ddraw.cs);
+    }
 }
 
-static void dd_unlock_pair(SURFACE* dst)
+static void dd_draw_end(SURFACE* dst)
 {
     if (dst->primary)
     {
@@ -725,7 +742,6 @@ static ULONG WINAPI dds_Release(SURFACE* This)
             ddc_Release(This->clipper);
 
         dd_register(This, FALSE);
-        DeleteCriticalSection(&This->cs);
         if (This->slot_count > 0)
         {
             for (int i = 0; i < 3; i++)
@@ -801,27 +817,13 @@ static BOOL dd_present_frame(SURFACE* dst, SURFACE* src, const RECT* s)
 
     LeaveCriticalSection(&g_ddraw.cs);
 
-    CONVERTJOB j = { dst->slot_bits[w], dst->pitch, src->surface + s->top * src->pitch + s->left * 2, src->pitch, dst->width };
-    BOOL light = src->lt_expect && src->lt_fresh && g_poqhd.light_smooth == 2;
+    BOOL light = dd_frame_lit(src);
 
     if (light && !dst->slot_gl[w])
         dst->slot_gl[w] = _aligned_malloc((size_t)dst->width * dst->height * 4, 64);
 
     light = light && dst->slot_gl[w];
-
-    if (light)
-    {
-        int o = s->top * (src->pitch / 2) + s->left;
-
-        j.lt_expect = src->lt_expect + o;
-        j.lt_unlit = src->lt_unlit + o;
-        j.lt_level = src->lt_level + o;
-        j.lt_pitch = src->pitch / 2;
-        j.gl = dst->slot_gl[w];
-        j.gl_pitch = dst->width;
-    }
-
-    core_parallel_for(dst->height, dd_convert_rows, &j);
+    dd_frame_rows(dst->slot_bits[w], dst->pitch, src, s, dst->width, dst->height, light ? dst->slot_gl[w] : NULL, dst->width);
 
     /* the redrawn pictures on the frame go with it */
     if (src->hd && src->hd->n && s->left == 0 && s->top == 0)
@@ -830,7 +832,7 @@ static BOOL dd_present_frame(SURFACE* dst, SURFACE* src, const RECT* s)
             dst->slot_hd[w] = malloc(sizeof(POQHD_ART_LIST));
 
         if (dst->slot_hd[w])
-            *dst->slot_hd[w] = *src->hd;
+            poqhd_art_list_copy(dst->slot_hd[w], src->hd);
     }
     else if (dst->slot_hd[w])
     {
@@ -843,8 +845,6 @@ static BOOL dd_present_frame(SURFACE* dst, SURFACE* src, const RECT* s)
     dst->gl_valid = light;
     dst->slot_latest = w;
     LeaveCriticalSection(&g_ddraw.cs);
-
-    src->lt_fresh = FALSE;
     return TRUE;
 }
 
@@ -854,12 +854,17 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
     POQHD_TRACE("dd.Blt", src, This, dst_rect ? dst_rect->left : 0, dst_rect ? dst_rect->top : 0,
         dst_rect ? dst_rect->right - dst_rect->left : (int)This->width, dst_rect ? dst_rect->bottom - dst_rect->top : (int)This->height, flags);
 
+    if ((flags & (DDBLT_COLORFILL | DDBLT_KEYSRCOVERRIDE)) && !fx)
+        return DDERR_INVALIDPARAMS;
+
     if (dst_rect)
         d = *dst_rect;
 
+    /* the game's frame: its 16 bit back buffer, unkeyed */
+    BOOL frame = src && src->bpp == 16 && This->bpp == 32 && !(flags & (DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE | DDBLT_COLORFILL));
+
     /* the whole frame to the primary: triple buffered, see dd_present_frame */
-    if (This->primary && src && src->bpp == 16 && This->bpp == 32 && !(flags & (DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE | DDBLT_COLORFILL)) &&
-        d.left == 0 && d.top == 0 && d.right == This->width && d.bottom == This->height)
+    if (This->primary && frame && d.left == 0 && d.top == 0 && d.right == This->width && d.bottom == This->height)
     {
         RECT s = { 0, 0, src->width, src->height };
 
@@ -876,21 +881,13 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
             return DD_OK;
         }
     }
-    dd_lock_pair(This);
-
-    /* the frame copy (16 bit source, unkeyed) fills the GPU light buffer itself */
-    if (!(src && src->bpp == 16 && This->bpp == 32 && !(flags & (DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE | DDBLT_COLORFILL))))
-    {
-        dd_gl_invalidate(This, &d);
-        dd_hd_invalidate(This, &d);
-    }
+    dd_draw_begin(This);
+    dd_drawn(This, &d, frame);
 
     if (flags & DDBLT_COLORFILL)
     {
-        if (fx)
-            dd_fill(This, &d, fx->dwFillColor);
-
-        poqhd_hdart_fill(This, &d, fx ? fx->dwFillColor : 0);
+        dd_fill(This, &d, fx->dwFillColor);
+        poqhd_hdart_fill(This, &d, fx->dwFillColor);
     }
     else if (src)
     {
@@ -902,7 +899,7 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
         BOOL keyed = FALSE;
         DWORD key = 0;
 
-        if ((flags & DDBLT_KEYSRCOVERRIDE) && fx)
+        if (flags & DDBLT_KEYSRCOVERRIDE)
         {
             keyed = TRUE;
             key = fx->ddckSrcColorkey.dwColorSpaceLowValue;
@@ -917,7 +914,7 @@ static HRESULT WINAPI dds_Blt(SURFACE* This, LPRECT dst_rect, SURFACE* src, LPRE
         poqhd_hdart_blt(This, &d, src, &s, keyed);
     }
 
-    dd_unlock_pair(This);
+    dd_draw_end(This);
     return DD_OK;
 }
 
@@ -935,18 +932,13 @@ static HRESULT WINAPI dds_BltFast(SURFACE* This, DWORD x, DWORD y, SURFACE* src,
         s = *src_rect;
 
     RECT d = { (LONG)x, (LONG)y, (LONG)x + (s.right - s.left), (LONG)y + (s.bottom - s.top) };
+    BOOL keyed = (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey;
 
-    dd_lock_pair(This);
-
-    if (!(src->bpp == 16 && This->bpp == 32 && !((flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey)))
-    {
-        dd_gl_invalidate(This, &d);
-        dd_hd_invalidate(This, &d);
-    }
-
-    dd_copy(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey, src->colorkey);
-    poqhd_hdart_blt(This, &d, src, &s, (flags & DDBLTFAST_SRCCOLORKEY) && src->has_colorkey);
-    dd_unlock_pair(This);
+    dd_draw_begin(This);
+    dd_drawn(This, &d, src->bpp == 16 && This->bpp == 32 && !keyed);
+    dd_copy(This, &d, src, &s, keyed, src->colorkey);
+    poqhd_hdart_blt(This, &d, src, &s, keyed);
+    dd_draw_end(This);
     return DD_OK;
 }
 
@@ -975,12 +967,12 @@ static HRESULT WINAPI dds_GetAttachedSurface(SURFACE* This, LPDDSCAPS2 caps, voi
 
 static HRESULT WINAPI dds_GetBltStatus(SURFACE* This, DWORD f) { return DD_OK; }
 
+/* the first DWORD only: the surface's older interfaces, the same object, take a DDSCAPS of just that */
 static HRESULT WINAPI dds_GetCaps(SURFACE* This, LPDDSCAPS2 caps)
 {
     if (!caps)
         return DDERR_INVALIDPARAMS;
 
-    memset(caps, 0, sizeof(*caps));
     caps->dwCaps = This->caps;
     return DD_OK;
 }
@@ -1011,7 +1003,7 @@ static HRESULT WINAPI dds_GetColorKey(SURFACE* This, DWORD flags, LPDDCOLORKEY k
     return DD_OK;
 }
 
-/* GDI access through a DIB copy (the game uses it only for its own screenshots) */
+/* GDI access through a DIB copy (the game's only use, its own screenshot, is replaced by ours: core.c) */
 typedef struct
 {
     HDC dc;
@@ -1024,6 +1016,9 @@ static HRESULT WINAPI dds_GetDC(SURFACE* This, HDC* out)
 {
     if (!out)
         return DDERR_INVALIDPARAMS;
+
+    if (This->dc)
+        return DDERR_DCALREADYCREATED;
 
     struct { BITMAPINFOHEADER h; DWORD masks[3]; } bi;
     memset(&bi, 0, sizeof(bi));
@@ -1055,8 +1050,6 @@ static HRESULT WINAPI dds_GetDC(SURFACE* This, HDC* out)
     sdc->old = SelectObject(sdc->dc, sdc->bmp);
     memcpy(sdc->bits, This->surface, (size_t)This->pitch * This->height);
     *out = sdc->dc;
-
-    EnterCriticalSection(&This->cs);
     This->dc = sdc;
     return DD_OK;
 }
@@ -1069,19 +1062,15 @@ static HRESULT WINAPI dds_ReleaseDC(SURFACE* This, HDC dc)
         return DDERR_INVALIDPARAMS;
 
     GdiFlush();
+    dd_draw_begin(This);
     memcpy(This->surface, sdc->bits, (size_t)This->pitch * This->height);
+    dd_drawn(This, NULL, FALSE);
+    dd_draw_end(This);
     SelectObject(sdc->dc, sdc->old);
     DeleteObject(sdc->bmp);
     DeleteDC(sdc->dc);
     free(sdc);
     This->dc = NULL;
-    LeaveCriticalSection(&This->cs);
-    dd_gl_invalidate(This, NULL);
-    dd_hd_invalidate(This, NULL);
-
-    if (This->primary)
-        core_signal_frame();
-
     return DD_OK;
 }
 
@@ -1127,12 +1116,9 @@ static HRESULT WINAPI dds_Lock(SURFACE* This, LPRECT rect, LPDDSURFACEDESC2 desc
 static HRESULT WINAPI dds_Unlock(SURFACE* This, LPRECT rect)
 {
     POQHD_TRACE("dd.Unlock", NULL, This, 0, 0, 0, 0, 0);
-    dd_gl_invalidate(This, NULL);
-    dd_hd_invalidate(This, NULL);
-
-    if (This->primary)
-        core_signal_frame();
-
+    dd_draw_begin(This);
+    dd_drawn(This, NULL, FALSE);
+    dd_draw_end(This);
     return DD_OK;
 }
 
@@ -1328,7 +1314,6 @@ static HRESULT WINAPI dd_CreateSurface(DDOBJ* This, LPDDSURFACEDESC2 desc, SURFA
     s->lpVtbl = g_dds_vtbl;
     s->ref = 1;
     s->caps = (desc->dwFlags & DDSD_CAPS) ? desc->ddsCaps.dwCaps : DDSCAPS_OFFSCREENPLAIN;
-    InitializeCriticalSection(&s->cs);
 
     if (s->caps & DDSCAPS_PRIMARYSURFACE)
     {
@@ -1358,7 +1343,6 @@ static HRESULT WINAPI dd_CreateSurface(DDOBJ* This, LPDDSURFACEDESC2 desc, SURFA
     if (s->width <= 0 || s->height <= 0 || (s->bpp != 16 && s->bpp != 32))
     {
         poqhd_log("ddraw: CreateSurface %dx%d %dbpp caps %08X unsupported\n", s->width, s->height, s->bpp, (unsigned)s->caps);
-        DeleteCriticalSection(&s->cs);
         free(s);
         return DDERR_INVALIDPIXELFORMAT;
     }
@@ -1368,7 +1352,6 @@ static HRESULT WINAPI dd_CreateSurface(DDOBJ* This, LPDDSURFACEDESC2 desc, SURFA
 
     if (!s->surface)
     {
-        DeleteCriticalSection(&s->cs);
         free(s);
         return DDERR_OUTOFMEMORY;
     }

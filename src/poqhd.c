@@ -16,11 +16,9 @@ POQHD_CONFIG g_poqhd;
 
 static FILE* g_log;
 static BOOL g_applied;
-static BOOL g_applied_poq;   /* running inside Poq.exe */
 
 static void poqhd_patch_dialogs();
 static void poqhd_block_crash_upload();
-static void poqhd_patch_mp_check();
 
 void poqhd_log(const char* fmt, ...)
 {
@@ -34,43 +32,30 @@ void poqhd_log(const char* fmt, ...)
     fflush(g_log);
 }
 
-typedef struct
-{
-    DWORD rva;      /* address of the instruction */
-    BYTE prefix[6]; /* opcode + modrm + disp32 that must match */
-    DWORD orig;     /* original imm32 */
-    DWORD* value;   /* replacement */
-} IMM_PATCH;
-
 /*
- * Screen mode switch (two copies: 0x48D20 initial mode set, 0x4A7A0 mode change).
- * In-game mode = 显示模式 + 6; mode 8 is 1920x1080 fullscreen / 1705x960 windowed.
+ * The screen mode switch (two copies: 0x48D20 initial mode set, 0x4A7A0 mode
+ * change) sets each mode's size:
  *   mov dword ptr [ebx+228h], imm32   ; width
  *   mov dword ptr [ebx+22Ch], imm32   ; height
  */
-static BOOL poqhd_patch_imms(BYTE* base, IMM_PATCH* p, int count)
+BOOL poqhd_patch_size_imms(const DWORD* rvas, const DWORD* old, const DWORD* now, int n)
 {
-    for (int i = 0; i < count; i++)
-    {
-        BYTE* ins = base + p[i].rva;
+    BYTE* base = (BYTE*)GetModuleHandleA(NULL);
 
-        if (memcmp(ins, p[i].prefix, 6) != 0 || *(DWORD*)(ins + 6) != p[i].orig)
+    for (int i = 0; i < n; i++)
+    {
+        BYTE* ins = base + rvas[i];
+        DWORD disp = *(DWORD*)(ins + 2);
+
+        if (ins[0] != 0xC7 || ins[1] != 0x83 || (disp != 0x228 && disp != 0x22C) || *(DWORD*)(ins + 6) != old[i])
         {
-            poqhd_log("signature mismatch at rva %08X, unsupported Poq.exe build\n", (unsigned)p[i].rva);
+            poqhd_log("mode size: unexpected code at rva %08X, unsupported POQ.exe build\n", (unsigned)rvas[i]);
             return FALSE;
         }
     }
 
-    for (int i = 0; i < count; i++)
-    {
-        BYTE* ins = base + p[i].rva;
-        DWORD old_protect;
-
-        VirtualProtect(ins + 6, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-        *(DWORD*)(ins + 6) = *p[i].value;
-        VirtualProtect(ins + 6, 4, old_protect, &old_protect);
-        poqhd_log("rva %08X: %u -> %u\n", (unsigned)p[i].rva, (unsigned)p[i].orig, (unsigned)*p[i].value);
-    }
+    for (int i = 0; i < n; i++)
+        poqhd_patch(base + rvas[i] + 6, &now[i], 4);
 
     return TRUE;
 }
@@ -140,21 +125,17 @@ static void poqhd_patch_mode_select(BYTE* base)
         return;
     }
 
+    BYTE stores[26];
+
+    memcpy(stores, set32, 10);
+    memset(stores + 10, 0x90, 16);
+
     for (int i = 0; i < 2; i++)
     {
-        DWORD old_protect;
-
-        VirtualProtect(fixed[i], 10, PAGE_EXECUTE_READWRITE, &old_protect);
-        memcpy(fixed[i], set32, 10);
-        VirtualProtect(fixed[i], 10, old_protect, &old_protect);
-
-        VirtualProtect(listed[i], 26, PAGE_EXECUTE_READWRITE, &old_protect);
-        memcpy(listed[i], set32, 10);
-        memset(listed[i] + 10, 0x90, 16);
-        VirtualProtect(listed[i], 26, old_protect, &old_protect);
+        poqhd_patch(fixed[i], set32, 10);
+        poqhd_patch(listed[i], stores, 26);
     }
 
-    FlushInstructionCache(GetCurrentProcess(), NULL, 0);
     poqhd_log("display mode: any size, always 32 bpp (rva %X %X %X %X)\n", (unsigned)(fixed[0] - base),
         (unsigned)(fixed[1] - base), (unsigned)(listed[0] - base), (unsigned)(listed[1] - base));
 }
@@ -172,10 +153,11 @@ float poqhd_display_aspect()
 }
 
 /*
- * Automatic in-game size: 1920x1080, or 1920x1200 for a 16:10 shape (smaller
- * screens: their native size), scaled up to the screen. Every screen shows the
- * same part of the world; text, light, weather and the UI are still drawn at the
- * monitor's resolution, the UI size is a share of the screen.
+ * Automatic in-game size: 1080 high (1200 for shapes narrower than 16:9), as
+ * wide as the shape (1920x1080 at 16:9, wider screens wider; smaller screens:
+ * their native size), scaled up to the screen: screens of a shape show the
+ * same part of the world. Text, light, weather and the UI are still drawn at
+ * the monitor's resolution, the UI size is a share of the screen.
  */
 void poqhd_auto_size(int aspect, int* w, int* h)
 {
@@ -191,15 +173,15 @@ void poqhd_auto_size(int aspect, int* w, int* h)
 
     float shape = aspect == POQHD_ASPECT_DISPLAY ? (float)mw / mh : aspect == POQHD_ASPECT_16_10 ? 1.6f : 16.0f / 9.0f;
 
-    *h = min(mh, shape < 1.7f ? POQHD_MENU_MAX_HEIGHT : 1080);
+    *h = min(mh, shape < 1.7f ? POQHD_AUTO_HEIGHT_NARROW : POQHD_AUTO_HEIGHT);
     *w = aspect == POQHD_ASPECT_DISPLAY && mh <= *h ? mw : poqhd_aspect_width(aspect, *h);
     poqhd_limit_size(w, h);
 }
 
 /*
- * The settings panel and the automatic size go up to 1920x1080 / 1920x1200; larger
- * sizes only by hand in ddraw.ini, up to 3200 wide (at 3840 the camera can no
- * longer pan left): a wider one keeps its shape at 3200.
+ * Up to 3200 wide (at 3840 the camera can no longer pan left): a wider size
+ * (automatic on a very wide screen, or by hand in ddraw.ini) keeps its shape at
+ * 3200. The settings panel's sizes go up to 1920 wide.
  */
 void poqhd_limit_size(int* w, int* h)
 {
@@ -219,6 +201,15 @@ int poqhd_aspect_width(int aspect, int height)
     return ((int)(height * a + 4) / 8) * 8;
 }
 
+/* the shape ddraw.ini sets: by hand (-1) only with both sizes given, an unknown one automatic */
+int poqhd_aspect_of(int aspect, int width, int height)
+{
+    if (aspect == POQHD_ASPECT_CUSTOM)
+        return width > 0 && height > 0 ? POQHD_ASPECT_CUSTOM : POQHD_ASPECT_DISPLAY;
+
+    return aspect > POQHD_ASPECT_DISPLAY && aspect < POQHD_ASPECT_COUNT ? aspect : POQHD_ASPECT_DISPLAY;
+}
+
 /* UI windows relative to the world for a UI size in percent: 100% = the UI covers the same part of the screen at any resolution */
 float poqhd_ui_scale_for(int percent, int height)
 {
@@ -234,16 +225,15 @@ float poqhd_ui_scale_for(int percent, int height)
  */
 static DWORD* g_res_sites[8];       /* imm32 of the patched instructions: width, height, ... */
 static BOOL g_size_pending;
-static int g_pending_aspect, g_pending_height, g_pending_w, g_pending_h, g_pending_ui;
+static int g_pending_aspect, g_pending_w, g_pending_h, g_pending_ui;
 
 void poqhd_set_size(int aspect, int height, int ui_size)
 {
     int w = 0, h = height;
 
     /* a size set by hand in ddraw.ini stays as it is (only the UI size changes) */
-    if (aspect < POQHD_ASPECT_DISPLAY || aspect >= POQHD_ASPECT_COUNT)
+    if (aspect == POQHD_ASPECT_CUSTOM)
     {
-        aspect = POQHD_ASPECT_CUSTOM;
         w = g_poqhd.width;
         h = g_poqhd.height;
     }
@@ -255,7 +245,6 @@ void poqhd_set_size(int aspect, int height, int ui_size)
     poqhd_limit_size(&w, &h);
 
     g_pending_aspect = aspect;
-    g_pending_height = height;
     g_pending_w = w;
     g_pending_h = h;
     g_pending_ui = max(50, min(ui_size, 200));
@@ -263,11 +252,9 @@ void poqhd_set_size(int aspect, int height, int ui_size)
 
     for (int i = 0; i < 8 && g_res_sites[i]; i++)
     {
-        DWORD old_protect;
+        DWORD v = (i % 2) ? (DWORD)h : (DWORD)w;
 
-        VirtualProtect(g_res_sites[i], 4, PAGE_EXECUTE_READWRITE, &old_protect);
-        *g_res_sites[i] = (i % 2) ? (DWORD)h : (DWORD)w;
-        VirtualProtect(g_res_sites[i], 4, old_protect, &old_protect);
+        poqhd_patch(g_res_sites[i], &v, 4);
     }
 
     poqhd_log("PoqHD: next game %dx%d, UI %d%%\n", w, h, g_pending_ui);
@@ -281,7 +268,6 @@ void poqhd_size_commit(int w, int h)
 
     g_size_pending = FALSE;
     g_poqhd.aspect = g_pending_aspect;
-    g_poqhd.height_auto = g_pending_height <= 0;
     g_poqhd.width = w;
     g_poqhd.height = h;
     g_poqhd.ui_size = g_pending_ui;
@@ -296,25 +282,16 @@ static void poqhd_load_config()
     g_poqhd.width = GetPrivateProfileIntA("PoqHD", "width", 0, ini);
     g_poqhd.height = GetPrivateProfileIntA("PoqHD", "height", 0, ini);
 
-    /* aspect -1: any size by hand, width and height as written (both given) */
-    g_poqhd.aspect = GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_DISPLAY, ini);
+    /* aspect -1: any size by hand, width and height as written */
+    g_poqhd.aspect = poqhd_aspect_of(GetPrivateProfileIntA("PoqHD", "aspect", POQHD_ASPECT_DISPLAY, ini), g_poqhd.width, g_poqhd.height);
 
-    if (g_poqhd.aspect == POQHD_ASPECT_CUSTOM && (g_poqhd.width <= 0 || g_poqhd.height <= 0))
-        g_poqhd.aspect = POQHD_ASPECT_DISPLAY;
-
-    if (g_poqhd.aspect >= POQHD_ASPECT_DISPLAY && g_poqhd.aspect < POQHD_ASPECT_COUNT)
+    if (g_poqhd.aspect != POQHD_ASPECT_CUSTOM)
     {
         /* height 0: automatic */
-        g_poqhd.height_auto = g_poqhd.height <= 0;
-
-        if (g_poqhd.height_auto)
+        if (g_poqhd.height <= 0)
             poqhd_auto_size(g_poqhd.aspect, &g_poqhd.width, &g_poqhd.height);
         else
             g_poqhd.width = poqhd_aspect_width(g_poqhd.aspect, g_poqhd.height);
-    }
-    else
-    {
-        g_poqhd.aspect = POQHD_ASPECT_CUSTOM;
     }
 
     if (g_poqhd.width > POQHD_MAX_WIDTH && g_poqhd.height > 0)
@@ -339,7 +316,6 @@ static void poqhd_load_config()
         g_poqhd.light_smooth = 2;
     }
 
-    g_poqhd.filter_stretch = GetPrivateProfileIntA("PoqHD", "filter_stretch", 1, ini);
     g_poqhd.video_mp4 = GetPrivateProfileIntA("PoqHD", "video_mp4", 1, ini);
     g_poqhd.weather_hd = GetPrivateProfileIntA("PoqHD", "weather_hd", 1, ini);
     g_poqhd.effect_glow = GetPrivateProfileIntA("PoqHD", "effect_glow", 1, ini);
@@ -377,8 +353,6 @@ void poqhd_init()
     if (_strcmpi(g_config.process_file_name, "poq") != 0)
         return;
 
-    g_applied_poq = TRUE;
-
     char path[MAX_PATH];
     _snprintf(path, sizeof(path) - 1, "%spoqhd.log", g_config.game_path);
     g_log = fopen(path, "w");
@@ -405,13 +379,10 @@ void poqhd_init()
     poqhd_memlog_init();
 #ifdef POQHD_DEV
     poqhd_hang_init();
-#endif
-#ifdef POQHD_DEV
     poqhd_dev_init();
 #endif
     poqhd_patch_dialogs();
     poqhd_block_crash_upload();
-    poqhd_patch_mp_check();
     poqhd_patch_mode_select(base);
     poqhd_menus_init();
     poqhd_data_init();
@@ -419,25 +390,18 @@ void poqhd_init()
 
     if (g_poqhd.width > 0 && g_poqhd.height > 0)
     {
-        static const BYTE w228[6] = { 0xC7, 0x83, 0x28, 0x02, 0x00, 0x00 };
-        static const BYTE h22c[6] = { 0xC7, 0x83, 0x2C, 0x02, 0x00, 0x00 };
-        DWORD* w = (DWORD*)&g_poqhd.width;
-        DWORD* h = (DWORD*)&g_poqhd.height;
+        /* in-game mode = 显示模式 + 6; mode 8, 1920x1080 full screen and 1705x960 windowed, in both copies */
+        static const DWORD rvas[8] = { 0x48E8C, 0x48E96, 0x4A8CA, 0x4A8D4, 0x48E76, 0x48E80, 0x4A8B4, 0x4A8BE };
+        static const DWORD old[8] = { 1920, 1080, 1920, 1080, 1705, 960, 1705, 960 };
+        DWORD now[8];
 
-        IMM_PATCH res[] = {
-            { 0x48E8C, {0}, 1920, w }, { 0x48E96, {0}, 1080, h },
-            { 0x4A8CA, {0}, 1920, w }, { 0x4A8D4, {0}, 1080, h },
-            { 0x48E76, {0}, 1705, w }, { 0x48E80, {0}, 960, h },
-            { 0x4A8B4, {0}, 1705, w }, { 0x4A8BE, {0}, 960, h },
-        };
+        for (int i = 0; i < 8; i++)
+            now[i] = (i % 2) ? (DWORD)g_poqhd.height : (DWORD)g_poqhd.width;
 
-        for (int i = 0; i < (int)(sizeof(res) / sizeof(res[0])); i++)
-            memcpy(res[i].prefix, (i % 2) ? h22c : w228, 6);
-
-        if (poqhd_patch_imms(base, res, sizeof(res) / sizeof(res[0])))
+        if (poqhd_patch_size_imms(rvas, old, now, 8))
         {
             for (int i = 0; i < 8; i++)
-                g_res_sites[i] = (DWORD*)(base + res[i].rva + 6);
+                g_res_sites[i] = (DWORD*)(base + rvas[i] + 6);
 
             poqhd_log("in-game resolution patched to %dx%d\n", g_poqhd.width, g_poqhd.height);
         }
@@ -447,17 +411,14 @@ void poqhd_init()
 /*
  * Some prompts (e.g. "save will be overwritten") are real Win32 dialogs created
  * through MFC, drawn by Windows on top of the game at their 96 DPI pixel size,
- * which is tiny on a high DPI screen since cnc-ddraw makes the process DPI
- * aware. Popup dialogs are created DPI unaware with GDI scaling instead, so
+ * which is tiny on a high DPI screen since the process is per monitor DPI
+ * aware (core.c). Popup dialogs are created DPI unaware with GDI scaling instead, so
  * Windows scales them to the monitor DPI and still renders their text sharply.
+ * (mfc140, the game's MBCS MFC, creates them with the A function only.)
  */
-typedef HWND(WINAPI* CREATEDIALOGINDIRECTPARAMWPROC)(HINSTANCE, LPCDLGTEMPLATEW, HWND, DLGPROC, LPARAM);
 typedef HWND(WINAPI* CREATEDIALOGINDIRECTPARAMAPROC)(HINSTANCE, LPCDLGTEMPLATEA, HWND, DLGPROC, LPARAM);
-typedef DPI_AWARENESS_CONTEXT(WINAPI* SETTHREADDPIAWARENESSCONTEXTPROC)(DPI_AWARENESS_CONTEXT);
 
-static CREATEDIALOGINDIRECTPARAMWPROC g_create_dialog_w;
-static CREATEDIALOGINDIRECTPARAMAPROC g_create_dialog_a;
-static SETTHREADDPIAWARENESSCONTEXTPROC g_set_thread_dpi;
+static CREATEDIALOGINDIRECTPARAMAPROC g_create_dialog;
 
 static BOOL poqhd_dialog_is_popup(const void* tmpl)
 {
@@ -471,32 +432,95 @@ static BOOL poqhd_dialog_is_popup(const void* tmpl)
     return !(style & WS_CHILD);
 }
 
-static HWND WINAPI poqhd_CreateDialogIndirectParamW(HINSTANCE inst, LPCDLGTEMPLATEW tmpl, HWND parent, DLGPROC proc, LPARAM param)
-{
-    if (!g_set_thread_dpi || !poqhd_dialog_is_popup(tmpl))
-        return g_create_dialog_w(inst, tmpl, parent, proc, param);
-
-    DPI_AWARENESS_CONTEXT prev = g_set_thread_dpi(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
-    HWND hwnd = g_create_dialog_w(inst, tmpl, parent, proc, param);
-    g_set_thread_dpi(prev);
-    return hwnd;
-}
-
 static HWND WINAPI poqhd_CreateDialogIndirectParamA(HINSTANCE inst, LPCDLGTEMPLATEA tmpl, HWND parent, DLGPROC proc, LPARAM param)
 {
-    if (!g_set_thread_dpi || !poqhd_dialog_is_popup(tmpl))
-        return g_create_dialog_a(inst, tmpl, parent, proc, param);
+    if (!poqhd_dialog_is_popup(tmpl))
+        return g_create_dialog(inst, tmpl, parent, proc, param);
 
-    DPI_AWARENESS_CONTEXT prev = g_set_thread_dpi(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
-    HWND hwnd = g_create_dialog_a(inst, tmpl, parent, proc, param);
-    g_set_thread_dpi(prev);
+    DPI_AWARENESS_CONTEXT prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
+    HWND hwnd = g_create_dialog(inst, tmpl, parent, proc, param);
+    SetThreadDpiAwarenessContext(prev);
     return hwnd;
 }
 
-/* replaces a module's import of dll!func, returns the previous target */
+const BYTE g_poqhd_bayer[4][4] =
+{
+    {   8, 136,  40, 168 },
+    { 200,  72, 232, 104 },
+    {  56, 184,  24, 152 },
+    { 248, 120, 216,  88 },
+};
+
+BOOL poqhd_patch(void* at, const void* bytes, int n)
+{
+    DWORD old_protect;
+
+    if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old_protect))
+        return FALSE;
+
+    memcpy(at, bytes, n);
+    VirtualProtect(at, n, old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+    return TRUE;
+}
+
+void* poqhd_patch_ptr(void* slot, void* value)
+{
+    void* prev = *(void**)slot;
+
+    return poqhd_patch(slot, &value, sizeof(value)) ? prev : NULL;
+}
+
+void* poqhd_patch_rel32(BYTE* at, void* target)
+{
+    BYTE* prev = at + 5 + *(int*)(at + 1);
+    int rel = (int)((BYTE*)target - (at + 5));
+
+    return poqhd_patch(at + 1, &rel, 4) ? prev : NULL;
+}
+
+void* poqhd_patch_detour(BYTE* fn, const BYTE* prologue, int n, void* hook)
+{
+    BYTE* tramp;
+    BYTE jmp[5] = { 0xE9 };
+
+    if (n < 5 || n > 11 || memcmp(fn, prologue, n) != 0 ||
+        !(tramp = VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)))
+        return NULL;
+
+    memcpy(tramp, prologue, n);
+    tramp[n] = 0xE9;
+    *(int*)(tramp + n + 1) = (int)((fn + n) - (tramp + n + 5));
+    *(int*)(jmp + 1) = (int)((BYTE*)hook - (fn + 5));
+    return poqhd_patch(fn, jmp, 5) ? tramp : NULL;
+}
+
+BYTE* poqhd_jump_target(BYTE* at)
+{
+    return at[0] == 0xE9 ? at + 5 + *(int*)(at + 1) : at;
+}
+
+void* poqhd_patch_thunk(BYTE* module, DWORD thunk_rva, DWORD target_rva, void* hook)
+{
+    BYTE* t = module + thunk_rva;
+
+    return t[0] == 0xE9 && poqhd_jump_target(t) == module + target_rva ? poqhd_patch_rel32(t, hook) : NULL;
+}
+
 void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* hook)
 {
+    void** slot = poqhd_import_slot(mod, dll, func);
+
+    return slot ? poqhd_patch_ptr(slot, hook) : NULL;
+}
+
+void** poqhd_import_slot(HMODULE mod, const char* dll, const char* func)
+{
     BYTE* base = (BYTE*)mod;
+
+    if (!mod)
+        return NULL;
+
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
 
@@ -513,21 +537,12 @@ void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* h
 
         for (; names->u1.AddressOfData; names++, iat++)
         {
-            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
-                continue;
+            BOOL match = IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal) ?
+                IS_INTRESOURCE(func) && IMAGE_ORDINAL(names->u1.Ordinal) == (WORD)(UINT_PTR)func :
+                !IS_INTRESOURCE(func) && strcmp((char*)((IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name, func) == 0;
 
-            IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
-
-            if (strcmp((char*)ibn->Name, func) == 0)
-            {
-                void* prev = (void*)iat->u1.Function;
-                DWORD old_protect;
-
-                VirtualProtect(&iat->u1.Function, 4, PAGE_READWRITE, &old_protect);
-                iat->u1.Function = (DWORD)hook;
-                VirtualProtect(&iat->u1.Function, 4, old_protect, &old_protect);
-                return prev;
-            }
+            if (match)
+                return (void**)&iat->u1.Function;
         }
     }
 
@@ -537,18 +552,12 @@ void* poqhd_patch_import(HMODULE mod, const char* dll, const char* func, void* h
 static void poqhd_patch_dialogs()
 {
     HMODULE mfc = GetModuleHandleA("mfc140.dll");
-    g_set_thread_dpi = (SETTHREADDPIAWARENESSCONTEXTPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "SetThreadDpiAwarenessContext");
 
-    if (!mfc || !g_set_thread_dpi)
+    if (!mfc)
         return;
 
-    g_create_dialog_w = poqhd_patch_import(mfc, "USER32.dll", "CreateDialogIndirectParamW", (void*)poqhd_CreateDialogIndirectParamW);
-    g_create_dialog_a = poqhd_patch_import(mfc, "USER32.dll", "CreateDialogIndirectParamA", (void*)poqhd_CreateDialogIndirectParamA);
-
-    if (!g_create_dialog_a)
-        g_create_dialog_a = (CREATEDIALOGINDIRECTPARAMAPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "CreateDialogIndirectParamA");
-
-    poqhd_log("dialogs: DPI scaled popups (A %s, W %s)\n", g_create_dialog_a ? "ok" : "-", g_create_dialog_w ? "ok" : "-");
+    g_create_dialog = poqhd_patch_import(mfc, "USER32.dll", "CreateDialogIndirectParamA", (void*)poqhd_CreateDialogIndirectParamA);
+    poqhd_log("dialogs: DPI scaled popups %s\n", g_create_dialog ? "yes" : "NO (CreateDialogIndirectParamA import not found)");
 }
 
 /*
@@ -566,53 +575,12 @@ static void* WINAPI poqhd_InternetOpenA(LPCSTR agent, DWORD access, LPCSTR proxy
 
 static void poqhd_block_crash_upload()
 {
-    void** slot = (void**)((BYTE*)GetModuleHandleA(NULL) + 0x557D74);   /* POQ.exe import of WININET!InternetOpenA */
-    HMODULE wininet = GetModuleHandleA("wininet.dll");
-    void* real = wininet ? (void*)GetProcAddress(wininet, "InternetOpenA") : NULL;
-    DWORD old_protect;
-
-    if (!real || *slot != real)
-    {
-        poqhd_log("crash upload: import mismatch, not blocked\n");
-        return;
-    }
-
-    VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
-    *slot = (void*)poqhd_InternetOpenA;
-    VirtualProtect(slot, 4, old_protect, &old_protect);
-    poqhd_log("crash upload: blocked (local dumps kept)\n");
+    if (poqhd_patch_import(GetModuleHandleA(NULL), "WININET.dll", "InternetOpenA", (void*)poqhd_InternetOpenA))
+        poqhd_log("crash upload: blocked (local dumps kept)\n");
+    else
+        poqhd_log("crash upload: import not found, not blocked\n");
 }
 
-/*
- * The multiplayer button asks the publisher's server whether multiplayer is
- * activated for this machine (UIWndEx.dll ordinal 7: an HTTP request with the
- * machine's MAC address, made on the window's thread). The multiplayer
- * service is closed: the answer was always "no", after many seconds in which
- * the window stopped answering. It is now "no" at once, and nothing is sent;
- * the game shows its own "not open yet" message as before.
- */
-static char __cdecl poqhd_mp_check()
-{
-    poqhd_log("multiplayer: closed (the publisher's service is gone), not asked\n");
-    return 0;
-}
-static void poqhd_patch_mp_check()
-{
-    void** slot = (void**)((BYTE*)GetModuleHandleA(NULL) + 0x557B34);   /* POQ.exe import of UIWndEx.dll ordinal 7 */
-    HMODULE ui = GetModuleHandleA("UIWndEx.dll");
-    void* real = ui ? (void*)GetProcAddress(ui, "UIWndEx_IsEnableMutliPlayer") : NULL;
-    DWORD old_protect;
-
-    if (!real || *slot != real)
-    {
-        poqhd_log("multiplayer: import mismatch, check left as it was\n");
-        return;
-    }
-
-    VirtualProtect(slot, 4, PAGE_READWRITE, &old_protect);
-    *slot = (void*)poqhd_mp_check;
-    VirtualProtect(slot, 4, old_protect, &old_protect);
-}
 HMODULE poqhd_gfx_module()
 {
     return GetModuleHandleA("Gfx3D.dll");

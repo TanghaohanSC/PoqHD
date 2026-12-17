@@ -6,8 +6,8 @@
  * ANSI window and GDI functions. On a Windows whose language for non-Unicode
  * programs is not Chinese (Simplified) all of that turns into garbage.
  *
- * These replacements are imported by the game's modules instead (core.c,
- * g_hooks) and do the same with code page 936, so the game does not depend on
+ * These replacements are put into the game's modules' imports instead (core.c,
+ * with its own replacements) and do the same with code page 936, so the game does not depend on
  * the system language. They are only installed when the ANSI code page is not
  * 936 already (gbk_text=2 installs them anyway, for testing).
  *
@@ -40,10 +40,12 @@ static WCHAR* to_wide(const char* s, int n, WCHAR* buf, int buf_len, int* out_le
     int len = MultiByteToWideChar(GBK, 0, s, n, NULL, 0);
     WCHAR* w = len <= buf_len ? buf : malloc(len * sizeof(WCHAR));
 
-    if (!w)
+    /* nothing (or no memory): an empty string */
+    if (len <= 0 || !w)
     {
+        buf[0] = 0;
         *out_len = 0;
-        return NULL;
+        return buf;
     }
 
     MultiByteToWideChar(GBK, 0, s, n, w, len);
@@ -55,6 +57,22 @@ static void free_wide(WCHAR* w, WCHAR* buf)
 {
     if (w != buf)
         free(w);
+}
+
+/* UTF-16 -> GBK into s of n bytes, zero terminated: cut after the last character that fits; its length */
+static int to_gbk(const WCHAR* w, int wn, char* s, int n)
+{
+    int len = 0;
+
+    if (n <= 0)
+        return 0;
+
+    /* n - 1 = 0 would ask for the size instead */
+    while (n > 1 && wn > 0 && !(len = WideCharToMultiByte(GBK, 0, w, wn, s, n - 1, NULL, NULL)))
+        wn -= wn > 1 && IS_LOW_SURROGATE(w[wn - 1]) ? 2 : 1;
+
+    s[len] = 0;
+    return len;
 }
 
 /* --- kernel32 ----------------------------------------------------------------- */
@@ -127,11 +145,8 @@ static int WINAPI loc_GetWindowTextA(HWND hwnd, LPSTR s, int n)
         return 0;
 
     WCHAR buf[512];
-    int wn = GetWindowTextW(hwnd, buf, 512);
-    int len = WideCharToMultiByte(GBK, 0, buf, wn, s, n - 1, NULL, NULL);
 
-    s[len] = 0;
-    return len;
+    return to_gbk(buf, GetWindowTextW(hwnd, buf, 512), s, n);
 }
 
 static HWND WINAPI loc_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style, int x, int y, int w, int h,
@@ -172,11 +187,8 @@ static int WINAPI loc_LoadStringA(HINSTANCE inst, UINT id, LPSTR s, int n)
         return LoadStringA(inst, id, s, n);
 
     WCHAR buf[1024];
-    int wn = LoadStringW(inst, id, buf, 1024);
-    int len = WideCharToMultiByte(GBK, 0, buf, wn, s, n - 1, NULL, NULL);
 
-    s[len] = 0;
-    return len;
+    return to_gbk(buf, LoadStringW(inst, id, buf, 1024), s, n);
 }
 
 static int WINAPI loc_DrawTextA(HDC dc, LPCSTR s, int n, LPRECT rc, UINT fmt)

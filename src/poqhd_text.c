@@ -30,19 +30,31 @@ typedef int(__fastcall* FONTPAINTPROC)(
 static FONTPAINTPROC g_font_paint_orig;
 
 /*
- * The game's fonts (font\*.fnt): a 0xB4 byte head (height at 0x66, a row's
- * bytes at 0x68, a character's bytes at 0x69), then a bitmap per UTF-16 code
- * (rows of bits, 0 where there is ink), the last 0x20000 bytes two per code,
- * the first its advance.
+ * The game's fonts (font\*.fnt): a 0xB4 byte head (cell height at 0x66, a
+ * row's bytes at 0x68, a character's bytes at 0x69), then a bitmap per UTF-16
+ * code (rows of bits, 0 where there is ink), the last 0x20000 bytes two per
+ * code, the first its advance.
  */
+#define FONT_HEAD 0xB4
+
+/*
+ * The text drawn in place of the game's font has its CJK characters as large,
+ * where they are in the cell: the ink of the common ones together, the body of
+ * the script.
+ */
+static const WCHAR g_cjk_body[] = L"国经验的一是了我人有在中大不这上们来到说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实";
+
+/* by the game's font's cell height, made at init (read by any thread) */
+static float g_em[64];
+
 /* the rows a character's ink is on in a font file (top, bottom: past the last) */
-static BOOL poqhd_font_rows(HANDLE h, int row, int bytes, int ch, int* top, int* bottom)
+static BOOL font_rows(HANDLE h, int row, int bytes, int ch, int* top, int* bottom)
 {
     BYTE bits[256];
     DWORD got = 0;
     int rows = bytes / row, ink = 0, all = 0;
 
-    if (SetFilePointer(h, 0xB4 + ch * bytes, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
+    if (SetFilePointer(h, FONT_HEAD + ch * bytes, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
         !ReadFile(h, bits, bytes, &got, NULL) || got != (DWORD)bytes)
         return FALSE;
 
@@ -72,98 +84,68 @@ static BOOL poqhd_font_rows(HANDLE h, int row, int bytes, int ch, int* top, int*
     return *top >= 0;
 }
 
-BOOL poqhd_text_font_ref(int cell, POQHD_FONT_REF* out)
+/* a font file's cell height (0: none) and the rows the ink of its CJK characters is on (top, bottom: past the last) */
+static int font_file_ink(const char* name, int* top, int* bottom)
 {
-    static POQHD_FONT_REF refs[64];
-    static BYTE tried[64];
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    char* slash = n && n < MAX_PATH ? strrchr(path, '\\') : NULL;
 
-    if (cell <= 0 || cell >= 64)
-        return FALSE;
+    if (!slash || (size_t)(slash - path) + 6 + strlen(name) >= MAX_PATH)
+        return 0;
 
-    if (!tried[cell])
+    sprintf(slash + 1, "font\\%s", name);
+
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+
+    if (h == INVALID_HANDLE_VALUE)
+        return 0;
+
+    BYTE head[FONT_HEAD];
+    DWORD got = 0, size = GetFileSize(h, NULL);
+    int cell = 0;
+
+    *top = 255;
+    *bottom = -1;
+
+    if (ReadFile(h, head, sizeof(head), &got, NULL) && got == sizeof(head) && head[0x68] && head[0x69] &&
+        size > FONT_HEAD + 0x10000u * head[0x69])
     {
-        static const char* const names[] = { "13Point.fnt", "16Point.fnt", "24Point.fnt" };
-        char path[MAX_PATH];
-
-        tried[cell] = 1;
-
-        for (int i = 0; i < 3 && !refs[cell].ink_bottom; i++)
+        for (const WCHAR* c = g_cjk_body; *c; c++)
         {
-            DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
-            char* slash = n && n < MAX_PATH ? strrchr(path, '\\') : NULL;
+            int t, b;
 
-            if (!slash || (size_t)(slash - path) + 6 + strlen(names[i]) >= MAX_PATH)
-                continue;
-
-            sprintf(slash + 1, "font\\%s", names[i]);
-
-            HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-            BYTE head[0xB4];
-            DWORD got = 0, size = h != INVALID_HANDLE_VALUE ? GetFileSize(h, NULL) : 0;
-
-            if (h == INVALID_HANDLE_VALUE)
-                continue;
-
-            if (ReadFile(h, head, sizeof(head), &got, NULL) && got == sizeof(head) && *(WORD*)(head + 0x66) == cell &&
-                head[0x68] && head[0x69] && size > 0xB4 + 0x10000u * head[0x69])
+            if (font_rows(h, head[0x68], head[0x69], *c, &t, &b))
             {
-                POQHD_FONT_REF r = { 255, -1 };
-                const WCHAR* body = POQHD_CJK_BODY;
-
-                /* the CJK characters' ink together */
-                for (int k = 0; body[k]; k++)
-                {
-                    int t, b;
-
-                    if (poqhd_font_rows(h, head[0x68], head[0x69], body[k], &t, &b))
-                    {
-                        r.ink_top = min(r.ink_top, t);
-                        r.ink_bottom = max(r.ink_bottom, b);
-                    }
-                }
-
-                if (r.ink_bottom > r.ink_top)
-                {
-                    refs[cell] = r;
-                    poqhd_log("text: font %s: %d high, CJK on rows %d-%d\n", names[i], cell, r.ink_top, r.ink_bottom - 1);
-                }
+                *top = min(*top, t);
+                *bottom = max(*bottom, b);
             }
-
-            CloseHandle(h);
         }
+
+        if (*bottom > *top)
+            cell = *(WORD*)(head + 0x66);
     }
 
-    *out = refs[cell];
-    return out->ink_bottom > 0;
+    CloseHandle(h);
+    return cell;
 }
 
+float poqhd_text_em(int cell)
+{
+    return cell > 0 && cell < 64 ? g_em[cell] : 0;
+}
 
 /* CFontBuffer::GetCxFont(ch, font index) - __thiscall, ret 8: a character's advance, what the game lays its text out by */
 typedef int(__fastcall* FONTCXPROC)(void* self, void* edx, int ch, int font);
 static FONTCXPROC g_font_cx_orig;
 
-float poqhd_text_em(int cell)
+/* the cell height of a CFontBuffer's font (-1: its current one), 0: none */
+static int font_cell(void* self, int font)
 {
-    static float em[64];
-    static BYTE tried[64];
-    POQHD_FONT_REF ref;
-    float ink_h, ink_mid;
+    int fi = font == -1 ? *(int*)((BYTE*)self + 0x870) : font;
 
-    if (cell <= 0 || cell >= 64)
-        return 0;
-
-    if (!tried[cell])
-    {
-        tried[cell] = 1;
-
-        if (poqhd_text_font_ref(cell, &ref) && poqhd_dw_init(g_poqhd.text_font, g_poqhd.text_weight) &&
-            poqhd_dw_ref(POQHD_CJK_BODY, &ink_h, &ink_mid))
-            em[cell] = (ref.ink_bottom - ref.ink_top) / ink_h * g_poqhd.text_scale;
-    }
-
-    return em[cell];
+    return fi >= 0 && fi < 4 ? *(WORD*)((BYTE*)self + fi * 0xB4 + 0x8A) : 0;
 }
-
 /*
  * GPU drawing: the game lays its text out for the font it is drawn in (the
  * advances of its characters in it, to whole pixels), so its lines, their
@@ -172,8 +154,7 @@ float poqhd_text_em(int cell)
 static int __fastcall poqhd_font_cx(void* self, void* edx, int ch, int font)
 {
     static BYTE* adv[64];    /* by cell height: advance + 1, 0 not known yet */
-    int fi = font == -1 ? *(int*)((BYTE*)self + 0x870) : font;
-    int cell = fi >= 0 && fi < 4 ? *(WORD*)((BYTE*)self + fi * 0xB4 + 0x8A) : 0;
+    int cell = font_cell(self, font);
     float em = poqhd_gpu_draw() && g_poqhd.hdtext && ch > 0 && ch < 0x10000 ? poqhd_text_em(cell) : 0;
 
     if (em <= 0)
@@ -205,34 +186,21 @@ static int __fastcall poqhd_font_paint(
     if (!poqhd_gpu_draw() || !g_poqhd.hdtext)
         return g_font_paint_orig(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
 
-    int fi = font == -1 ? *(int*)((BYTE*)self + 0x870) : font;
-
     poqhd_hdart_text_begin();
     poqhd_hdart_text_char_start();
 
     int r = g_font_paint_orig(self, edx, dst, x, y, ch, fg, edge, mode, clip, font);
     int adv = g_font_cx_orig ? poqhd_font_cx(self, edx, ch & 0xFFFF, font) : r;
 
-    poqhd_hdart_text_char(dst, x, y, ch & 0xFFFF, fg, adv, *(WORD*)((BYTE*)self + fi * 0xB4 + 0x8A));
+    poqhd_hdart_text_char(dst, x, y, ch & 0xFFFF, fg, adv, font_cell(self, font));
     poqhd_hdart_text_end();
     return r;
 }
 
-/* Redirect an incremental-link thunk (E9 rel32) to hook, returns the original target */
+/* an export's incremental link thunk (E9 rel32) sent to hook: where it went, NULL if it is not one */
 static void* poqhd_redirect_thunk(BYTE* thunk, void* hook)
 {
-    if (!thunk || thunk[0] != 0xE9)
-        return NULL;
-
-    void* orig = thunk + 5 + *(int*)(thunk + 1);
-    DWORD old_protect;
-
-    VirtualProtect(thunk + 1, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-    *(int*)(thunk + 1) = (int)((BYTE*)hook - (thunk + 5));
-    VirtualProtect(thunk + 1, 4, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), thunk, 5);
-
-    return orig;
+    return thunk && thunk[0] == 0xE9 ? poqhd_patch_rel32(thunk, hook) : NULL;
 }
 
 void poqhd_text_init()
@@ -253,9 +221,25 @@ void poqhd_text_init()
 
     g_font_cx_orig = cx ? (FONTCXPROC)poqhd_redirect_thunk(cx, (void*)poqhd_font_cx) : NULL;
 
-    /* the game's two fonts, before either thread asks */
-    poqhd_text_em(13);
-    poqhd_text_em(16);
+    /* the game's fonts' sizes, before either thread asks */
+    static const char* const files[] = { "13Point.fnt", "16Point.fnt", "24Point.fnt" };
+    float ink_h;
+
+    if (poqhd_dw_init(g_poqhd.text_font, g_poqhd.text_weight) && poqhd_dw_ref(g_cjk_body, &ink_h))
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            int top, bottom, cell = font_file_ink(files[i], &top, &bottom);
+
+            /* the first file of a height */
+            if (cell > 0 && cell < 64 && !g_em[cell])
+            {
+                g_em[cell] = (bottom - top) / ink_h * g_poqhd.text_scale;
+                poqhd_log("text: font %s: %d high, CJK on rows %d-%d\n", files[i], cell, top, bottom - 1);
+            }
+        }
+    }
+
     poqhd_log("text: the game's text laid out %s\n", g_font_cx_orig ? "for the font it is drawn in" : "by its own font (GetCxFont not found)");
 
     poqhd_log("text: hook %s, font '%ls' scale %.2f weight %d\n",

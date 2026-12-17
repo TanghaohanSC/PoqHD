@@ -2,8 +2,7 @@
  * PoqHD menus at 16:9.
  *
  * The original shows its menus (every screen outside a game: the main menu,
- * its pages, loading) in an 800x600 display mode; PoqHD showed that
- * letterboxed, with a blurred fill at the sides. Here they are a 1280x720
+ * its pages, loading) in an 800x600 display mode. Here they are a 1280x720
  * page: the original's pictures, drawn 1:1, cover the same part of the
  * screen as the UI does in a game at UI size 100, and the GPU draws them
  * (their redrawn versions where there are) and the text at the screen's
@@ -19,7 +18,8 @@
  *   page without a layout yet) the game centres, as it centres dialogs.
  * - A page's background is replaced, when the game creates it, by the one
  *   made for the layout (PoqHD\hdart\<hash>_page.png, poqhd_hdart.c).
- */#include <windows.h>
+ */
+#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,12 +43,6 @@ static FOPENPROC g_fopen;
 static char g_layout_path[MAX_PATH];
 static BOOL g_layout_tried;
 static BOOL g_laid_out;
-
-void poqhd_menus_size(int* w, int* h)
-{
-    *w = g_menu_w;
-    *h = g_menu_h;
-}
 
 /* ---- the mode ---- */
 
@@ -78,56 +72,20 @@ static int __fastcall menus_mode_change_hook(BYTE* self, void* edx, int mode, in
     return r;
 }
 
-/* jmp to hook at fn (push ebp; mov ebp, esp; push -1), the trampoline runs those and goes on */
+/* hook at fn, which starts push ebp; mov ebp, esp; push -1: the trampoline that runs those and goes on */
 static void* menus_hook(BYTE* fn, void* hook)
 {
     static const BYTE prologue[5] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF };
-    DWORD old_protect;
 
-    if (memcmp(fn, prologue, 5) != 0)
-        return NULL;
-
-    BYTE* tramp = VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-
-    if (!tramp)
-        return NULL;
-
-    memcpy(tramp, prologue, 5);
-    tramp[5] = 0xE9;
-    *(int*)(tramp + 6) = (int)((fn + 5) - (tramp + 10));
-
-    VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old_protect);
-    fn[0] = 0xE9;
-    *(int*)(fn + 1) = (int)((BYTE*)hook - (fn + 5));
-    VirtualProtect(fn, 5, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), fn, 5);
-    return tramp;
+    return poqhd_patch_detour(fn, prologue, 5, hook);
 }
 
-static BOOL menus_patch_size(BYTE* base)
+static BOOL menus_patch_size()
 {
-    static const BYTE h22c[6] = { 0xC7, 0x83, 0x2C, 0x02, 0x00, 0x00 };
-    static const BYTE w228[6] = { 0xC7, 0x83, 0x28, 0x02, 0x00, 0x00 };
+    static const DWORD old[4] = { 600, 800, 600, 800 };
+    DWORD now[4] = { (DWORD)g_menu_h, (DWORD)g_menu_w, (DWORD)g_menu_h, (DWORD)g_menu_w };
 
-    for (int i = 0; i < 4; i++)
-    {
-        BYTE* ins = base + g_menu_sites[i];
-
-        if (memcmp(ins, (i % 2) ? w228 : h22c, 6) != 0 || *(DWORD*)(ins + 6) != ((i % 2) ? 800u : 600u))
-            return FALSE;
-    }
-
-    for (int i = 0; i < 4; i++)
-    {
-        BYTE* ins = base + g_menu_sites[i];
-        DWORD old_protect;
-
-        VirtualProtect(ins + 6, 4, PAGE_EXECUTE_READWRITE, &old_protect);
-        *(DWORD*)(ins + 6) = (i % 2) ? (DWORD)g_menu_w : (DWORD)g_menu_h;
-        VirtualProtect(ins + 6, 4, old_protect, &old_protect);
-    }
-
-    return TRUE;
+    return poqhd_patch_size_imms(g_menu_sites, old, now, 4);
 }
 
 /*
@@ -143,9 +101,7 @@ static int g_creating;
 
 static int __cdecl menus_dialog_create(const char* name, void** out, void* parent, int a, int b)
 {
-#ifdef POQHD_DEV
-    poqhd_log("menus: dialog %s\n", name ? name : "?");
-#endif
+    POQHD_DEV_LOG("menus: dialog %s\n", name ? name : "?");
     DWORD thread = g_creating_thread;
 
     g_creating_thread = GetCurrentThreadId();
@@ -162,6 +118,7 @@ BOOL poqhd_menus_creating_dialog()
 {
     return g_creating > 0 && g_creating_thread == GetCurrentThreadId();
 }
+
 /* ---- the layout ---- */
 
 /*
@@ -438,6 +395,7 @@ static void menus_extra(OUTBUF* o, const char* section)
         s = e + 1;
     }
 }
+
 /* the file the game reads, laid out for the pages; FALSE: the original is read */
 static BOOL menus_make_layout(const char* orig)
 {
@@ -587,7 +545,6 @@ static void menus_move_credits(BYTE* base)
 {
     RECT* r = (RECT*)(base + RVA_CREDITS_RECT);
     const BLOCK* b = menus_block("JM33_", 515, 64);
-    DWORD old_protect;
 
     if (r->left != 515 || r->top != 64 || r->right != 719 || r->bottom != 538 || !b)
     {
@@ -595,9 +552,10 @@ static void menus_move_credits(BYTE* base)
         return;
     }
 
-    VirtualProtect(r, sizeof(*r), PAGE_READWRITE, &old_protect);
-    OffsetRect(r, b->dx, b->dy);
-    VirtualProtect(r, sizeof(*r), old_protect, &old_protect);
+    RECT moved = *r;
+
+    OffsetRect(&moved, b->dx, b->dy);
+    poqhd_patch(r, &moved, sizeof(moved));
 }
 
 static FILE* __cdecl menus_fopen(const char* name, const char* mode)
@@ -651,7 +609,7 @@ void poqhd_menus_init()
     g_dialog_create = (DIALOGCREATEPROC)menus_hook(base + RVA_DIALOG_CREATE, (void*)menus_dialog_create);
     poqhd_settings_init();
 
-    if (!menus_patch_size(base))
+    if (!menus_patch_size())
     {
         poqhd_log("menus: signature mismatch, the menus stay 800x600\n");
         g_menu_w = 800;
@@ -660,7 +618,6 @@ void poqhd_menus_init()
     }
 
     g_fopen = (FOPENPROC)poqhd_patch_import((HMODULE)base, "api-ms-win-crt-stdio-l1-1-0.dll", "fopen", (void*)menus_fopen);
-
 
     poqhd_log("menus: %dx%d, mode followed %s, layout %s\n", g_menu_w, g_menu_h,
         g_mode_tramp[0] && g_mode_tramp[1] ? "yes" : "NO", g_fopen ? "made at start" : "fopen import not found, original");

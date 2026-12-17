@@ -8,8 +8,7 @@
 extern "C" {
 #endif
 
-BOOL d3d11_is_available();
-DWORD WINAPI d3d11_render_main(void);
+DWORD WINAPI d3d11_render_main(LPVOID unused);
 BOOL d3d11_create();
 BOOL d3d11_release();
 void d3d11_screenshot();

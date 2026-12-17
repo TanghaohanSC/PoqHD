@@ -1,5 +1,7 @@
-# Builds the PoqHD DirectDraw layer (ddraw.dll) with llvm-mingw.
-# -Dev: development build (ddraw-dev.dll: art dump, sampling profiler), never released.
+#Requires -Version 7.2
+# Builds the PoqHD DirectDraw layer (ddraw.dll) with llvm-mingw. PowerShell 7.2 or later: the compilers'
+# messages on stderr are output there, not errors that stop the build.
+# -Dev: development build (ddraw-dev.dll: art dump, frame trace, census, hang watch), never released.
 param([switch]$Dev)
 $ErrorActionPreference = 'Stop'
 $p   = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -10,13 +12,15 @@ if (-not $cc) {
     if (-not $bin) { throw 'llvm-mingw not found: put its bin folder on PATH or unpack it into ..\toolchain' }
     $cc = "$bin\i686-w64-mingw32-gcc.exe"
 }
-$cxx = Join-Path (Split-Path -Parent $cc) 'i686-w64-mingw32-clang++.exe'    # the parts in C++ (DirectWrite)
+$cxx = Join-Path (Split-Path -Parent $cc) 'i686-w64-mingw32-clang++.exe'    # the parts in C++ (the renderer, DirectWrite)
+if (-not (Test-Path $cxx)) { throw "$cxx not found: llvm-mingw (clang) is needed, not another mingw" }
 $obj = if ($Dev) { "$p\obj-dev" } else { "$p\obj" }
 $dll = if ($Dev) { "$p\ddraw-dev.dll" } else { "$p\ddraw.dll" }
 New-Item -ItemType Directory -Force $obj | Out-Null
 
-$cflags = @("-I$p\inc", '-O2', '-Wall', '-std=gnu99', '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-unknown-pragmas',
-    '-Wno-int-to-pointer-cast', '-Wno-pointer-to-int-cast', '-Wno-incompatible-pointer-types', '-Wno-incompatible-function-pointer-types')
+$win10 = '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00'    # Windows 10 and later, as Steam
+$cflags = @("-I$p\inc", '-O2', '-Wall', '-std=gnu99', '-Wno-unknown-pragmas')
+$cflags += $win10
 if ($Dev) { $cflags += '-DPOQHD_DEV' }
 $objs = @()
 $fail = $false
@@ -27,7 +31,7 @@ $hlsl = "$p\src\shaders.hlsl"
 $shaders_h = "$obj\shaders.h"
 $entries = 'vs_main:vs_4_0', 'vs_particle:vs_4_0', 'vs_rec:vs_4_0',
     'ps_copy:ps_4_0', 'ps_world:ps_4_0', 'ps_light:ps_4_0', 'ps_solid:ps_4_0', 'ps_particle:ps_4_0',
-    'ps_hdart:ps_4_1', 'ps_rec:ps_4_1', 'ps_layer:ps_4_1', 'ps_batch:ps_4_1', 'ps_cover:ps_4_1'
+    'ps_hdart:ps_4_0', 'ps_rec:ps_4_0', 'ps_layer:ps_4_0', 'ps_batch:ps_4_0', 'ps_cover:ps_4_0'
 if (-not (Test-Path $hlslc) -or (Get-Item $hlslc).LastWriteTime -lt (Get-Item "$p\tools\hlslc.c").LastWriteTime) {
     & $cc -O2 -Wall -o $hlslc "$p\tools\hlslc.c" 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw 'hlslc build failed' }
@@ -39,6 +43,7 @@ if (-not (Test-Path $shaders_h) -or (Get-Item $shaders_h).LastWriteTime -lt (Get
 }
 $cflags += "-I$obj"
 $cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++20', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
+$cxxflags += $win10
 if ($Dev) { $cxxflags += '-DPOQHD_DEV' }
 $cxxflags += "-I$obj"
 foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
@@ -54,6 +59,6 @@ foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
 if ($fail) { throw 'compile failed' }
 $lflags = @()
 if ($Dev) { $lflags += "-Wl,-Map=$p\ddraw-dev.map" }    # dev: where the ddraw+offsets in the log are
-& $cxx '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid -ldwrite 2>&1
+& $cxx '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid -ldwrite -ld3d11 -ldxgi 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 Get-Item $dll | Select-Object Name, Length, LastWriteTime

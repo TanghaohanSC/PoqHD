@@ -13,7 +13,8 @@
  *   2  locked to the display: the clock of the game's main loop advances 16 ms
  *      per refresh (per 2 refreshes on 120 Hz, ...), so every frame is shown
  *      for the same time. The game runs at refresh / 62.5 speed (60 Hz: 96%);
- *      offered only when that is within 6%.
+ *      at a rate where that is more than 6% off (75 Hz) the clock stays real
+ *      time, as with 0.
  *
  * The main loop (0xAD9F50) loads timeGetTime once into edi and uses it for the
  * tick base, the tick test and its own profiling, nothing else: replacing that
@@ -42,9 +43,10 @@ static volatile DWORD* g_tick_base;
 /* vblank tracking (lock mode), guarded by g_cs */
 static LONGLONG g_qpc_freq;
 static LONGLONG g_vb_qpc;           /* predicted time of the last vblank */
-static double g_vb_period;          /* in qpc units, 0 = not measured yet */
+static double g_vb_period;          /* in qpc units, 0 = not measured yet, -1 = measuring */
 static LONGLONG g_vb_count;
 static int g_vb_good;               /* consecutive vblanks that matched the prediction */
+static int g_vb_missed;             /* consecutive ones that did not */
 static double g_refresh_hz;
 
 /* the loop clock: v = anchor_v + progress since the anchor */
@@ -58,7 +60,7 @@ static int g_lock_n;                /* refreshes per tick */
 /* refreshes per tick for a refresh rate, 0 when locking would change the speed by more than 6% */
 static int lock_divider(double hz)
 {
-    if (hz < 30)
+    if (hz < 30 || hz > 1000)
         return 0;
 
     int n = (int)floor(hz / TICK_HZ + 0.5);
@@ -139,19 +141,10 @@ static DWORD WINAPI pacing_clock(void)
 /* the DXGI output showing the game window */
 static IDXGIOutput* find_output(HMONITOR monitor)
 {
-    typedef HRESULT(WINAPI* CREATEFACTORYPROC)(REFIID, void**);
-    static CREATEFACTORYPROC create;
-
-    if (!create)
-    {
-        HMODULE dxgi = LoadLibraryA("dxgi.dll");
-        create = dxgi ? (CREATEFACTORYPROC)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
-    }
-
     IDXGIFactory1* factory = NULL;
     IDXGIOutput* found = NULL;
 
-    if (!create || FAILED(create(&IID_IDXGIFactory1, (void**)&factory)))
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)))
         return NULL;
 
     IDXGIAdapter1* adapter;
@@ -216,8 +209,17 @@ static DWORD WINAPI vblank_thread(LPVOID param)
             }
         }
 
+        /* none (display off, output gone): the clock goes by real time, the output is looked for again */
         if (!output || FAILED(IDXGIOutput_WaitForVBlank(output)))
         {
+            if (output)
+                IDXGIOutput_Release(output);
+
+            output = NULL;
+            EnterCriticalSection(&g_cs);
+            g_vb_period = 0;
+            g_vb_good = 0;
+            LeaveCriticalSection(&g_cs);
             Sleep(100);
             continue;
         }
@@ -227,7 +229,7 @@ static DWORD WINAPI vblank_thread(LPVOID param)
 
         EnterCriticalSection(&g_cs);
 
-        if (g_vb_period <= 0)
+        if (g_vb_period == 0)
         {
             /* first vblank: start measuring */
             g_vb_period = -1;
@@ -251,27 +253,33 @@ static DWORD WINAPI vblank_thread(LPVOID param)
                 g_vb_period += err * 0.01;
                 g_vb_count++;
                 g_vb_good++;
+                g_vb_missed = 0;
             }
             else
             {
-                /* missed vblanks or a different rate: count what passed and resync */
+                /*
+                 * Missed vblanks: count what passed and resync. A gap that is
+                 * no run of them, or misses again and again (another rate, a
+                 * multiple of the old one): measured anew.
+                 */
                 double passed = floor((now.QuadPart - g_vb_qpc) / g_vb_period + 0.5);
 
-                if (passed >= 1 && passed < 10)
+                if (passed >= 1 && passed < 10 && ++g_vb_missed < 3)
                     g_vb_count += (LONGLONG)passed;
                 else
-                    g_vb_period = (double)(now.QuadPart - g_vb_qpc), g_vb_count++;
+                    g_vb_period = -1, g_vb_missed = 0;
 
                 g_vb_qpc = now.QuadPart;
                 g_vb_good = 0;
             }
 
-            double hz = g_qpc_freq / g_vb_period;
-
-            if (fabs(hz - g_refresh_hz) > 0.5)
+            if (g_vb_period > 0 && fabs(g_qpc_freq / g_vb_period - g_refresh_hz) > 0.5)
             {
-                g_refresh_hz = hz;
-                g_lock_n = lock_divider(hz);
+                g_refresh_hz = g_qpc_freq / g_vb_period;
+                g_lock_n = lock_divider(g_refresh_hz);
+
+                if (!g_lock_n)
+                    poqhd_log("pacing: %.1f Hz is too far from 62.5 to lock to, clock stays real time\n", g_refresh_hz);
             }
         }
 
@@ -303,11 +311,7 @@ void poqhd_pacing_init()
     BYTE code[6] = { 0xBF, 0, 0, 0, 0, 0x90 };
     *(DWORD*)(code + 1) = (DWORD)pacing_clock;
 
-    DWORD old_protect;
-    VirtualProtect(ins, sizeof(code), PAGE_EXECUTE_READWRITE, &old_protect);
-    memcpy(ins, code, sizeof(code));
-    VirtualProtect(ins, sizeof(code), old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), ins, sizeof(code));
+    poqhd_patch(ins, code, sizeof(code));
 
     HANDLE thread = CreateThread(NULL, 0, vblank_thread, NULL, 0, NULL);
 

@@ -43,8 +43,8 @@ int poqhd_dw_layout(const WCHAR* text, int n, float em, POQHD_DW_GLYPH* out, int
  */
 BOOL poqhd_dw_raster(int face, int gid, float em, float phase, BYTE* buf, int size, int* w, int* h, int* left, int* top);
 
-/* the ink of the CJK characters of body together in the font, per em: its height, its middle above the baseline (any thread) */
-BOOL poqhd_dw_ref(const WCHAR* body, float* ink_h, float* ink_mid);
+/* the height of the ink of the CJK characters of body together in the font, per em (any thread) */
+BOOL poqhd_dw_ref(const WCHAR* body, float* ink_h);
 
 #ifdef __cplusplus
 }
