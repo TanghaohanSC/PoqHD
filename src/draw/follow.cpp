@@ -276,6 +276,7 @@ void not_yet(const char* cls, DWORD flags, BYTE* src)
 }
 
 float g_fade_level = -1;                /* the scene fade's level while it paints (fade), -1: none */
+bool g_in_effect;                       /* an effect paints, glowing (effect_draw) */
 bool fade_tables(BYTE* shade, int n, Mode* m);
 
 /* DBUF / SBMP paints of a 16-bit source; false: not drawn (or not yet followed) */
@@ -381,7 +382,7 @@ bool mode_rtbmp(BYTE* src, DWORD flags, Mode* m)
         return true;
 
     case 0x80:
-        m->blend = Blend::half;
+        m->blend = g_in_effect ? Blend::glow : Blend::half;
         return true;
 
     case 0xA0:
@@ -831,10 +832,37 @@ bool fade_tables(BYTE* shade, int n, Mode* m)
     if (a == 0xFFFF || b == 0xFFFF || na == 0xFFFF || nb == 0xFFFF)
         return false;
 
+    table_mix(table_fade, a, b, l - lo);
     table_mix(table_fade + 1, na, nb, l - lo);
     m->table = table_fade;
     m->c0 = table_fade + 1;
     return true;
+}
+
+/* ---- the effects' glow (POQ.exe) ---- */
+
+/*
+ * The effects (spells, projectiles: CNormalEffect, CFlyCycleObj, CGhostMan,
+ * CMethodUnit, all drawn by 0x3D500) take their blend from their data. The
+ * glowing ones (fire, lightning, magic) the engine could only make 50%
+ * translucent, grey and washed out over bright ground. With effect_glow their
+ * 50% paints, scaled or not, blend by brightness (Blend::glow): a bright pixel
+ * lightens what is there as light does (screen), a dark one (smoke) stays a
+ * 50% mix, smoothly between.
+ */
+constexpr DWORD rva_effect_thunk = 0x435E, rva_effect = 0x3D500;
+
+using EffectDraw = int(TC*)(BYTE* self, BYTE* dst);
+EffectDraw g_effect_draw;
+
+int TC effect_draw(BYTE* self, BYTE* dst)
+{
+    g_in_effect = g_poqhd.effect_glow != 0;
+
+    int r = g_effect_draw(self, dst);
+
+    g_in_effect = false;
+    return r;
 }
 
 /* ---- the hooks on Gfx3D ---- */
@@ -1617,6 +1645,11 @@ void init()
         g_fade = reinterpret_cast<Fade>(poqhd_patch_rel32(exe + rva_fade_thunk, reinterpret_cast<void*>(fade)));
     else
         poqhd_log("draw: the scene fade not where expected: it steps as the game's\n");
+
+    if (poqhd_jump_target(exe + rva_effect_thunk) == exe + rva_effect)
+        g_effect_draw = reinterpret_cast<EffectDraw>(poqhd_patch_rel32(exe + rva_effect_thunk, reinterpret_cast<void*>(effect_draw)));
+    else
+        poqhd_log("draw: the effects' paint not where expected: no glow\n");
 }
 
 #ifdef POQHD_DEV

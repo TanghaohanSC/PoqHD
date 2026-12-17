@@ -188,7 +188,7 @@ float4 src_over(float2 uv, float2 duv, out float outline, out bool shrunk)
  * the original's outline, as outline_alpha has it, so that a redrawn picture
  * meets the others as the original did), in which
  * colour (mode.y: source, solid, two, grey, mask, scale, table), lit, mixed
- * how with what is there (mode.z: replace, half, level, shade).
+ * how with what is there (mode.z: replace, half, level, shade, glow).
  */
 float4 ps_draw(DV i) : SV_Target
 {
@@ -226,12 +226,19 @@ float4 ps_draw(DV i) : SV_Target
 
     c = lit(c, i.p);
 
-    if (blend == 3)
+    if (blend >= 3)
     {
         float4 d = tdst.Load(int3(i.pos.xy, 0));
-        float3 r = saturate(tint(c, m0, m1, m2) + tint(straight(d), n0, n1, n2));
+        float3 dc = straight(d), r;
+
+        /* 3: T[i](src) + T[n - i](what is there); 4 (glow): half, towards screen as the source is bright */
+        if (blend == 3)
+            r = saturate(tint(c, m0, m1, m2) + tint(dc, n0, n1, n2));
+        else
+            r = lerp((c + dc) * 0.5, 1 - (1 - c) * (1 - dc), smoothstep(0.2, 0.7, dot(c, float3(0.299, 0.587, 0.114))));
+
         float da = lerp(d.a, 1, a);
-        return float4(lerp(straight(d), r, a) * da, da);
+        return float4(lerp(dc, r, a) * da, da);
     }
 
     float k = blend == 1 ? 0.5 : blend == 2 ? lv.x : 1;

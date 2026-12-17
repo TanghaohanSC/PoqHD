@@ -317,3 +317,7 @@ original). Each correction:
   nothing. The GPU draws them in their modes. A paint drawn smaller (the map) is averaged over each
   pixel's footprint, not sampled at one point.
 * **Lost devices.** Buffers the game drew once are kept and come back (section 8).
+* **Effects' glow** (`effect_glow`, on by default). The effects (POQ.exe `0x3D500`: spells,
+  projectiles) the engine could only make 50% translucent are blended by brightness: a bright pixel
+  lightens what is there (screen), a dark one stays a 50% mix (`Blend::glow`). Not yet seen in play
+  (no effect in the village tested).

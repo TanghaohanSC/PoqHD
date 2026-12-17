@@ -576,7 +576,7 @@ void draw_with(const Target& t, Rect16 clip, const Src& s, Cover cover, Colour c
     c.src[3] = 1.0f / s.h;
     c.mode[0] = static_cast<u32>(cover);
     c.mode[1] = static_cast<u32>(colour);
-    c.mode[2] = static_cast<u32>(blend == Blend::glow ? Blend::half : blend);
+    c.mode[2] = static_cast<u32>(blend);
     c.mode[3] = g_grid_ok || light == Light::fixed ? static_cast<u32>(light) : 0;
     colour565(c.c0, c0);
     colour565(c.c1, c1);
@@ -599,14 +599,17 @@ void draw_with(const Target& t, Rect16 clip, const Src& s, Cover cover, Colour c
         c.grid[2] = static_cast<float>(g_grid_cell);
     }
 
-    if (blend == Blend::shade && !copy_target(t, px))
+    /* what is there read: a copy */
+    bool reads = blend == Blend::shade || blend == Blend::glow;
+
+    if (reads && !copy_target(t, px))
         return;
 
     if (s.outline)
         g.ctx->PSSetShaderResources(7, 1, &s.outline);
 
     target_set(t);
-    quad(c, px, g.ps_draw, s.srv, !(blend == Blend::shade || (cover == Cover::all && blend == Blend::replace)));
+    quad(c, px, g.ps_draw, s.srv, !(reads || (cover == Cover::all && blend == Blend::replace)));
 }
 
 void exec_draw(const OpDraw* op, const Target& t)
