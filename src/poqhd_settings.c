@@ -18,6 +18,7 @@
 #include <math.h>
 #include "core.h"
 #include "poqhd.h"
+#include "sound.h"
 
 /* the section's geometry in the panel (568x373; the section: POQHD_SETTINGS_Y0, POQHD_SETTINGS_ADD rows); hdart/settings_panel.py reads it */
 #define SETTINGS_TITLE_Y        344     /* the title strip, 14 rows */
@@ -119,30 +120,6 @@ static int settings_ini_get(const char* key, int def)
     return GetPrivateProfileIntA("PoqHD", key, def, g_config.ini_path);
 }
 
-/* headphone 3D sound: OpenAL Soft (DSOAL) reads alsoft.ini from the game folder; -1: DSOAL not there */
-static int settings_hrtf()
-{
-    char path[MAX_PATH], buf[64];
-    _snprintf(path, sizeof(path) - 1, "%sdsound.dll", g_config.game_path);
-
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
-        return -1;
-
-    _snprintf(path, sizeof(path) - 1, "%salsoft.ini", g_config.game_path);
-    GetPrivateProfileStringA("general", "stereo-encoding", "", buf, sizeof(buf), path);
-    return _stricmp(buf, "hrtf") == 0;
-}
-
-static void settings_hrtf_set(BOOL on)
-{
-    char path[MAX_PATH];
-    _snprintf(path, sizeof(path) - 1, "%salsoft.ini", g_config.game_path);
-
-    WritePrivateProfileStringA("general", "channels", "stereo", path);
-    WritePrivateProfileStringA("general", "stereo-mode", on ? "headphones" : "speakers", path);
-    WritePrivateProfileStringA("general", "stereo-encoding", on ? "hrtf" : "panpot", path);
-}
-
 /* the settings as they are (the size ones as saved: they apply on loading) */
 static void settings_load()
 {
@@ -159,7 +136,7 @@ static void settings_load()
     g_toggle[TG_MUSIC_LOOP] = g_poqhd.music_loop;
     g_toggle[TG_DEBAND] = g_poqhd.deband > 0;
     g_toggle[TG_FPS] = g_poqhd.fps;
-    g_toggle[TG_HRTF] = settings_hrtf() == 1;
+    g_toggle[TG_HRTF] = g_poqhd.hrtf;
     g_toggle[TG_SKIP_INTRO] = settings_ini_get("skip_intro", g_poqhd.skip_intro);
     g_toggle[TG_HDTEXT] = g_poqhd.hdtext;
 }
@@ -363,8 +340,11 @@ static void settings_apply()
     if (g_toggle[TG_FPS] != g_poqhd.fps)
         core_ini_int("fps", g_poqhd.fps = g_toggle[TG_FPS]);
 
-    if (settings_hrtf() >= 0 && g_toggle[TG_HRTF] != settings_hrtf())
-        settings_hrtf_set(g_toggle[TG_HRTF]);
+    if (g_toggle[TG_HRTF] != g_poqhd.hrtf)
+    {
+        core_ini_int("hrtf", g_poqhd.hrtf = g_toggle[TG_HRTF]);
+        sound_hrtf_apply();
+    }
 
     /* on the next start */
     core_ini_int("skip_intro", g_toggle[TG_SKIP_INTRO]);

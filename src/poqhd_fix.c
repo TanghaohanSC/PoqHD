@@ -4,9 +4,6 @@
  *
  *  - weather: the rain/snow particle count is picked for 640/800/1024 wide
  *    screens; scaled by screen area so the density matches the original.
- *  - positional sound: audible distances were tuned for an 800 pixel wide
- *    view and scale with the view now; the hard DirectSound pan law (the far
- *    ear only, in decibels) is replaced by a constant power pan.
  *  - camera pans: the step is truncated every tick (uneven diagonals); the
  *    remainder is carried.
  *  - multiplayer: the activation check (a closed service) answers no at
@@ -21,19 +18,11 @@
 /* Poq.exe (build 8087562) */
 #define RVA_THUNK_WEATHER       0x3B4D
 #define RVA_WEATHER             0x44BC0
-#define RVA_SND_MIN_DIST        0x554978
-#define RVA_SND_MAX_DIST        0x55497C
-#define RVA_SND_PAN_RANGE       0x554B1C
-
 
 typedef int(__fastcall* WEATHERPROC)(BYTE* self, void* edx, int percent);
-typedef long(__cdecl* SNDPLAYEXPROC)(DWORD id, int a, DWORD vol, int pan, int mode, int b, int c);
-typedef long(__cdecl* SNDADJUSTPROC)(DWORD id, DWORD vol, int pan, DWORD flags, int a, int b);
 
 static BYTE* g_base;
 static WEATHERPROC g_weather_orig;
-static SNDPLAYEXPROC g_play_orig;
-static SNDADJUSTPROC g_adjust_orig;
 
 /* -------------------------------------------------------------------------
  * weather
@@ -49,76 +38,6 @@ static int __fastcall fix_weather(BYTE* self, void* edx, int percent)
         *(int*)(self + 4) = (int)((LONGLONG)*(int*)(self + 4) * w * h / (1024 * 768));
 
     return ret;
-}
-
-/* -------------------------------------------------------------------------
- * positional sound
- */
-
-static void fix_sound_distances()
-{
-    static int orig_min, orig_max, set_min, set_max;
-    int* dmin = (int*)(g_base + RVA_SND_MIN_DIST);
-    int* dmax = (int*)(g_base + RVA_SND_MAX_DIST);
-
-    /* the sound system (re)initialises them with the 800x600 values */
-    if (*dmin != set_min || *dmax != set_max)
-    {
-        orig_min = *dmin;
-        orig_max = *dmax;
-    }
-
-    if (orig_min <= 0 || orig_max <= orig_min)
-        return;
-
-    double k = !g_poqhd.menu && g_ddraw.width > 800 ? g_ddraw.width / 800.0 : 1.0;
-
-    set_min = (int)(orig_min * k);
-    set_max = (int)(orig_max * k);
-    *dmin = set_min;
-    *dmax = set_max;
-}
-
-/*
- * The game's pan is a position (-range .. range, |dx| / distance). Mfx turns
- * it into DSBPAN = pan * 100 mB, i.e. the far ear is attenuated by |pan| dB
- * (a sound a third of the way to the side lost 37 dB on one ear). Here the
- * position is spread with a constant power law and the far ear attenuated by
- * the matching level difference.
- */
-static int fix_pan(int pan)
-{
-    int range = *(int*)(g_base + RVA_SND_PAN_RANGE);
-
-    if (!pan || range <= 0)
-        return pan;
-
-    double p = fabs((double)pan / range);
-
-    if (p > 1.0)
-        p = 1.0;
-
-    double a = (p + 1.0) * 3.14159265358979 / 4.0;
-    double g_far = cos(a), g_near = sin(a);
-    double db = g_far > 1e-5 ? 20.0 * log10(g_near / g_far) : 100.0;
-    int v = (int)(db * range / 100.0 + 0.5);
-
-    if (v > range)
-        v = range;
-
-    return pan < 0 ? -v : v;
-}
-
-static long __cdecl fix_snd_play(DWORD id, int a, DWORD vol, int pan, int mode, int b, int c)
-{
-    fix_sound_distances();
-    return g_play_orig(id, a, vol, fix_pan(pan), mode, b, c);
-}
-
-static long __cdecl fix_snd_adjust(DWORD id, DWORD vol, int pan, DWORD flags, int a, int b)
-{
-    fix_sound_distances();
-    return g_adjust_orig(id, vol, fix_pan(pan), flags, a, b);
 }
 
 /* -------------------------------------------------------------------------
@@ -259,13 +178,9 @@ void poqhd_fix_init()
     g_base = (BYTE*)GetModuleHandleA(NULL);
 
     g_weather_orig = (WEATHERPROC)poqhd_patch_thunk(g_base, RVA_THUNK_WEATHER, RVA_WEATHER, (void*)fix_weather);
-    g_play_orig = (SNDPLAYEXPROC)poqhd_patch_import((HMODULE)g_base, "Mfx.dll",
-        "?Mfx_SND_PlayEx@@YAJKHKHW4ENUM_MFX_PLAYMODE@@HH@Z", (void*)fix_snd_play);
-    g_adjust_orig = (SNDADJUSTPROC)poqhd_patch_import((HMODULE)g_base, "Mfx.dll", "?Mfx_SND_Adjust@@YAJKKHKHH@Z", (void*)fix_snd_adjust);
 
     fix_camera_init();
     fix_mp_init();
 
-    poqhd_log("fix: weather %s, sound %s/%s, camera %s\n", g_weather_orig ? "ok" : "-", g_play_orig ? "ok" : "-",
-        g_adjust_orig ? "ok" : "-", g_move_for_angle ? "ok" : "-");
+    poqhd_log("fix: weather %s, camera %s\n", g_weather_orig ? "ok" : "-", g_move_for_angle ? "ok" : "-");
 }

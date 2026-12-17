@@ -12,6 +12,7 @@
 #include "core.h"
 #include "draw.h"
 #include "poqhd.h"
+#include "sound.h"
 
 POQHD_CONFIG g_poqhd;
 
@@ -303,7 +304,7 @@ static void poqhd_load_config()
     g_poqhd.hdtext = GetPrivateProfileIntA("PoqHD", "hdtext", 1, ini);
     g_poqhd.hdart = GetPrivateProfileIntA("PoqHD", "hdart", 1, ini);
     g_poqhd.deband = GetPrivateProfileIntA("PoqHD", "deband", 8, ini);
-    g_poqhd.music_stream = GetPrivateProfileIntA("PoqHD", "music_stream", 1, ini);
+    g_poqhd.hrtf = GetPrivateProfileIntA("PoqHD", "hrtf", 0, ini);
     g_poqhd.music_loop = GetPrivateProfileIntA("PoqHD", "music_loop", 1, ini);
     g_poqhd.skip_intro = GetPrivateProfileIntA("PoqHD", "skip_intro", 0, ini);
     g_poqhd.fps = GetPrivateProfileIntA("PoqHD", "fps", 0, ini);
@@ -334,6 +335,13 @@ static void poqhd_load_config()
     g_poqhd.ui_scale = poqhd_ui_scale_for(g_poqhd.ui_size, h);
 }
 
+void poqhd_log_open()
+{
+    char path[MAX_PATH];
+    _snprintf(path, sizeof(path) - 1, "%spoqhd.log", g_config.game_path);
+    g_log = fopen(path, "w");
+}
+
 void poqhd_init()
 {
     if (g_applied)
@@ -343,10 +351,6 @@ void poqhd_init()
 
     if (_strcmpi(g_config.process_file_name, "poq") != 0)
         return;
-
-    char path[MAX_PATH];
-    _snprintf(path, sizeof(path) - 1, "%spoqhd.log", g_config.game_path);
-    g_log = fopen(path, "w");
 
     poqhd_load_config();
     poqhd_log("PoqHD: in game %dx%d, UI %d%% (%.2fx the world)\n", g_poqhd.width, g_poqhd.height, g_poqhd.ui_size, g_poqhd.ui_scale);
@@ -358,7 +362,7 @@ void poqhd_init()
 
     draw_init();
     poqhd_video_init();
-    poqhd_audio_init();
+    sound_init();
     poqhd_fix_init();
     poqhd_pacing_init();
     poqhd_weather_init();

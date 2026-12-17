@@ -32,7 +32,7 @@ typedef struct
     int text_weight;
     float ui_scale;         /* UI windows relative to the world */
     int deband;             /* the frame's deband radius in a 1080 line frame's pixels, 0 = off */
-    int music_stream;       /* stream music instead of caching whole tracks */
+    int hrtf;               /* headphone 3D sound */
     int music_loop;         /* loop tracks seamlessly instead of the original replay after a pause */
     int skip_intro;         /* skip the logo videos at start */
     int fps;                /* frame rate counter */
@@ -44,6 +44,7 @@ typedef struct
 
 extern POQHD_CONFIG g_poqhd;
 
+void poqhd_log_open();
 void poqhd_init();
 float poqhd_display_aspect();
 int poqhd_aspect_width(int aspect, int height);
@@ -133,7 +134,6 @@ void poqhd_log(const char* fmt, ...);
 
 void poqhd_video_init();
 void poqhd_video_early();
-void poqhd_audio_init();
 void poqhd_fix_init();
 void poqhd_pacing_init();
 

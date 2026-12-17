@@ -41,17 +41,18 @@
 
 | 项目 | 原版 | PoqHD |
 | --- | --- | --- |
-| 音乐 | 整首曲子读进内存；播完停顿一会再从头播 | 流式播放，不占内存；无缝循环；音乐库换成 OpenAL Soft 1.25.2 |
+| 音乐 | 整首曲子读进内存；播完停顿一会再从头播 | 流式播放，不占内存；无缝循环 |
 | 音效距离 | 听觉距离按 800×600 的视野设定，高分辨率下画面里较远处的声音听不到 | 听觉距离按视野大小调整 |
-| 左右声像 | 线性声像 | 等功率声像，过渡自然 |
-| 3D 音效 | DirectSound 硬件加速在 Vista 之后已被系统移除 | 通过 DSOAL + OpenAL Soft 恢复；可开启耳机 HRTF 双耳效果（游戏设置，默认关闭） |
+| 音效方位 | 只分左右，而且偏离中间三分之一时远侧耳朵就几乎听不到；离得太偏的声音干脆不播 | 按画面上的位置定位，过渡自然；可开启耳机 3D 音效（HRTF，游戏设置，默认关闭，即时生效） |
+| 音效音量 | 音量滑块被重复计算三次：调到一半几乎听不见，调到 0 却还有声音 | 只算一次，调到 0 就是静音 |
+| 声音输出 | 音效、音乐、视频分三路输出，用 22 kHz 的老接口 | 全部由 PoqHD 的声音引擎（OpenAL Soft 1.25.2）统一播放；插拔耳机、切换输出设备时自动跟随 |
 
 ### 流畅度与性能
 
 | 项目 | 原版 | PoqHD |
 | --- | --- | --- |
 | 帧同步 | 游戏逻辑 62.5 Hz，在 60 Hz 屏幕上周期性顿挫 | 三种模式：标准 / 可变刷新率（G-Sync、FreeSync）/ 锁定显示器刷新率（游戏速度 96%，滚屏最平稳） |
-| 光照计算 | 单线程 | AVX2 / SSE2 多核并行，3200×1800 下也能跑满刷新率；启动时自检，结果与原算法不符时自动退回 |
+| 绘制与光照 | CPU 单线程 | 全部由显卡完成，逐像素光照 |
 | 显示 | 同步翻页 | 三重缓冲，Present 不阻塞游戏 |
 
 ### 兼容性与稳定性
@@ -99,17 +100,14 @@
 | `fps` | 0 | 帧率显示 |
 | `skip_intro` | 0 | 跳过启动商标视频 |
 | `video_mp4` | 1 | 1 播放 MP4，0 用原版 AVI |
-| `music_stream` / `music_loop` | 1 / 1 | 音乐流式播放 / 无缝循环 |
+| `music_loop` | 1 | 音乐无缝循环 |
+| `hrtf` | 0 | 耳机 3D 音效 |
 | `screenshot_key` / `screenshot_dir` | PrtSc / Screenshots | 截图按键与保存位置 |
-| `gpu_draw` | 1 | 1 由 GPU 按游戏的绘制记录重画画面（游戏画面的高清重绘图靠它）；0 显示游戏自己画的画面，作对照参考 |
-| `light_smooth` | 2 | 光照：2 由 GPU 完成；0 原版、1 CPU 逐像素，只在 `gpu_draw=0` 时有效 |
 | `frame_pacing` | 0 | 0 标准、1 可变刷新率、2 锁定显示器刷新率 |
 | `weather_hd` | 1 | 高清雨雪 |
 | `effect_glow` | 1 | 半透明特效发光 |
 | `gbk_text` | 1 | 非中文系统文字：1 需要时、0 关闭、2 总是 |
 | `memory_4gb` | 1 | 4 GB 内存，0 不改动 POQ.exe |
-
-耳机 3D 音效在游戏设置里开关（写入 `alsoft.ini`，下次启动游戏生效）。
 
 ## 下载与安装
 
@@ -123,7 +121,7 @@
 
 功能列表、设置说明、卸载方法和常见问题见压缩包里的 `PoqHD说明.txt`。
 
-卸载：删除补丁新增的 dsound.dll、dsoal-aldrv.dll、alsoft.ini、PoqHD说明.txt、movie_hd 和 PoqHD 文件夹，
+卸载：删除补丁新增的 PoqHD说明.txt、movie_hd 和 PoqHD 文件夹，
 然后在 Steam 里验证游戏文件的完整性。
 
 ## 源代码
@@ -140,7 +138,8 @@
 | `src/poqhd_dwrite.cpp` | 矢量文字（DirectWrite） |
 | `src/poqhd_weather.c` | 高清雨雪 |
 | `src/poqhd_video.c`, `src/poqhd_mfplay.c` | 视频（Media Foundation 播放 MP4） |
-| `src/poqhd_audio.c` | 音乐流式播放与循环 |
+| `src/sound/` | 声音引擎（C++23）：接管游戏的音效库 Mfx、音乐播放器和视频声音，统一在 OpenAL Soft 上播放。设计见 `docs/audio.md` |
+| `src/dr_wav.c` | 读 WAV（dr_wav） |
 | `src/poqhd_fix.c`, `src/poqhd_pacing.c` | 原版问题修复、帧同步 |
 | `src/poqhd_data.c` | 原版数据表错误的修正（读取时改正副本） |
 | `src/poqhd_laa.c`, `src/poqhd_memlog.c` | 4 GB 内存、内存日志 |
@@ -165,13 +164,13 @@
 
 ## 许可证
 
-本仓库代码以 [MIT 许可证](LICENSE) 发布。包含的 [LodePNG](https://github.com/lvandeve/lodepng) 使用 zlib 许可证。
+本仓库代码以 [MIT 许可证](LICENSE) 发布。包含的第三方代码：
+[LodePNG](https://github.com/lvandeve/lodepng)（zlib 许可证）、[dr_wav](https://github.com/mackron/dr_libs) 0.14.6（公有领域或 MIT-0）、
+OpenAL Soft 1.25.2 的头文件（`inc/AL`，公有领域）。
 
 发布包中的第三方组件均为未经修改的官方文件：
 
-- [DSOAL](https://github.com/kcat/dsoal) r699（dsound.dll，提交 7ce0fbd），LGPL 2.1
-- [OpenAL Soft](https://github.com/kcat/openal-soft) r11203（dsoal-aldrv.dll，提交 bc92f7c），LGPL 2
-- [OpenAL Soft](https://openal-soft.org/) 1.25.2（OpenAL32.dll），LGPL 2
+- [OpenAL Soft](https://openal-soft.org/) 1.25.2（`PoqHD\soft_oal.dll`），LGPL 2
 
 源代码可从上述链接获取，许可证全文在发布包的 `PoqHD\许可证` 文件夹。
 

@@ -1130,7 +1130,12 @@ void core_init()
     }
 
     core_hook_all();
-    poqhd_video_early();
+
+    if (_strcmpi(g_config.process_file_name, "poq") == 0)
+    {
+        poqhd_log_open();
+        poqhd_video_early();
+    }
 }
 
 /* -------------------------------------------------------------------------

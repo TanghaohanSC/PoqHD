@@ -41,6 +41,13 @@ if (-not (Test-Path $shaders_h) -or (Get-Item $shaders_h).LastWriteTime -lt (Get
     if ($LASTEXITCODE -ne 0) { throw 'shader compile failed' }
 }
 $cflags += "-I$obj"
+
+# OpenAL Soft (inc\AL: 1.25.2): PoqHD\soft_oal.dll, imported on the first call
+$openal = "$obj\libsoft_oal.a"
+if (-not (Test-Path $openal)) {
+    & (Join-Path (Split-Path -Parent $cc) 'i686-w64-mingw32-dlltool.exe') -D soft_oal.dll -d "$p\inc\AL\OpenAL32.def" -l $openal
+    if ($LASTEXITCODE -ne 0) { throw 'OpenAL import library failed' }
+}
 $cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++23', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
 $cxxflags += $win10
 if ($Dev) { $cxxflags += '-DPOQHD_DEV' }
@@ -58,6 +65,6 @@ foreach ($c in Get-ChildItem "$p\src" -Include *.c, *.cpp -Recurse) {
 if ($fail) { throw 'compile failed' }
 $lflags = @()
 if ($Dev) { $lflags += "-Wl,-Map=$p\ddraw-dev.map" }    # dev: where the ddraw+offsets in the log are
-& $cxx '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" -lgdi32 -lwinmm -lole32 -luuid -ldwrite -ld3d11 -ldxgi -lsynchronization 2>&1
+& $cxx '-Wl,--enable-stdcall-fixup' @lflags -s -static -shared -o $dll @objs "$p\exports.def" $openal '-Wl,--delayload=soft_oal.dll' -ldelayimp -lgdi32 -lwinmm -lole32 -luuid -ldwrite -ld3d11 -ldxgi -lsynchronization 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 Get-Item $dll | Select-Object Name, Length, LastWriteTime

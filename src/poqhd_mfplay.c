@@ -1,17 +1,17 @@
 /*
  * PoqHD video player: Windows Media Foundation (built in on Windows 10/11)
  * decodes H.264 + AAC MP4 files, frames go to the Direct3D 11 renderer and
- * sound to waveOut, whose position is the playback clock.
+ * sound to PoqHD's engine (sound.h), whose position is the playback clock.
  *
  * Only the few Media Foundation interfaces used are declared here (by vtable
  * slot), the SDK headers are not needed.
  */
 #include <windows.h>
-#include <mmsystem.h>
 #include <string.h>
 #include "core.h"
 #include "draw.h"
 #include "poqhd.h"
+#include "sound.h"
 
 /* --- Media Foundation, declared by hand ---------------------------------- */
 
@@ -81,8 +81,6 @@ static void com_release(void* p)
 
 /* --- state ----------------------------------------------------------------- */
 
-#define AUDIO_BUFFERS 8
-
 typedef struct
 {
     WCHAR path[MAX_PATH];
@@ -98,8 +96,7 @@ typedef struct
     int rate, channels;
     BOOL has_audio, has_video;
 
-    HWAVEOUT wo;
-    WAVEHDR hdr[AUDIO_BUFFERS];
+    SoundStream* sound;
     LONGLONG audio_pos;     /* last audio position seen, and when it changed */
     LONGLONG audio_qpc;
 } PLAYBACK;
@@ -293,21 +290,7 @@ static BOOL setup_reader(PLAYBACK* pb)
     }
 
     if (pb->has_audio)
-    {
-        WAVEFORMATEX wf = { 0 };
-        wf.wFormatTag = WAVE_FORMAT_PCM;
-        wf.nChannels = (WORD)pb->channels;
-        wf.nSamplesPerSec = pb->rate;
-        wf.wBitsPerSample = 16;
-        wf.nBlockAlign = (WORD)(pb->channels * 2);
-        wf.nAvgBytesPerSec = pb->rate * wf.nBlockAlign;
-
-        if (waveOutOpen(&pb->wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR)
-        {
-            pb->wo = NULL;
-            pb->has_audio = FALSE;
-        }
-    }
+        pb->sound = sound_stream_open(pb->rate, pb->channels);
 
     poqhd_log("video: %ls %dx%d%s, audio %d Hz x%d\n", pb->path, pb->w, pb->h, pb->has_video ? "" : " (no video: the original is played)",
         pb->rate, pb->channels);
@@ -371,23 +354,18 @@ static LONGLONG clock_now(PLAYBACK* pb, LONGLONG start_qpc, LONGLONG freq)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
 
-    if (pb->has_audio && pb->wo)
+    if (pb->sound)
     {
-        MMTIME t = { TIME_SAMPLES };
+        LONGLONG pos = sound_stream_played(pb->sound) * 10000000 / pb->rate;
 
-        if (waveOutGetPosition(pb->wo, &t, sizeof(t)) == MMSYSERR_NOERROR && t.wType == TIME_SAMPLES)
+        if (pos != pb->audio_pos || !pb->audio_qpc)
         {
-            LONGLONG pos = (LONGLONG)t.u.sample * 10000000 / pb->rate;
-
-            if (pos != pb->audio_pos || !pb->audio_qpc)
-            {
-                pb->audio_pos = pos;
-                pb->audio_qpc = now.QuadPart;
-            }
-
-            LONGLONG idle = (now.QuadPart - pb->audio_qpc) * 10000000 / freq;
-            return idle > 2000000 ? pos + idle : pos;
+            pb->audio_pos = pos;
+            pb->audio_qpc = now.QuadPart;
         }
+
+        LONGLONG idle = (now.QuadPart - pb->audio_qpc) * 10000000 / freq;
+        return idle > 2000000 ? pos + idle : pos;
     }
 
     return (now.QuadPart - start_qpc) * 10000000 / freq;
@@ -395,44 +373,19 @@ static LONGLONG clock_now(PLAYBACK* pb, LONGLONG start_qpc, LONGLONG freq)
 
 static void queue_audio(PLAYBACK* pb, BOOL* audio_eos)
 {
-    for (int i = 0; i < AUDIO_BUFFERS && !*audio_eos; i++)
+    while (!*audio_eos && sound_stream_room(pb->sound))
     {
-        WAVEHDR* h = &pb->hdr[i];
-
-        if (h->dwFlags & WHDR_PREPARED)
-        {
-            if (!(h->dwFlags & WHDR_DONE))
-                continue;
-
-            waveOutUnprepareHeader(pb->wo, h, sizeof(*h));
-            free(h->lpData);
-            memset(h, 0, sizeof(*h));
-        }
-
         BYTE* data = NULL;
         DWORD len = 0;
         LONGLONG ts;
 
-        if (!read_sample(pb, MF_SOURCE_READER_FIRST_AUDIO_STREAM_, &data, &len, &ts))
-        {
+        if (read_sample(pb, MF_SOURCE_READER_FIRST_AUDIO_STREAM_, &data, &len, &ts))
+            sound_stream_write(pb->sound, data, len);
+        else
             *audio_eos = TRUE;
-            break;
-        }
 
-        h->lpData = (LPSTR)data;
-        h->dwBufferLength = len;
-        waveOutPrepareHeader(pb->wo, h, sizeof(*h));
-        waveOutWrite(pb->wo, h, sizeof(*h));
+        free(data);
     }
-}
-
-static BOOL audio_playing(PLAYBACK* pb)
-{
-    for (int i = 0; i < AUDIO_BUFFERS; i++)
-        if ((pb->hdr[i].dwFlags & WHDR_PREPARED) && !(pb->hdr[i].dwFlags & WHDR_DONE))
-            return TRUE;
-
-    return FALSE;
 }
 
 static void playback_release(PLAYBACK* pb)
@@ -456,7 +409,7 @@ static void playback_loop(PLAYBACK* pb)
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
 
-    BOOL audio_eos = !pb->has_audio, video_eos = !pb->has_video;
+    BOOL audio_eos = !pb->sound, video_eos = !pb->has_video;
     BYTE* frame = NULL;
     DWORD frame_len = 0;
     LONGLONG frame_ts = 0;
@@ -479,7 +432,7 @@ static void playback_loop(PLAYBACK* pb)
             continue;
         }
 
-        if (video_eos && audio_eos && !(pb->wo && audio_playing(pb)))
+        if (video_eos && !(pb->sound && sound_stream_busy(pb->sound)))
             break;
 
         Sleep(2);
@@ -499,21 +452,8 @@ static DWORD WINAPI playback_thread(LPVOID param)
     if (pb->open_ok)
         playback_loop(pb);
 
-    if (pb->wo)
-    {
-        waveOutReset(pb->wo);
-
-        for (int i = 0; i < AUDIO_BUFFERS; i++)
-        {
-            if (pb->hdr[i].dwFlags & WHDR_PREPARED)
-                waveOutUnprepareHeader(pb->wo, &pb->hdr[i], sizeof(pb->hdr[i]));
-
-            free(pb->hdr[i].lpData);
-        }
-
-        waveOutClose(pb->wo);
-        pb->wo = NULL;
-    }
+    sound_stream_close(pb->sound);
+    pb->sound = NULL;
 
     com_release(pb->reader);
     pb->reader = NULL;

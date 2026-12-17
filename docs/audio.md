@@ -1,90 +1,83 @@
-# PoqHD sound: the game's sound library on one engine
+# PoqHD sound: the game's sound on one engine
 
 The same principle as the drawing (`architecture.md`): PoqHD implements what the game calls to
 make sound, on one engine of its own, correcting the original's errors and keeping its design. No
-part of the game's sound goes through the original path.
+part of the game's sound goes through the original path. What others have made and maintain is used
+where it exists: [OpenAL Soft](https://openal-soft.org/) mixes, places and plays,
+[dr_wav](https://github.com/mackron/dr_libs) reads WAV files.
 
 ## 1. The boundary (POQ.exe's imports)
 
-* **Mfx.dll**, 18 of its 52 functions:
+* **Mfx.dll**, the game's sound library, 18 of its 52 functions:
   * effects: `Mfx_SND_Play`, `Mfx_SND_PlayEx`, `Mfx_SND_Adjust`, `Mfx_SND_Stop`,
     `Mfx_SND_SetVolume`, `Mfx_SND_GetVolume`;
   * long waves: `Mfx_LWave_Play`, `Mfx_LWave_Stop`, `Mfx_LWave_IsPlaying`, `Mfx_LWave_GetPlayTime`;
-  * Mfx's own video and audio file players, of which only `Mfx_VIDEO_IsPlaying`,
-    `Mfx_VIDEO_Stop`, `Mfx_AF_IsPlaying`, `Mfx_AF_Stop` and `Mfx_HandelPlaybackEvent` are
-    imported (their Play is not: nothing is ever playing);
-  * `Mfx_Build`, `Mfx_Release`, `__MFX_CONFIG`'s constructor.
-* **OpenAL32.dll** (OpenAL Soft 1.25.2), 17 functions, through freealut linked into the exe: the
-  music player (one source; Play, Stop, IsPlaying already replaced by PoqHD's streaming player).
-* **libvlc.dll**, 13 functions: the videos (replaced: `poqhd_video.c`, `poqhd_mfplay.c`).
-* WINMM: timers only. POQ.exe does not import DirectSound; Mfx does.
+  * Mfx's own video and audio file players, of which only `IsPlaying`, `Stop` and
+    `Mfx_HandelPlaybackEvent` are imported (not Play: nothing is ever playing);
+  * `Mfx_Build`, `Mfx_Release`, and `__MFX_CONFIG`'s constructor, which fills a structure (left
+    as it is).
+* **OpenAL32.dll**, through freealut linked into the exe: the music player, one object.
+* **libvlc.dll**: the videos (`poqhd_video.c`, `poqhd_mfplay.c`).
 
-To be checked statically: no DirectSound, waveOut or MCI reached another way (LoadLibrary,
-GetProcAddress) from POQ.exe or the game's other DLLs.
+No other module of the game (EasyRPG, UIWndEx, OmUtil, Gfx3D, BNNet, BugTrap) imports Mfx.
 
-## 2. Today
+## 2. What the game does
 
-Three paths, two copies of OpenAL Soft, three devices:
+Decoded from POQ.exe (build 8087562) and Mfx.dll.
 
-* effects: Mfx → DirectSound → DSOAL (`dsound.dll`, `dsoal-aldrv.dll`: OpenAL Soft), HRTF set by
-  writing `alsoft.ini`; PoqHD rewrites the pan values the game passes (`poqhd_fix.c`: a constant
-  power pan instead of the far ear's decibels, audible distances for the wider view);
-* music: the game's OpenAL Soft, streamed by PoqHD (`poqhd_audio.c`);
-* the videos' sound: waveOut (`poqhd_mfplay.c`).
+* **Effects.** `snd.lib` ("Mfx sound lib v2"): 2000 boxes (a number of voices, a name, up to 5
+  waves' names) and 3000 wave headers, then whole WAV files; 439 boxes have waves, 494 waves are
+  used, 11.025 to 44.1 kHz. A box plays its voices in turn, the k-th the k-th of its waves (over
+  again); when the next voice still plays, `force` starts it over, otherwise the play fails. POQ.exe
+  forces only the buttons' clicks. Mode 1 loops, any other plays once. A level of 0 to 100 is -40 to
+  0 dB.
+* **Place.** POQ.exe has a function of its own to play a sound at a point heard from another
+  (`0017B9C0`, 22 callers) and one to adjust it (`0017B830`), in pixels of the view, heard from its
+  middle: full up to 320, not at all beyond 1400, even in between; the pan from |dx|. The weather
+  (and everything in a network game) passes no listener, (0, 0): a distance only. The looping sounds
+  of units (`00069D70`) are one per kind, at the level of the nearest one, in the middle.
+* **Long waves.** One at a time, at full level whatever the volumes: the dialogues
+  (`sound\%03d.wav`) and the chapters' narration (`sound\C%03d.wav`). `Mfx_LWave_GetPlayTime` is in
+  whole seconds: the narration's text scrolls by it. A dialogue goes on when its voice has ended.
+* **Music.** `Data\music.txt` maps scenes to tracks. A track plays once and is started again after 0
+  to 11 updates. The gain is volume / 100 (15 by default); half of it in scenes of type 0x0A (a room
+  off the place before it, whose music goes on), none in 0x0C; a voice restores the full gain.
 
-## 3. What the game does (static analysis: `analysis/audio.md`)
+## 3. The engine (`src/sound`)
 
-* **Effects.** `snd.lib` ("Mfx sound lib v2"): 2000 boxes (polyphony, a name, up to 5 wave names)
-  and 3000 wave headers, then whole RIFF files; 439 boxes used, 494 waves at 11.025 to 44.1 kHz.
-  A box plays its voices round-robin, the k-th voice the k-th wave of the box, cycling; a voice
-  still playing is restarted with `force`, otherwise the play fails. Volume 0..100 is
-  −40..0 dB, under the silence level a sound is not started; pan ±100 is DirectSound's ±10000 mB
-  (the far ear only); play mode 1 loops. `Mfx_SND_Adjust` flags: 1 volume, 2 pan;
-  `Mfx_SND_Stop(-1)` stops all.
-* **Position.** POQ.exe's own wrapper (play `00C0B9C0`, adjust `00C0B830`, about 20 callers)
-  makes volume and pan from the source's map position: not played beyond 1400 pixels, full up to
-  320, linear in between; pan from |dx| alone. A network game plays everything centred.
-* **Long waves.** One streaming slot: the dialogue's voices (`sound\%03d.wav`) and the chapters'
-  narration (`sound\C%03d.wav`); `Mfx_LWave_GetPlayTime` times the scene (its unit to be
-  confirmed).
-* **Music.** `Data\music.txt` (XOR 0x78) maps scenes to tracks; a track plays once and is
-  started again after 0 to 11 update ticks; gain = volume / 100 (default 15), halved in mode 0x0A;
-  a voice restores the full gain.
+* **`engine.cpp`**: one device and context on `PoqHD\soft_oal.dll`, OpenAL Soft as its authors
+  build it (the game's own `OpenAL32.dll` is left alone and unused). Its thread reads what is played
+  from files and follows the system: when the default output is another one, everything goes on
+  there. One lock around every use; nothing is held while a file is decoded for a video.
+* **`streaming.cpp`**: `Stream`, samples written part by part, and the frame being heard, the
+  output's delay included; `Track`, a WAV file kept one second ahead. The music and the voice are
+  tracks, a video's sound a stream (`inc/sound.h`) whose position is the video's clock.
+* **`effects.cpp`**: `snd.lib`. A wave is read when it is first played and kept; a voice is a source.
+* **`mfx.cpp`**: what POQ.exe imports of Mfx.dll.
+* **`game.cpp`**: POQ.exe's own functions: the sounds with a place, the units' sounds, the music
+  player (its object is only ever passed on to its functions, so freealut and the game's OpenAL are
+  never started).
 
-Open: play modes other than 1, the long waves' time unit, the scene modes 0x0A / 0x0C / 0x12.
+**How a sound is heard.** Every wave is kept as two channels. Without a place it goes to the left
+and right outputs as it is, not through the HRTF: the music, the voices, the videos, the buttons,
+the weather. With a place its channels are heard together from a direction: the view is a picture in
+front of the listener, 1080 original pixels away (over which the original's pan went all the way to
+one side), so up on the screen is up. Without HRTF OpenAL Soft pans it between the speakers; a sound
+in the middle is as loud either way (measured: 0.596 of it on each speaker, hence `placed_gain`).
 
-## 4. The design
+**Settings.** `hrtf` in ddraw.ini, 耳机3D音效 in the game's settings, heard at once; `music_loop`.
 
-One OpenAL Soft context on the game's `OpenAL32.dll` (the one its music already uses), HRTF
-switched by PoqHD's settings through the context's attributes:
+## 4. The original's errors corrected
 
-* **Effects.** PoqHD's `Mfx_SND_*` on `snd.lib` read by PoqHD (boxes, voices, round-robin as the
-  game has them), waves decoded once and kept, played on sources.
-* **Position.** POQ.exe's positional wrapper taken over too: it has the source's map position, so
-  a sound gets a direction (left/right from dx, ahead/behind from dy) that HRTF places, and the
-  distance rules for the view's width; without HRTF a constant power pan.
-* **Long waves.** `Mfx_LWave_*` streamed on a source of their own, the same play time reported.
-* **Mfx's players.** Not playing, stopping does nothing; `Mfx_Build`/`Mfx_Release` set up and
-  close the engine.
-* **Music.** The streaming player on the same context (unchanged behaviour, `music_loop`).
-* **The videos' sound.** A streaming source on the same context, its played position the video's
-  clock (instead of waveOut).
-
-Removed: DSOAL (`dsound.dll`, `dsoal-aldrv.dll`) and writing `alsoft.ini`, waveOut, the pan
-rewriting in `poqhd_fix.c`, Mfx's DirectSound.
-
-## 5. The original's errors corrected
-
-* the pan law: the far ear attenuated by |pan| dB (a sound a third to the side lost 37 dB on one
-  ear) → constant power, and with HRTF a direction;
-* audible distances tuned for an 800 pixel view → the view's width;
-* the music player kept every track in memory (up to ~392 MB) → streamed.
-
-Each correction found while decoding Mfx is added here.
-
-## 6. Stages
-
-1. What is open in section 3 decoded.
-2. The engine, the effects and the long waves; development log of every call.
-3. Music and the videos' sound on it; DSOAL and waveOut removed.
-4. Listened to in play (village, combat, dialogue, videos), HRTF on and off.
+* The pan law: the far ear lost |pan| dB (a sound a third to the side 37 dB). Now a direction.
+* A sound more than 1080 pixels to the side was not played at all: its pan was out of range.
+* The distances were those of an 800 pixel wide view. They are measured in views now.
+* The effects' volume was counted three times over (twice by POQ.exe, once by Mfx): at half the
+  slider a sound was at -35 dB, not -20. Counted once; and the slider at 0 is silence, not -40 dB.
+* A looping sound that went too far stayed at the level it last had. It is not heard.
+* Raising the volume from 0 divided by zero.
+* The units' looping sounds fell off from the listener on, the others from 320 pixels on. All do.
+* The music player loaded whole tracks and kept every one (up to 392 MB), and could not start a
+  track while another played.
+* A stereo long wave's time was counted twice.
+* The primary buffer was set to 22.05 kHz.
