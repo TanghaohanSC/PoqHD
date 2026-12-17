@@ -276,3 +276,21 @@ and the cursor, PoqHD's CPU lighting and glow in the game's pixels, `gpu_draw=0`
 
 Sound is taken over the same way, on its own (`docs/audio.md`): the game's sound library (Mfx), its
 music and the videos' sound on one engine.
+
+## 13. The original's errors corrected
+
+The GPU draws what the game meant, not its arithmetic's shortcuts (the check's reference stays the
+original). Each correction:
+
+* **Scene fade.** The fade between scenes (POQ.exe `0xA6770`) steps through a pixel shade's levels at
+  counter / 3, a level every three ticks; its last two ticks to black are a Clear. On the GPU the
+  level is counter / 3 itself, the shade's two tables around it mixed (`fade_tables`): a step every
+  tick, on to black.
+* **Light.** Per cell in the original; per pixel, bilinear between cell centres (`light_smooth=2`).
+* **Banding.** 16-bit colour steps are smoothed at present (deband).
+* **Silhouettes (flags 0x12).** The game softens a silhouette's edge pixels by hand; the GPU draws
+  the silhouette smooth at K.
+* **Text.** Drawn in a font at the screen's resolution; control characters the game paints as
+  blanks (a tooltip line's leading tabs) are not text.
+* **The UI at its own size.** Windows, tooltips, the cursor and a dragged item at the UI size.
+* **Frames.** The newest frame at each refresh, at most a frame late (section 7).

@@ -273,6 +273,9 @@ void not_yet(const char* cls, DWORD flags, BYTE* src)
 #endif
 }
 
+float g_fade_level = -1;                /* the scene fade's level while it paints (fade), -1: none */
+bool fade_tables(BYTE* shade, int n, Mode* m);
+
 /* DBUF / SBMP paints of a 16-bit source; false: not drawn (or not yet followed) */
 bool mode_dbuf(BYTE* src, DWORD flags, Mode* m)
 {
@@ -327,6 +330,9 @@ bool mode_dbuf(BYTE* src, DWORD flags, Mode* m)
             return false;
 
         m->blend = Blend::shade;
+
+        if (g_fade_level >= 0)
+            return fade_tables(shade, n, m);
         m->table = shade_table(src, gfx3d::shade_idx);
         m->c0 = table_of(*reinterpret_cast<u16**>(shade + 0x14 + 4 * (n - i)));
         return m->table != 0xFFFF && m->c0 != 0xFFFF;
@@ -606,11 +612,13 @@ struct Runs
 /* ---- colour tables ---- */
 
 constexpr int max_tables = 1024;
+constexpr u16 table_fade = max_tables - 2;     /* the fade's two tables (fade_tables) */
 
 struct Table
 {
     const u16* lut;
     bool dirty;
+    float m[12];                /* its fit, as sent */
 };
 
 Table g_table[max_tables];
@@ -704,15 +712,16 @@ void table_send(u16 id)
     Table& t = g_table[id];
     auto* op = put<OpTable>(Kind::table, 0);
 
+    float err;
+
     t.dirty = false;
+    table_fit(t.lut, t.m, &err);
 
     if (!op)
         return;
 
-    float err;
-
     op->id = id;
-    table_fit(t.lut, op->m, &err);
+    std::memcpy(op->m, t.m, sizeof(t.m));
 
 #ifdef POQHD_DEV
     Blob b;
@@ -745,6 +754,69 @@ void TC make_565(BYTE* self, int i, u16* table)
 void TC make_555(BYTE* self, int i, u16* table)
 {
     g_make_555(self, i, table);
+}
+
+/* ---- the scene fade (POQ.exe) ---- */
+
+/*
+ * The fade between scenes (this +0x08 a counter, a tick each; +0x14 its mode
+ * 1..3) paints the scene it saved through a CPixelShade's levels (0x500) at
+ * counter / 3, in mode 2 at 7 - that (7: a Clear, black): a level every three
+ * ticks. On the GPU the level is counter / 3 itself, the shade's two tables
+ * around it mixed: a step every tick.
+ */
+constexpr DWORD rva_fade_thunk = 0x7509, rva_fade = 0xA6770;
+
+using Fade = int(TC*)(BYTE* self, BYTE* dst);
+Fade g_fade;
+
+int TC fade(BYTE* self, BYTE* dst)
+{
+    int& counter = *reinterpret_cast<int*>(self + 0x08);
+    int mode = *reinterpret_cast<int*>(self + 0x14), was = counter;
+
+    if (mode < 1 || mode > 3 || counter < 0)
+        return g_fade(self, dst);
+
+    g_fade_level = mode == 2 ? 7 - counter / 3.0f : counter / 3.0f;
+
+    /* the two ticks before black, a Clear in the game: painted at the level before, mixed on to black */
+    if (mode == 2 && counter > 0 && counter < 3)
+        counter = 3;
+
+    int r = g_fade(self, dst);
+
+    counter = was;
+    g_fade_level = -1;
+    return r;
+}
+
+/* a table between two, f of the way */
+void table_mix(u16 id, u16 a, u16 b, float f)
+{
+    if (auto* op = put<OpTable>(Kind::table, 0))
+    {
+        op->id = id;
+
+        for (int k = 0; k < 12; k++)
+            op->m[k] = g_table[a].m[k] + (g_table[b].m[k] - g_table[a].m[k]) * f;
+    }
+}
+
+bool fade_tables(BYTE* shade, int n, Mode* m)
+{
+    float l = std::clamp(g_fade_level, 0.0f, static_cast<float>(n));
+    int lo = std::min(static_cast<int>(l), n), hi = std::min(lo + 1, n);
+    auto level = [&](int k) { return table_of(*reinterpret_cast<u16**>(shade + 0x14 + 4 * k)); };
+    u16 a = level(lo), b = level(hi), na = level(n - lo), nb = level(n - hi);
+
+    if (a == 0xFFFF || b == 0xFFFF || na == 0xFFFF || nb == 0xFFFF)
+        return false;
+
+    table_mix(table_fade + 1, na, nb, l - lo);
+    m->table = table_fade;
+    m->c0 = table_fade + 1;
+    return true;
 }
 
 /* ---- the hooks on Gfx3D ---- */
@@ -1399,7 +1471,7 @@ u16 table_of(const u16* lut)
 
     if (i == g_tables)
     {
-        if (g_tables == max_tables)
+        if (g_tables == table_fade)
             return 0xFFFF;
 
         g_table[g_tables++] = { lut, true };
@@ -1501,6 +1573,13 @@ void init()
     n += gfx3d::take("?Prepare@SBMP@@UAEPAXPAVGRECT@@@Z", sbmp_prepare, &g_sbmp_prepare);
 #endif
     poqhd_log("draw: %d of Gfx3D's functions followed\n", n);
+
+    BYTE* exe = reinterpret_cast<BYTE*>(GetModuleHandleA(nullptr));
+
+    if (poqhd_jump_target(exe + rva_fade_thunk) == exe + rva_fade)
+        g_fade = reinterpret_cast<Fade>(poqhd_patch_rel32(exe + rva_fade_thunk, reinterpret_cast<void*>(fade)));
+    else
+        poqhd_log("draw: the scene fade not where expected: it steps as the game's\n");
 }
 
 #ifdef POQHD_DEV
