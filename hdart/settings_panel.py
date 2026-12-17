@@ -15,16 +15,18 @@ not part of the picture.
 The geometry is read from src/poqhd_settings.c and inc/poqhd.h (SETTINGS_* defines); the
 places of the boxes and emblems follow the same rules as the controls there.
 
-usage: python settings_panel.py
+usage: python settings_panel.py   (out/ and relayout_work/ in the working folder, see common.py)
 """
-import os, re
+import os, re, sys
 import numpy as np
 from PIL import Image
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "out")
-SRCS = [os.path.join(HERE, "..", "poqhd-ddraw", "src", "poqhd_settings.c"),
-        os.path.join(HERE, "..", "poqhd-ddraw", "inc", "poqhd.h")]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import WORK, REPO, SRC
+
+OUT = os.path.join(WORK, "out")
+PREVIEW = os.path.join(WORK, "relayout_work")
+SRCS = [os.path.join(SRC, "poqhd_settings.c"), os.path.join(REPO, "inc", "poqhd.h")]
 HASH = "DBF1DEC0"
 K = 4           # the redrawn panel's scale
 S = 3           # the page file's scale
@@ -100,7 +102,6 @@ def main():
     sec[..., :3] = stone(ADD * K, W * K, ref)
 
     # the side borders and the box's side frames: the columns of rows 240..322 continued downwards
-    rows = slice(240 * K, 322 * K)
     for x0, x1 in [(0, 34), (W - 34, W)]:
         sec[:, x0 * K:x1 * K] = tile_rows(hd[:, x0 * K:x1 * K], 240, 322, ADD * K)
 
@@ -138,7 +139,8 @@ def main():
     img = img.resize((W * S, (H + ADD) * S), Image.LANCZOS)
     path = os.path.join(OUT, HASH + "_page.png")
     img.save(path)
-    img.convert("RGB").save(os.path.join(HERE, "relayout_work", HASH + "_page_preview.png"))
+    os.makedirs(PREVIEW, exist_ok=True)
+    img.convert("RGB").save(os.path.join(PREVIEW, HASH + "_page_preview.png"))
     print("saved", path, img.size)
 
 

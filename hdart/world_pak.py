@@ -14,24 +14,21 @@ where the game draws a picture whole):
   python world_pak.py --src lib --up ui_out out/ui.pak
 
 usage: python world_pak.py [--src DIR] [--up DIR] [out]
+  DIRs and out are relative to the working folder (see common.py)
 """
-import os, sys, struct
+import os, sys, argparse, struct
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "world")
-UP = os.path.join(HERE, "world_out")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import WORK
 
 
 def main():
-    args = sys.argv[1:]
-    src, up = SRC, UP
-    while args[:1] and args[0].startswith("--"):
-        if args[0] == "--src":
-            src = os.path.join(HERE, args[1])
-        elif args[0] == "--up":
-            up = os.path.join(HERE, args[1])
-        args = args[2:]
-    out = args[0] if args else os.path.join(HERE, "out", "world.pak")
+    ap = argparse.ArgumentParser(description="the upscaled pictures packed for the game")
+    ap.add_argument("--src", default="world", help="the originals, for their sizes")
+    ap.add_argument("--up", default="world_out", help="the upscaled pictures")
+    ap.add_argument("out", nargs="?", default=os.path.join("out", "world.pak"))
+    args = ap.parse_args()
+    src, up, out = (os.path.join(WORK, p) for p in (args.src, args.up, args.out))
     pics = {}
     for lib in sorted(d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d))):
         sizes = {}

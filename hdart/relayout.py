@@ -15,17 +15,19 @@ blocks' edges.
 usage: python relayout.py <hash> [seed,seed,...] [scale]   (a page with nothing to paint: no seeds needed)
   e.g. relayout.py 723954C2 1,2,3 (seed 0: only the blocks, no painting)
   results in relayout_work/<hash>_s<seed>_page.png (and a preview); copy the chosen one to out/<hash>_page.png
+  (folders in the working folder, see common.py)
 """
-import os, re, sys, subprocess
+import os, re, sys
 import numpy as np
 from PIL import Image, ImageFilter
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "out")
-WORK = os.path.join(HERE, "relayout_work")
-SRC = os.path.join(HERE, "..", "poqhd-ddraw", "src", "poqhd_menus.c")
-ESRGAN = os.path.join(HERE, "..", "tools", "realesrgan", "realesrgan-ncnn-vulkan.exe")
-os.environ.setdefault("HF_HOME", os.path.join(HERE, "..", "tools", "flux", "hf"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import WORK, SRC, TOOLS, esrgan
+
+OUT = os.path.join(WORK, "out")
+TRIES = os.path.join(WORK, "relayout_work")
+MENUS_C = os.path.join(SRC, "poqhd_menus.c")
+os.environ.setdefault("HF_HOME", os.path.join(TOOLS, "flux", "hf"))
 
 PAGE_W, PAGE_H = 1280, 720
 S = 3                               # the page picture's scale
@@ -52,25 +54,11 @@ PAGES = {
 
 
 def blocks(table):
-    src = open(SRC, encoding="utf-8").read()
+    src = open(MENUS_C, encoding="utf-8").read()
     m = re.search(r"static const BLOCK " + table + r"\[\] =\s*\{(.*?)\};", src, re.S)
     kinds = {k: int(v) for k, v in re.findall(r"#define (BLOCK_\w+)\s+(\d+)", src)}
     rows = re.findall(r"\{\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(BLOCK_\w+)\s*\}", m.group(1))
     return [tuple(int(v) for v in r[:6]) + (kinds[r[6]],) for r in rows]
-
-
-def esrgan_gpu():
-    r = subprocess.run([ESRGAN, "-i", "none.png", "-o", "none.png", "-v"], capture_output=True, text=True)
-    best = "0"
-    for line in (r.stdout + r.stderr).splitlines():
-        if line.startswith("[") and ("NVIDIA" in line or "Radeon RX" in line):
-            best = line[1:].split()[0]
-    return best
-
-
-def esrgan(src, dst):
-    subprocess.run([ESRGAN, "-i", src, "-o", dst, "-n", "realesrgan-x4plus", "-f", "png", "-t", "200", "-g", esrgan_gpu()],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def seam(strip, extra):
@@ -88,20 +76,20 @@ def compose(h):
     """the page at 3x from the blocks: RGBA, and where it is known"""
     table = PAGES[h][0]
     hd = Image.open(os.path.join(OUT, h + ".png")).convert("RGBA")
-    k = hd.width // 800
     src = np.array(hd.resize((800 * S, 600 * S), Image.LANCZOS)).astype(np.float32)
     page = np.zeros((PAGE_H * S, PAGE_W * S, 4), np.float32)
     known = np.zeros((PAGE_H * S, PAGE_W * S), bool)
-    bands = {}
+    bands = []
     for x0, y0, x1, y1, dx, dy, kind in blocks(table):
         if kind == 2:
             continue
         if kind == 1:
-            bands[(y0, y1, dy)] = True
+            if (y0, y1, dy) not in bands:
+                bands.append((y0, y1, dy))
             continue
         page[(y0 + dy) * S:(y1 + dy) * S, (x0 + dx) * S:(x1 + dx) * S] = src[y0 * S:y1 * S, x0 * S:x1 * S]
         known[(y0 + dy) * S:(y1 + dy) * S, (x0 + dx) * S:(x1 + dx) * S] = True
-    orig = np.array(Image.open(os.path.join(HERE, "orig", h + "_800x600.png")).convert("RGB"))
+    orig = np.array(Image.open(os.path.join(WORK, "orig", h + "_800x600.png")).convert("RGB"))
     extra = PAGE_W - 800
     for (y0, y1, dy) in bands:
         # the band up to the seam, then again from extra further left: as long as the page, both ends as they were
@@ -154,10 +142,10 @@ def run(pipe, h, seed, page, known):
     out = pipe(prompt=prompt, image=canvas, mask_image=mask, height=FH, width=FW, guidance_scale=30.0,
                num_inference_steps=40, max_sequence_length=512,
                generator=torch.Generator("cpu").manual_seed(seed)).images[0]
-    small = os.path.join(WORK, f"{h}_s{seed}.png")
+    small = os.path.join(TRIES, f"{h}_s{seed}.png")
     out.save(small)
 
-    big = os.path.join(WORK, f"{h}_s{seed}_x4.png")
+    big = os.path.join(TRIES, f"{h}_s{seed}_x4.png")
     esrgan(small, big)
     up = np.array(Image.open(big).convert("RGB").resize((PAGE_W * S, PAGE_H * S), Image.LANCZOS)).astype(np.float32)
 
@@ -168,9 +156,9 @@ def run(pipe, h, seed, page, known):
     res = rgb * a + up * (1 - a)
     alpha = np.where(known, page[..., 3], 255)
     img = Image.fromarray(np.dstack([np.clip(res + 0.5, 0, 255).astype(np.uint8), np.clip(alpha, 0, 255).astype(np.uint8)]), "RGBA")
-    path = os.path.join(WORK, f"{h}_s{seed}_page.png")
+    path = os.path.join(TRIES, f"{h}_s{seed}_page.png")
     img.save(path)
-    img.convert("RGB").resize((PAGE_W, PAGE_H), Image.LANCZOS).save(os.path.join(WORK, f"{h}_s{seed}_preview.png"))
+    img.convert("RGB").resize((PAGE_W, PAGE_H), Image.LANCZOS).save(os.path.join(TRIES, f"{h}_s{seed}_preview.png"))
     print("saved", path)
 
 
@@ -181,9 +169,9 @@ def main():
     if len(sys.argv) > 3:
         k = float(sys.argv[3])     # FLUX works at the page's size times k (2: lines as wide as at 1080p)
         FW, FH = int(PAGE_W * k) // 16 * 16, int(PAGE_H * k) // 16 * 16
-    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(TRIES, exist_ok=True)
     page, known = compose(h)
-    Image.fromarray(np.clip(page[..., :3], 0, 255).astype(np.uint8)).resize((PAGE_W, PAGE_H)).save(os.path.join(WORK, f"{h}_blocks.png"))
+    Image.fromarray(np.clip(page[..., :3], 0, 255).astype(np.uint8)).resize((PAGE_W, PAGE_H)).save(os.path.join(TRIES, f"{h}_blocks.png"))
     if PAGES[h][1] is None:
         # nothing to paint: the space black; a picture's side that was the screen's edge fades into it
         fade = 24 * S
@@ -200,8 +188,8 @@ def main():
                 page[ys, r - fade:r, :3] *= ramp[:, ::-1]
         page[~known] = (0, 0, 0, 255)
         img = Image.fromarray(np.clip(page + 0.5, 0, 255).astype(np.uint8), "RGBA")
-        img.save(os.path.join(WORK, f"{h}_s0_page.png"))
-        img.convert("RGB").resize((PAGE_W, PAGE_H), Image.LANCZOS).save(os.path.join(WORK, f"{h}_s0_preview.png"))
+        img.save(os.path.join(TRIES, f"{h}_s0_page.png"))
+        img.convert("RGB").resize((PAGE_W, PAGE_H), Image.LANCZOS).save(os.path.join(TRIES, f"{h}_s0_preview.png"))
         print("saved", h, "black")
         return
     if seeds == [0]:

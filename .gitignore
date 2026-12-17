@@ -2,3 +2,17 @@ obj/
 *.dll
 obj-dev/
 *.map
+
+# the art scripts' data, should POQHD_WORK point into hdart/
+hdart/__pycache__/
+hdart/lib/
+hdart/orig/
+hdart/out/
+hdart/relayout_work/
+hdart/sprites*/
+hdart/ui_out/
+hdart/video/
+hdart/wide_work/
+hdart/world/
+hdart/world_out/
+hdart/x4/
