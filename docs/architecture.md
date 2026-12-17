@@ -184,9 +184,14 @@ game reads it; the cursor layer is drawn at the real mouse.
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
 of its source. The render thread draws that source's GPU buffer into the swap chain (scaled to the
 window, its shape kept, debanded), then the weather, then the layers in the game's order (windows
-with their dims, tooltips, the cursor), then the FPS counter; a video replaces the scene. A frame
-the render thread cannot show in time is not shown, but its operations are executed (the GPU
-buffers are persistent).
+with their dims, tooltips, the cursor), then the FPS counter; a video replaces the scene.
+
+A frame waits for the swap chain (one frame queued) unless the next frame is already in the stream:
+then it is not shown, but its operations are executed (the GPU buffers are persistent). So the
+newest frame is shown at each refresh, at most a frame late: at 62.5 game frames a second on a 60 Hz
+display, 2.5 a second are not shown. (Skipping every frame the swap chain could not take at once
+dropped a third of them: the frame shown is released a little after the next refresh, often after
+the next game frame.) Measured on the iGPU in the village: about 7 ms of GPU time a frame.
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, at K.

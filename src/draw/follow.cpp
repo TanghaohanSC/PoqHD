@@ -789,7 +789,9 @@ Flat3 g_flat3232;
 Flat8 g_flat;
 Build g_sbmp_build, g_dbuf_build;
 Dtor g_sbmp_dtor, g_rtbmp_dtor;
+#ifdef POQHD_DEV
 Prepare g_cdd_prepare, g_sbmp_prepare;
+#endif
 Plain g_to555, g_to565;
 GetPixel g_get_pixel;
 SaveX g_save_dbuf, g_save_sbmp;
@@ -1193,6 +1195,7 @@ int TC to565(BYTE* self)
     return g_to565(self);
 }
 
+#ifdef POQHD_DEV
 /* development: a buffer's pixels reached outside every call followed */
 void* TC cdd_prepare(BYTE* self, void* rect)
 {
@@ -1209,6 +1212,7 @@ void* TC sbmp_prepare(BYTE* self, void* rect)
 
     return g_sbmp_prepare(self, rect);
 }
+#endif
 
 }
 

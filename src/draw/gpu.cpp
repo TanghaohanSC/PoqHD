@@ -8,8 +8,9 @@
  * from their redrawn version when it is there, else from their pixels.
  * Operations of a route (ui.cpp) are kept for the frame and executed at
  * present onto it, placed as the frame's list of routes has them. A frame
- * the swap chain cannot take at once is not shown; its operations are
- * executed all the same.
+ * waits for the swap chain unless a newer one is already there: then it is
+ * not shown (its operations are executed all the same), so the newest frame
+ * is shown at each refresh.
  */
 #include "draw.hpp"
 #include "pictures.hpp"
@@ -1657,7 +1658,8 @@ bool show(Buf shown, Rect16 r, const Over* over, const POQHD_PARTICLE* weather, 
     if (!g.swapchain || !g.frame.rtv)
         return false;
 
-    if (g.frame_wait && WaitForSingleObject(g.frame_wait, 0) != WAIT_OBJECT_0)
+    /* the swap chain waited for, unless a newer frame is already there: then this one is not shown */
+    if (g.frame_wait && WaitForSingleObject(g.frame_wait, more_waiting() ? 0 : 50) != WAIT_OBJECT_0)
         return false;
 
     EnterCriticalSection(&g_ddraw.cs);
