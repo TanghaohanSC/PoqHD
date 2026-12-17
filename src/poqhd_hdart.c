@@ -2758,6 +2758,23 @@ static void hdart_painted(BYTE* self, BYTE* dst, int x, int y, int w, int h, int
         g_art[art].state == POQHD_ART_ORIG)
         art = hdart_paper_now(self, art);
 
+    /* clipped away (the fog's edge pieces outside the rectangle the ground is redrawn in): nothing drawn */
+    if (r.right <= r.left || r.bottom <= r.top)
+    {
+        InterlockedIncrement(&g_rec_added);    /* followed */
+
+        if (g_line.in_char)
+        {
+            g_line.char_art = -1;
+            g_line.char_mode = mode;
+            g_line.char_param = param;
+            g_line.char_r = r;
+            g_line.char_painted = FALSE;
+        }
+
+        return;
+    }
+
     if (art >= 0 && mode == POQHD_REC_ALPHA)
     {
         int ox = x - sx, oy = y - sy;
@@ -3121,7 +3138,8 @@ static void* hdart_vorig(BYTE* self, int slot)
     return NULL;
 }
 
-static void hdart_unknown(BYTE* dst, LONG before, const char* what)
+/* drawn by a call that leaves no records: the GPU shows what the game drew there (all the buffer may be: `area` NULL) */
+static void hdart_unknown(BYTE* dst, LONG before, const char* what, const RECT* area)
 {
     if (!g_gpu || g_rec_added != before || TlsGetValue(g_tls))
         return;
@@ -3130,7 +3148,7 @@ static void hdart_unknown(BYTE* dst, LONG before, const char* what)
     RECT clip;
     POQHD_ART_LIST** to = hdart_dst(dst, &dw, &dh, &clip);
 
-    if (!to)
+    if (!to || (area && !IntersectRect(&clip, &clip, area)))
         return;
 
     hdart_list_add(to, dw, dh, -1, 0, 0, clip, POQHD_REC_OTHER, 0, 0);
@@ -3158,7 +3176,7 @@ static void hdart_unknown(BYTE* dst, LONG before, const char* what)
     { \
         LONG before = g_rec_added; \
         int r = ((int (TC*)(BYTE* P##n))hdart_vorig(self, 0x##s / 4))(self A##n); \
-        hdart_unknown(dst, before, "slot " #s); \
+        hdart_unknown(dst, before, "slot " #s, NULL); \
         return r; \
     }
 
@@ -3166,7 +3184,31 @@ VSLOT(0C, 9, (BYTE*)a1)
 VSLOT(10, 5, (BYTE*)a1)
 VSLOT(14, 4, (BYTE*)a1)
 VSLOT(18, 6, (BYTE*)a1)
-VSLOT(1C, 11, (BYTE*)a1)
+
+/*
+ * StretchPaint (dst, x, y, w, h, sx, sy, flags, source w, h, clip). Drawn at its own size (the map
+ * window's marks are) it is a PaintRect, with its records; stretched, the GPU shows what the game drew
+ * in its rectangle only.
+ */
+static int TC hdart_v1C(BYTE* self P11)
+{
+    LONG before = g_rec_added;
+    int r = ((int (TC*)(BYTE* P11))hdart_vorig(self, 0x1C / 4))(self A11);
+
+    if (g_rec_added == before)
+    {
+        if (a4 == a9 && a5 == a10 && (*(void**)self == g_rtbmp_vtbl || *(void**)self == g_sbmp_vtbl))
+            hdart_painted(self, (BYTE*)a1, a2, a3, a4, a5, a6, a7, (const int*)a11, (DWORD)a8, "StretchPaint 1:1");
+        else
+        {
+            RECT area = { a2, a3, a2 + a4, a3 + a5 };
+            hdart_unknown((BYTE*)a1, before, "slot 1C", &area);
+        }
+    }
+
+    return r;
+}
+
 VSLOT(20, 10, (BYTE*)a1)
 VSLOT(38, 0, self)
 VSLOT(3C, 0, self)
@@ -3338,7 +3380,7 @@ static int TC hdart_v80(BYTE* self, int x, int y, int sx, int sy, int mw, int mh
     { \
         LONG before = g_rec_added; \
         int r = ((int (TC*)(BYTE* P##n))g_iorig[id])(self A##n); \
-        hdart_unknown(dst, before, g_inames[id]); \
+        hdart_unknown(dst, before, g_inames[id], NULL); \
         return r; \
     }
 
@@ -3400,7 +3442,7 @@ static int TC hdart_drawline(BYTE* self, void* r, void* font, int* colour, int* 
         int r = ((int (TC*)(BYTE* P5))g_iorig[id])(self A5); \
         poqhd_hdart_text_end(); \
         if (outer) \
-            hdart_unknown((BYTE*)a1, before, g_inames[id]); \
+            hdart_unknown((BYTE*)a1, before, g_inames[id], NULL); \
         return r; \
     }
 
