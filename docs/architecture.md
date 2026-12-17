@@ -73,8 +73,13 @@ An operation names its destination GPU buffer, a clip rectangle (game pixels), a
 | `check` (development) | every so often | compare with a copy of the game's buffer |
 
 Operations are small fixed records in chunks (no allocation per call); a text line's characters and
-a check's pixels follow their operation in the chunk. Consecutive draws into the same GPU buffer with the
-same state are one batch on the render thread (instanced quads, atlas pages).
+a check's pixels follow their operation in the chunk. Operations hold no pointers into the game
+process, only buffer and picture numbers and data of their own: the executor can be moved into a
+64-bit process of its own (the stream over shared memory, pictures in a shared heap), taking the
+redrawn pictures and the GPU buffers out of the game's 32-bit address space.
+
+Consecutive draws into the same GPU buffer with the same state are one batch on the render thread
+(instanced quads, atlas pages).
 
 ## 4. Drawing modes (Gfx3D's flags, each with its GPU form)
 

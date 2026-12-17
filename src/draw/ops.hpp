@@ -1,0 +1,283 @@
+/*
+ * The operation stream: what the game draws, as the render thread draws it.
+ *
+ * The game thread turns every drawing call into an operation and appends it
+ * to one stream, in the order of the calls; the render thread executes the
+ * stream in that order on the GPU buffers (one per game buffer). Operations
+ * are small records in chunks; a chunk is handed over when it is full or the
+ * game presents a frame. One stream for all buffers: an operation that reads
+ * a buffer reads it as it was when the call was made.
+ */
+#pragma once
+
+#include <windows.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace draw
+{
+
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using i16 = std::int16_t;
+using i32 = std::int32_t;
+
+/* a GPU buffer: 1..max_buffers - 1, 0: none */
+using Buf = u16;
+inline constexpr int max_buffers = 2048;
+
+/* a picture: an entry of the picture table (pictures.hpp) */
+using Pic = u16;
+inline constexpr int max_pictures = 16384;
+inline constexpr Pic no_pic = 0xFFFF;
+
+inline constexpr u16 key565 = 0xF81F;
+
+enum class Kind : u8
+{
+    create,         /* a GPU buffer for a w x h game buffer, black or a picture */
+    release,        /* its game buffer is gone */
+    draw,           /* a picture or a buffer drawn into a buffer */
+    stretch,        /* the same, scaled */
+    fill,           /* a rectangle of one colour */
+    pixels,         /* single pixels or runs of one colour (SetPixel, Line) */
+    dim,            /* what is there darkened (Decline*, Flat) */
+    text,           /* a line of the game's text */
+    present,        /* a buffer shown */
+    check,          /* development: the game's buffer, to compare with */
+};
+
+/*
+ * How a source is drawn: which of its pixels cover (cover), with which colour
+ * (colour), mixed how with what is there (blend), lit how (light). Gfx3D's
+ * paint flags are each one combination (follow.cpp).
+ */
+enum class Cover : u8
+{
+    key,            /* where the source is not the key colour */
+    alpha,          /* by the picture's alpha channel (RTBMP 0x100) */
+    all,            /* every pixel (opaque copy) */
+};
+
+enum class Colour : u8
+{
+    source,         /* the source's */
+    solid,          /* c1 (silhouette, SBMP 0x10) */
+    two,            /* key: c0, else c1 (SBMP 0x11) */
+    grey,           /* the source's, grey (RTBMP 0x20) */
+    mask,           /* the source's AND c1 (RTBMP 0x40) */
+    scale,          /* the source's x level / 16, saturated (RTBMP 8) */
+    table,          /* through a lookup table (pixel shade): table, index */
+    palette,        /* 8-bit, through the picture's palette */
+};
+
+enum class Blend : u8
+{
+    replace,
+    half,           /* (src + dst) / 2 */
+    level,          /* level / 16 of src over dst */
+    shade,          /* pixel-shade cross-fade: T[n - i][dst] + T[i][src] */
+    glow,           /* the effects' glow (effect_glow): screen where bright, half where dark */
+};
+
+enum class Light : u8
+{
+    none,
+    scene,          /* the scene: the frame's grid at each pixel */
+    grid,           /* a sprite lit per pixel by the grid */
+    row,            /* by the grid on one row (lv: the object's base) */
+    fixed,          /* one level (lv) */
+};
+
+inline constexpr u8 flip_x = 1;
+inline constexpr u8 flip_y = 2;
+
+/* every operation begins with this; size: the whole record's, 8-byte aligned */
+struct Head
+{
+    Kind kind;
+    u8 pad;
+    u16 size;
+    Buf dst;
+    u16 pad2;
+};
+
+struct Rect16
+{
+    i16 x0, y0, x1, y1;
+
+    bool empty() const { return x1 <= x0 || y1 <= y0; }
+};
+
+struct OpCreate
+{
+    Head h;
+    i16 w, h_;
+    Pic pic;                    /* what it starts as, no_pic: black */
+    u16 pad;
+};
+
+struct OpRelease
+{
+    Head h;
+};
+
+struct OpDraw
+{
+    Head h;
+    Buf src;                    /* a GPU buffer, 0: the picture pic */
+    Pic pic;
+    Cover cover;
+    Colour colour;
+    Blend blend;
+    Light light;
+    u8 flip;
+    u8 level;                   /* Blend::level, Colour::scale (0..28) */
+    u16 c0, c1;                 /* colours (565), a mask, a table's index */
+    i16 dx, dy;                 /* where the source's top left is, in dst */
+    Rect16 clip;                /* the part drawn, in dst */
+    i16 lv;                     /* Light::row: the base row; Light::fixed: level x 256 */
+    u16 table;                  /* Colour::table, Blend::shade: the table (tables.hpp) */
+    u32 grid;                   /* the light grid (Light::scene, grid, row) */
+};
+
+struct OpStretch
+{
+    Head h;
+    Buf src;
+    Pic pic;
+    Cover cover;
+    Colour colour;
+    Blend blend;
+    Light light;
+    Rect16 from;                /* in the source */
+    Rect16 to;                  /* in dst, scaled into */
+    Rect16 clip;
+};
+
+struct OpFill
+{
+    Head h;
+    u16 colour;                 /* 565; the key colour: transparent */
+    u16 pad;
+    Rect16 r;
+};
+
+/* runs follow: n of them */
+struct Run
+{
+    i16 x, y, n;
+};
+
+struct OpPixels
+{
+    Head h;
+    u16 colour;
+    u16 n;
+    Rect16 clip;
+    /* Run runs[n] */
+};
+
+enum class DimKind : u8
+{
+    shift,          /* each channel >> level (Decline 1..4) */
+    black,          /* Decline 5 */
+    table,          /* through a lookup table (DeclineByPixelShade) */
+    map,            /* a light map, 0..8 eighths a pixel (Flat): bytes follow, w x h */
+};
+
+struct OpDim
+{
+    Head h;
+    DimKind dim;
+    u8 level;
+    u16 table;
+    Rect16 r;
+    i16 mx, my;                 /* DimKind::map: where the map's top left is */
+    i16 mw, mh;                 /* its size */
+    /* u8 map[mw * mh] */
+};
+
+/* a line of text: its characters follow */
+struct Glyph
+{
+    u16 ch;                     /* UTF-16 */
+    u16 fg;                     /* 565 */
+    i16 x;                      /* from the line's x */
+    u8 adv;                     /* the game's advance */
+    u8 painted;                 /* painted (1), its shadow painted (2) */
+    Pic pic, shadow_pic;        /* the game's bitmaps (the check), no_pic: none */
+};
+
+struct OpText
+{
+    Head h;
+    i16 x, y;                   /* the line's top left */
+    u16 n;
+    u8 cell;                    /* the game font's cell height */
+    u8 alpha;                   /* 16ths over what is below */
+    u16 shadow;                 /* its colour (565), one pixel right and down */
+    u8 has_shadow;
+    u8 pad;
+    Rect16 clip;
+    /* Glyph glyphs[n] */
+};
+
+/*
+ * Data too large for a chunk (a check's pixels, a frame's overlays): a blob,
+ * by its number. Made on the game thread, freed by the render thread once the
+ * operation naming it is executed.
+ */
+using Blob = u32;
+
+void* blob_new(size_t bytes, Blob* b);      /* one to fill, nullptr: none (out of memory) */
+const void* blob_get(Blob b);
+void blob_free(Blob b);
+
+struct OpPresent
+{
+    Head h;                     /* dst: the buffer shown */
+    Rect16 r;
+    Blob over;                  /* what is drawn over it (gpu.hpp), 0: nothing */
+};
+
+struct OpCheck
+{
+    Head h;
+    i16 w, h_;
+    Blob pixels;                /* the game's buffer, w x h, 565 */
+};
+
+/*
+ * The stream. put() on the game thread only; take() and done() on the
+ * render thread only.
+ */
+inline constexpr size_t chunk_bytes = 256 << 10;
+
+struct Chunk
+{
+    Chunk* next;
+    u32 seq;                    /* its number, from 1 */
+    u32 used;
+    alignas(8) std::byte data[chunk_bytes];
+};
+
+/* an operation of type T with extra bytes after it, filled by the caller; nullptr: none (out of memory) */
+void* put(Kind kind, Buf dst, size_t bytes);
+
+template <class T>
+T* put(Kind kind, Buf dst, size_t extra = 0)
+{
+    return static_cast<T*>(put(kind, dst, sizeof(T) + extra));
+}
+
+void flush();                   /* the chunk being filled handed over (game thread) */
+u32 seq_now();                  /* the chunk being filled (game thread) */
+u32 seq_done();                 /* the last chunk the render thread has finished (any thread) */
+
+Chunk* take(DWORD ms);          /* the next chunk, nullptr after ms without one (render thread) */
+void done(Chunk* c);            /* executed: given back */
+bool more_waiting();            /* more chunks after the one taken (render thread) */
+
+}

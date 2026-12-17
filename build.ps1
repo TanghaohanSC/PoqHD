@@ -12,7 +12,7 @@ if (-not $cc) {
     if (-not $bin) { throw 'llvm-mingw not found: put its bin folder on PATH or unpack it into ..\toolchain' }
     $cc = "$bin\i686-w64-mingw32-gcc.exe"
 }
-$cxx = Join-Path (Split-Path -Parent $cc) 'i686-w64-mingw32-clang++.exe'    # the parts in C++ (the renderer, DirectWrite)
+$cxx = Join-Path (Split-Path -Parent $cc) 'i686-w64-mingw32-clang++.exe'    # the parts in C++ (drawing, the renderer, DirectWrite)
 if (-not (Test-Path $cxx)) { throw "$cxx not found: llvm-mingw (clang) is needed, not another mingw" }
 $obj = if ($Dev) { "$p\obj-dev" } else { "$p\obj" }
 $dll = if ($Dev) { "$p\ddraw-dev.dll" } else { "$p\ddraw.dll" }
@@ -42,7 +42,7 @@ if (-not (Test-Path $shaders_h) -or (Get-Item $shaders_h).LastWriteTime -lt (Get
     if ($LASTEXITCODE -ne 0) { throw 'shader compile failed' }
 }
 $cflags += "-I$obj"
-$cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++20', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
+$cxxflags = @("-I$p\inc", '-O2', '-Wall', '-std=c++23', '-fno-exceptions', '-fno-rtti', '-Wno-unknown-pragmas')
 $cxxflags += $win10
 if ($Dev) { $cxxflags += '-DPOQHD_DEV' }
 $cxxflags += "-I$obj"
