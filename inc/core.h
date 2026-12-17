@@ -41,6 +41,7 @@ typedef struct SURFACE
     DWORD colorkey;
     CLIPPER* clipper;
     void* dc;                   /* GetDC state */
+    WORD gpu;                   /* its GPU buffer (src/draw), 0: none */
 
     /*
      * Light records of a 16 bit surface the engine lights (poqhd_light.c):

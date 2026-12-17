@@ -27,6 +27,8 @@ Chunk* g_pool;                      /* given back */
 Chunk* g_fill;                      /* being filled (game thread) */
 u32 g_seq = 1;
 volatile LONG g_done;
+Buf g_route_dst;                    /* operations into it go to g_route (game thread) */
+Route g_route;
 
 Chunk* chunk_new()
 {
@@ -69,12 +71,18 @@ void* put(Kind kind, Buf dst, size_t bytes)
     auto* h = reinterpret_cast<Head*>(g_fill->data + g_fill->used);
 
     h->kind = kind;
-    h->pad = 0;
+    h->route = dst && dst == g_route_dst ? g_route : 0;
     h->size = static_cast<u16>(bytes);
     h->dst = dst;
     h->pad2 = 0;
     g_fill->used += static_cast<u32>(bytes);
     return h;
+}
+
+void route(Buf dst, Route r)
+{
+    g_route_dst = r ? dst : 0;
+    g_route = r;
 }
 
 void flush()

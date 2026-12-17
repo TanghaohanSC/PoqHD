@@ -44,9 +44,18 @@ enum class Kind : u8
     pixels,         /* single pixels or runs of one colour (SetPixel, Line) */
     dim,            /* what is there darkened (Decline*, Flat) */
     text,           /* a line of the game's text */
+    table,          /* a colour table (pixel shade): its matrix */
+    grid,           /* the light grid and the light levels' factors */
     present,        /* a buffer shown */
     check,          /* development: the game's buffer, to compare with */
 };
+
+/*
+ * Where an operation into the screen goes while a piece of the UI is painted
+ * (ui.cpp): 0 the screen's GPU buffer; a window's layer, a tooltip's, the
+ * cursor's. The check executes every operation as the game did.
+ */
+using Route = u8;
 
 /*
  * How a source is drawn: which of its pixels cover (cover), with which colour
@@ -97,7 +106,7 @@ inline constexpr u8 flip_y = 2;
 struct Head
 {
     Kind kind;
-    u8 pad;
+    Route route;
     u16 size;
     Buf dst;
     u16 pad2;
@@ -114,8 +123,8 @@ struct OpCreate
 {
     Head h;
     i16 w, h_;
-    Pic pic;                    /* what it starts as, no_pic: black */
-    u16 pad;
+    Pic pic;                    /* what it starts as, no_pic: black, or see-through (clear) */
+    u16 clear;
 };
 
 struct OpRelease
@@ -138,7 +147,7 @@ struct OpDraw
     i16 dx, dy;                 /* where the source's top left is, in dst */
     Rect16 clip;                /* the part drawn, in dst */
     i16 lv;                     /* Light::row: the base row; Light::fixed: level x 256 */
-    u16 table;                  /* Colour::table, Blend::shade: the table (tables.hpp) */
+    u16 table;                  /* Colour::table, Blend::shade: the table (OpTable), Blend::shade: the second in c0 */
     u32 grid;                   /* the light grid (Light::scene, grid, row) */
 };
 
@@ -235,6 +244,39 @@ void* blob_new(size_t bytes, Blob* b);      /* one to fill, nullptr: none (out o
 const void* blob_get(Blob b);
 void blob_free(Blob b);
 
+/*
+ * A colour table of the game (CPixelShade: a tint towards a colour, scaled):
+ * out = m * (r, g, b, 1), the channels 0..1; fitted to the table, which the
+ * check uses as it is.
+ */
+struct OpTable
+{
+    Head h;
+    u16 id;
+    u16 pad;
+    float m[12];                /* rows r, g, b: 4 each */
+    Blob lut;                   /* development: the game's table, 65536 x 565; 0: none */
+};
+
+/*
+ * The light: a level per cell of the grid (cell x cell pixels; row R centred
+ * on y = cell R - 1.5, column C on x = cell C + 1.5, as the game's scene
+ * pass has it), each level's factors for red, green and blue.
+ */
+inline constexpr int light_levels = 18;
+
+struct OpGrid
+{
+    Head h;
+    u32 id;
+    i16 cols, rows;
+    i16 cell;
+    u8 ambient;                 /* the level outside the grid */
+    u8 pad;
+    Blob levels;                /* cols x rows bytes */
+    float k[light_levels][3];
+};
+
 struct OpPresent
 {
     Head h;                     /* dst: the buffer shown */
@@ -265,6 +307,9 @@ struct Chunk
 
 /* an operation of type T with extra bytes after it, filled by the caller; nullptr: none (out of memory) */
 void* put(Kind kind, Buf dst, size_t bytes);
+
+/* operations into dst go to route r from now on (game thread); 0, 0: none */
+void route(Buf dst, Route r);
 
 template <class T>
 T* put(Kind kind, Buf dst, size_t extra = 0)
