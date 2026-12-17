@@ -132,7 +132,7 @@ def run(pipe, h, seed, page, known):
     yy, xx = np.mgrid[0:PAGE_H * S, 0:PAGE_W * S]
     for x0, y0, x1, y1, dx, dy, kind in blocks(table):
         for cx, cy, r in hide:
-            if kind == 0 and x0 <= cx < x1 and y0 <= cy < y1:
+            if kind == "picture" and x0 <= cx < x1 and y0 <= cy < y1:
                 painted = painted | ((xx - (cx + dx) * S) ** 2 + (yy - (cy + dy) * S) ** 2 < (r * S) ** 2)
     canvas = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).resize((FW, FH), Image.LANCZOS)
     mask = Image.fromarray(np.where(painted, 255, 0).astype(np.uint8)).resize((FW, FH), Image.NEAREST)
@@ -175,7 +175,7 @@ def main():
         # nothing to paint: the space black; a picture's side that was the screen's edge fades into it
         fade = 24 * S
         for x0, y0, x1, y1, dx, dy, kind in blocks(PAGES[h][0]):
-            if kind != 0:
+            if kind != "picture":
                 continue
             ys = slice((y0 + dy) * S, (y1 + dy) * S)
             ramp = np.linspace(0, 1, fade)[None, :, None]

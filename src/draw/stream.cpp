@@ -112,6 +112,7 @@ void* put(Kind kind, Buf dst, size_t bytes)
     h->pad2 = 0;
     g_changes[dst]++;
     g_fill->used += static_cast<u32>(bytes);
+    g_fill->last = kind;
     g_last = h->route ? h : nullptr;
     return h;
 }

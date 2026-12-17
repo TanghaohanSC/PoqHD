@@ -15,16 +15,6 @@
 /* the picture's upscaling (gpu.hlsl) */
 enum class Filter : int { nearest, linear, cubic, lanczos, count };
 
-/* the in-game picture's shape */
-enum class Aspect : int
-{
-    custom = -1,    /* width and height as written in ddraw.ini */
-    display,        /* the monitor's */
-    wide,           /* 16:9 */
-    wide_10,        /* 16:10 */
-    count,
-};
-
 enum class Pacing : int { standard, variable, locked, count };     /* locked: the game's clock to the display's */
 
 struct Config
@@ -47,7 +37,6 @@ struct Config
     float text_scale = 1;                       /* relative to the bitmap font's cell */
     int text_weight = FW_NORMAL;
     bool hdart = true;                          /* the redrawn pictures (PoqHD\hdart) */
-    std::atomic<bool> deband = true;            /* dark gradients smoothed */
     std::atomic<bool> weather_hd = true;        /* rain and snow drawn at the display's resolution */
     std::atomic<bool> effect_glow = true;       /* 50% translucent effects blended by brightness */
     std::atomic<bool> fps = false;              /* the frame rate shown */

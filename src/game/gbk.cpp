@@ -128,10 +128,10 @@ int WINAPI message_box(HWND hwnd, LPCSTR text, LPCSTR caption, UINT type)
 int WINAPI load_string(HINSTANCE instance, UINT id, LPSTR buffer, int n)
 {
     /* (size 0: a pointer to the string itself) */
-    const wchar_t* text;
+    const wchar_t* text = L"";
     const int length = LoadStringW(instance, id, reinterpret_cast<LPWSTR>(&text), 0);
 
-    return length > 0 ? give({ text, static_cast<size_t>(length) }, buffer, n) : 0;
+    return give({ text, static_cast<size_t>(length) }, buffer, n);
 }
 
 int WINAPI draw_text(HDC dc, LPCSTR text, int n, RECT* r, UINT format)

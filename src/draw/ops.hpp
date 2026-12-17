@@ -29,6 +29,7 @@ using i32 = std::int32_t;
 /* a GPU buffer: 1..max_buffers - 1, 0: none */
 using Buf = u16;
 inline constexpr int max_buffers = 2048;
+inline constexpr int max_side = 8192;     /* a buffer's width and height: a texture's at feature level 10 */
 
 /* a picture: an entry of the picture table (pictures.hpp) */
 using Pic = u16;
@@ -135,7 +136,7 @@ struct Mode
     u8 level = 0;               /* Blend::level, Colour::scale (0..28) */
     u16 c0 = 0, c1 = 0;         /* colours (565); c1 a mask; c0 Blend::shade's table for what is there */
     u16 table = no_table;       /* Colour::table, Blend::shade: the source's table (OpTable) */
-    i16 lv = 0;                 /* Light::row: the base row; Light::fixed: level x 256 */
+    i16 lv = 0;                 /* Light::row: the base row; Light::fixed: the level */
 };
 
 /* every operation begins with this; size: the whole record's, 8-byte aligned */
@@ -278,8 +279,7 @@ inline void blob_free(Blob b) { delete[] b; }
 
 /*
  * A colour table of the game (CPixelShade: a tint towards a colour, scaled):
- * out = m * (r, g, b, 1), the channels 0..1; fitted to the table, which the
- * check uses as it is.
+ * out = m * (r, g, b, 1), the channels 0..1; fitted to the table.
  */
 struct OpTable
 {
@@ -287,7 +287,6 @@ struct OpTable
     u16 id;
     u16 pad;
     float m[12];                /* rows r, g, b: 4 each */
-    Blob lut;                   /* development: the game's table, 65536 x 565 */
 };
 
 /*
@@ -375,6 +374,7 @@ struct Chunk
 {
     u32 seq;                    /* its number, from 1 */
     u32 used;
+    Kind last;                  /* its last operation's */
     alignas(8) std::byte data[chunk_bytes];
 };
 

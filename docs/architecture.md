@@ -148,6 +148,16 @@ black). A redrawn version is fitted to this when it is read (`fit_outline`): its
 original's coverage, its colour carried into the texels of the outline the redrawing left
 see-through. The sprites (`sprite.pak`) stand alone and keep their own redrawn outline.
 
+**Parts.** Of a picture painted with its alpha channel, the part painted is a picture of its own
+(`pictures::of_alpha`): the fade strip is many cells side by side whose alpha the game rewrites, and
+a part drawn larger than the game's pixels would be mixed at its edge with the cell beside it.
+
+**Which object shows which.** An entry is found by the game object's address until the object is
+built again (Build) or gone: a later object at the same address is another picture. Gone means its
+destructor *or* its deleting destructor (`gfx3d::take_delete`): the compiler put the destructor's
+code into the latter, which is what `delete` calls, so the exported destructor alone never sees the
+pictures of a map left behind.
+
 **Reading.** A redrawn version (packs and own files) is asked for when the game thread puts an
 operation that draws it, a frame or so before the render thread executes it; the render thread
 waits for it while a loader reads it, and reads it itself if no loader has begun. A picture that
@@ -159,7 +169,9 @@ later. A pack's redrawn version is let go once uploaded, and read again if its t
 
 Each light painter is an operation: the scene (the world's GPU buffer through the frame's light
 grid), sprites lit per pixel, by row, at one level. On the GPU the light is per pixel, bilinear
-between cell centres. The effects' glow
+between cell centres: the grid is a texture of each cell's factors for red, green and blue (half
+floats), made from the cells' levels and the level table when either changes, and one filtered
+sample of it is a pixel's light. The effects' glow
 (`effect_glow`) is a GPU blend of the 50% effect draws. Neither changes the game's own pixels any
 more: where the game's drawing runs (the development build), it is the original's.
 
@@ -180,10 +192,13 @@ the screen's GPU buffer:
 * a window's copy onto the screen → the window's layer: its own GPU buffer, shown at present;
 * a translucent background's darkening → a `dim` under the window's layer, as the window shows;
   the scratch copy and its paste back are not executed;
-* a tooltip's operations → a tooltip layer; the cursor's → the cursor layer.
+* a tooltip's operations → a tooltip layer; the cursor's → the cursor layer;
+* the copy the cursor keeps of what is under it → nowhere: nothing of the game reads it (its two
+  readers, POQ.exe `0xA09D0` and `0xA0A20`, have no callers), and a frame's world
+  would have to be drawn for it alone.
 
-The development check executes every operation as the game did, routes ignored: its shadows stay
-the game's screen buffer.
+So the screen's GPU buffer has the world and no windows: there the check finds the two buffers
+different, and each window's own buffer the same.
 
 **Scale.** A layer is shown at the UI size, around an anchor chosen by the third of the screen its
 window rests in (left, centre, right; top, middle, bottom), so windows in one region keep their
@@ -200,19 +215,29 @@ the real mouse, so a dragged item is as large as the scaled window's cells it go
 
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
 of its source. The render thread composes the frame straight in the swap chain's back buffer: that
-source's GPU buffer (scaled to the window, its shape kept, debanded), then the weather, then the layers in the game's order (windows
-with their dims, tooltips, the cursor), then the FPS counter (text as the
-game's is, DirectWrite glyphs drawn by the GPU); a video replaces the scene, its frames uploaded from
-the decoder's own buffers.
+source's GPU buffer (scaled to the window, its shape kept; at the window's own density a copy), then
+the weather, then the layers in the game's order (windows with their dims, tooltips, the cursor),
+then the FPS counter (text as the game's is, DirectWrite glyphs drawn by the GPU); a video replaces
+the scene, its frames uploaded from the decoder's own buffers.
 
-A frame waits for the swap chain (one frame queued) unless the next frame is already in the stream:
-then it is not shown, but its operations are executed (the GPU buffers are persistent). So the
-newest frame is shown at each refresh, at most a frame late: at 62.5 game frames a second on a 60 Hz
-display, 2.5 a second are not shown. (Skipping every frame the swap chain could not take at once
-dropped a third of them: the frame shown is released a little after the next refresh, often after
-the next game frame.) Measured on the iGPU (AMD Radeon, two compute units) in the village with the
-`time` file (section 10): 6.2 ms of GPU time a frame, of which the scene's light pass 2.1 ms and the
-present 1.9 ms.
+**One frame a refresh.** The render thread gathers a frame's operations, waits until the swap chain
+takes a frame (one queued), and takes what has come meanwhile: the newest frame is shown, at most a
+frame late, the ones before it are not (at 62.5 game frames a second on a 60 Hz display, 2.5 a
+second). Of all that was gathered it then executes what can be seen (`plan.cpp`): what is drawn into
+a buffer that is later drawn over whole, with nothing having read it, is passed over. In every frame
+that is the screen's clear and the ground copied onto it before the lit scene covers both; of a
+frame not shown it is nearly all. Executing first and waiting after had each late frame cost a whole
+one more, which made the next one late: a GPU that needed 11 ms a frame showed 19 a second.
+
+Measured on the iGPU (AMD Radeon, two compute units), village, with the `time` file (section 10):
+
+| The world | Shown in | A frame |
+| --- | --- | --- |
+| 1920x1080 | a 1284x722 window | 2.4–3.0 ms |
+| 1920x1080 | 3840x2160, full screen | 10.3–11.0 ms |
+| 3840x2160 | 3840x2160, full screen | 12.3 ms |
+
+60 frames a second in each.
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, at K.
@@ -266,8 +291,8 @@ The places the game reads its buffers are as closed a set as the places it write
 * PoqHD's weather, which takes a sprite's colour from its pixels;
 * `BMP_CopyScreen`: only the Print Screen key's poll, which PoqHD turns off (it saves the screenshot
   itself, as PNG); its other wrapper has no callers;
-* GetDC on a surface: only the game's debug overlay, not reached; logged if it is ("GDI on a
-  surface: not followed").
+* GetDC on a surface: only the game's debug overlay, not reached; logged if it is
+  ("Surface::GetDC is not supported").
 
 Before each of the first three reads, the buffer is **pulled**: an `OpPull` has the render thread
 read its GPU buffer back, reduce it to 1x and turn it into 565 (alpha under a half: the key colour; a
@@ -286,16 +311,18 @@ as well): the game's CPU time 10.5% of a core standing, 14.4% walking, against 1
 The file `<game>\check` makes the next frame compare every GPU buffer with its game buffer: the GPU
 buffer read back and reduced to 1x, against the copy of the game's pixels the `check` operation
 carries. Logged per buffer: pixels the GPU covers where the game's are keyed, leaves see-through
-where the game drew, or shows in another colour (a channel more than 48/255 off; the redrawn
-pictures and text account for less). A buffer with more than 0.1% of such pixels, or every buffer
-when the file has anything in it, is saved as `<game>\poqhd_check\<buffer>_<w>x<h>_{game,gpu}.png`.
-A difference outside the redrawn pictures and the text means a call not followed, or followed
-wrongly.
+where the game drew, or shows in another colour (blocks of 8x8 whose mean is more than 12/255 off in
+a channel: the redrawn pictures change the detail, not the mean, so the world is 0.00% off even in
+the dark; the UI's redrawn pictures are a little lighter or darker in places). A buffer with more
+than 0.1% of such pixels, or every buffer when the file has anything in it, is saved as
+`<game>\poqhd_check\<buffer>_<w>x<h>_{game,gpu}.png`. A difference outside the UI's redrawn pictures
+means a call not followed, or followed wrongly; or a buffer the GPU leaves alone on purpose (what is
+under the cursor, section 7).
 
 The file `<game>\trace`, `buffer x0 y0 x1 y1 [frames]`, logs every operation executed into that
 rectangle of that buffer for that many frames (1): what drew a pixel, in order, with its picture's
 hash and whether its redrawn version was used; a line of text with its characters, their places and
-advances.
+advances; in brackets what was passed over (section 7).
 
 The file `<game>\lost` loses the device as a driver's reset does (section 8): the buffers made
 again from their kept copies are logged.
@@ -307,10 +334,6 @@ layers, the rest), and the first frame operation by operation, its dearest twelv
 Where the process hangs, what its threads spend their time on and what its memory holds are asked of
 ProcDump, Windows Performance Recorder and VMMap, which need nothing in the DLL; the
 `ddraw.dll+offset` of an address is found in `build\dev\ddraw.map`.
-
-To come: a 1x 565 shadow of each GPU buffer executing the same operations with the game's own
-arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps), so that a
-difference names the operation that made it.
 
 ## 11. Code
 
@@ -329,8 +352,8 @@ LodePNG (PNG), stb_image_resize (pictures made smaller), WIL (COM pointers and h
 * `ui.cpp`: the window manager, routes, layers, the UI scale, the mouse over scaled windows.
 * `pictures.cpp`: picture entries, hashes, redrawn versions (packs, own files), lifetime.
 * `check.cpp` (development): the comparison.
-* `gpu/`, the render thread: `render.cpp` executes the stream and composes the frame, `buffers.cpp`
-  the GPU buffers, `paint.cpp` the drawing operations, `textures.cpp` the pictures' textures,
+* `gpu/`, the render thread: `render.cpp` executes the stream and composes the frame, `plan.cpp`
+  finds what of it can be seen, `buffers.cpp` the GPU buffers, `paint.cpp` the drawing operations, `textures.cpp` the pictures' textures,
   `type.cpp` the glyphs, `device.cpp` the Direct3D 11 device and its swap chain, `gpu.hlsl` the
   shaders, `measure.cpp` (development) `trace` and `time`.
 
@@ -364,9 +387,7 @@ and the cursor, PoqHD's CPU lighting and glow in the game's pixels, `gpu_draw=0`
 2. Every remaining mode and primitive of section 4, decoded and checked; glow; thumbnails.
 3. K and UI size changes, lost devices.
 4. The release build without the game's own drawing (section 9); the iGPU's and the CPU's load
-   measured and tuned: in the village the CPU's down by 40% (section 9), the GPU's from 8.7 to
-   6.2 ms a frame (section 3, the cheapest exact form); the save and load windows and the overwrite
-   question at 59–60 frames a second, were 30–43.
+   measured and tuned (sections 3, 7 and 9).
 
 Sound is taken over the same way, on its own (`docs/audio.md`): the game's sound library (Mfx), its
 music and the videos' sound on one engine.
@@ -381,7 +402,8 @@ original). Each correction:
   level is counter / 3 itself, the shade's two tables around it mixed (`fade_tables`): a step every
   tick, on to black.
 * **Light.** Per cell in the original; per pixel, bilinear between cell centres.
-* **Banding.** 16-bit colour steps are smoothed at present (deband).
+* **Banding.** The game mixes, lights and fades in 16-bit colours; every GPU buffer and the light's
+  factors have the full precision, so there are no steps to smooth.
 * **Silhouettes (flags 0x12).** The game softens a silhouette's edge pixels by hand; the GPU draws
   the silhouette smooth at K.
 * **Text.** Drawn in a font at the screen's resolution; control characters the game paints as
@@ -393,6 +415,13 @@ original). Each correction:
   nothing. The GPU draws them in their modes. A paint drawn smaller (the map) is averaged over each
   pixel's footprint, not sampled at one point.
 * **Lost devices.** Buffers the game drew once are kept and come back (section 8).
+* **The picture's size** (`resolution.cpp`). Any, where the game knew two, up to 8192x4320: a texture
+  at feature level 10 is 8192 wide, and the view beside a small map goes no further (below). The view
+  of the world is as high as the screen at any width (the game took 720 at 1280 wide, whatever the
+  screen's height was). A size or UI size set in a game is there at once, by the game's own change of
+  mode (`menus::remake_picture`), and what was in the middle of the view stays there (`camera.cpp`).
+* **Small maps** (`camera.cpp`). A map smaller than the view (most rooms) is shown in the middle, not
+  in the top left corner.
 * **Effects' glow** (`effect_glow`, on by default). The effects (POQ.exe `0x3D500`: spells,
   projectiles) the engine could only make 50% translucent are blended by brightness: a bright pixel
   lightens what is there (screen), a dark one stays a 50% mix (`Blend::glow`). Not yet seen in play

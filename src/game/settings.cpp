@@ -40,7 +40,6 @@ constexpr Toggle toggles[] = {
     { "高清雨雪", L"weather_hd", &Config::weather_hd },
     { "特效发光", L"effect_glow", &Config::effect_glow },
     { "音乐无缝循环", L"music_loop", &Config::music_loop },
-    { "暗部去色带", L"deband", &Config::deband },
     { "显示帧率", L"fps", &Config::fps },
     { "耳机3D音效", L"hrtf", &Config::hrtf, sound::hrtf_apply },
     { "跳过片头", L"skip_intro", &Config::skip_intro },
@@ -97,10 +96,11 @@ void apply()
             toggles[i].changed();
     }
 
-    resolution::choose(now.picture);
-
     if (now.windowed != before.windowed)
         window::set_windowed(now.windowed);
+
+    if (resolution::choose(now.picture))
+        menus::remake_picture();
 
     log_line("settings: applied from the game's panel");
 }
@@ -132,11 +132,12 @@ int step_in(std::span<const int> list, int value, int step)
     return list[around(static_cast<int>(next - list.begin()), step, static_cast<int>(list.size()))];
 }
 
-/* the heights for a shape: automatic, and those whose picture the panel offers */
+/* the heights for a shape: automatic, and those whose picture the monitor holds */
 std::span<const int> heights_for(Aspect aspect)
 {
-    static constexpr int all[] = { 0, 720, 900, 1080, 1200 };
-    const auto end = std::ranges::find_if(all, [=](int h) { return resolution::width_for(aspect, h) > resolution::max_panel_width; });
+    static constexpr int all[] = { 0, 720, 900, 1080, 1200, 1440, 1600, 2160 };
+    const Size display = resolution::display_size();
+    const auto end = std::ranges::find_if(all, [=](int h) { return h > display.h || resolution::width_for(aspect, h) > display.w; });
 
     return { all, end };
 }
@@ -223,7 +224,7 @@ constexpr Chooser choosers[] = {
         [] { return name_of(g_shown.pacing, { L"标准", L"可变刷新率", L"锁定刷新率" }); } },
 };
 
-static_assert(std::size(choosers) == panel::choice_count && std::size(toggles) == panel::toggle_cols * panel::toggle_rows,
+static_assert(std::size(choosers) == panel::choice_count && std::size(toggles) == panel::toggle_count,
     "the panel's picture has a box for each");
 
 /* ---- the game's panel ---- */
@@ -256,7 +257,7 @@ constexpr int id_chooser(int i) { return 9000 + 3 * i; }           /* the value,
 constexpr int id_toggle(int i) { return 9100 + i; }
 constexpr int id_label(int i) { return 9200 + i; }
 
-constexpr int toggle_count = std::size(toggles);
+using panel::toggle_count;
 
 /*
  * The label of a check box is a button too: clicking it is clicking the box.

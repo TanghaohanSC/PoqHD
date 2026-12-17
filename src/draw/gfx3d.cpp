@@ -23,6 +23,22 @@ BYTE* exported(const char* name)
     return reinterpret_cast<BYTE*>(GetProcAddress(g_module, name));
 }
 
+void* take_at(BYTE* thunk, const char* name, void* hook)
+{
+    if (!thunk || thunk[0] != 0xE9)
+    {
+        log_line("draw: Gfx3D's {} is not where expected", name);
+        return nullptr;
+    }
+
+    void* was = patch::set_rel32(thunk, hook);
+
+    if (was)
+        g_taken[thunk] = was;
+
+    return was;
+}
+
 }
 
 bool init()
@@ -40,20 +56,12 @@ bool init()
 
 void* take_thunk(const char* name, void* hook)
 {
-    BYTE* thunk = exported(name);
+    return take_at(exported(name), name, hook);
+}
 
-    if (!thunk || thunk[0] != 0xE9)
-    {
-        log_line("draw: Gfx3D's {} is not where expected", name);
-        return nullptr;
-    }
-
-    void* was = patch::set_rel32(thunk, hook);
-
-    if (was)
-        g_taken[thunk] = was;
-
-    return was;
+void* take_delete_thunk(void* vtable, void* hook)
+{
+    return take_at(at<BYTE*>(vtable), "deleting destructor", hook);
 }
 
 void* original_of(const char* name)

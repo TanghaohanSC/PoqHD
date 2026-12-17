@@ -115,7 +115,6 @@ void config_load()
     read(L"text_scale", c.text_scale, 0.5f, 2.0f);
     read(L"text_weight", c.text_weight);
     read(L"hdart", c.hdart);
-    read(L"deband", c.deband);
     read(L"weather_hd", c.weather_hd);
     read(L"effect_glow", c.effect_glow);
     read(L"fps", c.fps);

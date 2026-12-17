@@ -43,7 +43,7 @@ constexpr int toggle_y = 542;
 constexpr int toggle_dx = 126;
 constexpr int toggle_dy = 30;
 constexpr int toggle_cols = 4;
-constexpr int toggle_rows = 2;
+constexpr int toggle_count = 7;
 
 }
 

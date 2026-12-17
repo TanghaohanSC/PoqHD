@@ -21,7 +21,8 @@ namespace
 
 /* ---- the mode ---- */
 
-constexpr DWORD set_mode[] = { 0x48D20, 0x4A7A0 };      /* the mode switch: the first mode, a change */
+constexpr DWORD screen = 0x226178;                      /* the game's screen: +4 the mode it is in */
+constexpr DWORD set_mode[] = { 0x48D20, 0x4A7A0 };      /* its mode switch: to a mode, full screen or window */
 constexpr DWORD create_dialog = 0xFE7A0;
 constexpr DWORD credits_rect = 0x246030;
 constexpr BYTE prologue[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF };   /* push ebp; mov ebp, esp; push -1 */
@@ -149,12 +150,16 @@ void move_credits()
     patch::write_value(exe + credits_rect, r);
 }
 
+bool g_wide;            /* the menus' mode is the page's (init) */
 bool g_laid_out;
 
 }
 
 std::optional<std::string> lay_out(std::string_view, std::string_view text)
 {
+    if (!g_wide)
+        return std::nullopt;
+
     std::string out;
     const Page* page = nullptr;         /* the section's */
     bool panel = false;                 /* it is the settings panel's */
@@ -232,6 +237,14 @@ bool shown()
     return g_shown;
 }
 
+void remake_picture()
+{
+    BYTE* self = exe + screen;
+
+    if (g_set_mode<0> && !shown())
+        mode_set<0>(self, at<int>(self, 4), 1);
+}
+
 bool laid_out()
 {
     return g_laid_out;
@@ -244,6 +257,7 @@ bool creating_dialog()
 
 void init()
 {
+    g_wide = true;
     g_set_mode<0> = patch::detour(exe + set_mode[0], prologue, mode_set<0>);
     g_set_mode<1> = patch::detour(exe + set_mode[1], prologue, mode_set<1>);
     g_create_dialog = patch::detour(exe + create_dialog, prologue, dialog_created);

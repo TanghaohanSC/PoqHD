@@ -5,6 +5,7 @@
 #include "base/patch.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace resolution
 {
@@ -59,6 +60,16 @@ constexpr Case menu_cases[] = {
 constexpr DWORD depth_stores[] = { 0x48EB6, 0x4A8F4 };
 constexpr DWORD listed_stores[] = { 0x49032, 0x4AA61 };
 
+/*
+ * The view of the world, made again for a new mode (0x5F028, 0x60A20), takes
+ * the screen's size but at four widths, whose height it has from a table: 720
+ * at 1280, whatever the screen's is.
+ *   cmp eax, 400h; jg ...        ->  jmp to: push [the height]; push eax
+ */
+constexpr DWORD view_heights[] = { 0x5F02D, 0x60A28 };
+constexpr std::array<BYTE, 7> height_table = { 0x3D, 0x00, 0x04, 0x00, 0x00, 0x7F, 0x30 };
+constexpr std::array<BYTE, 2> height_as_is = { 0xEB, 0x43 };
+
 /* mov dword ptr [ebx+offset], value */
 struct [[gnu::packed]] Store
 {
@@ -90,6 +101,7 @@ void set(const Case& c, Size size)
 bool as_expected()
 {
     return std::ranges::all_of(game_cases, holds) && std::ranges::all_of(menu_cases, holds) &&
+        std::ranges::all_of(view_heights, [](DWORD rva) { return at<decltype(height_table)>(exe, rva) == height_table; }) &&
         std::ranges::all_of(depth_stores, [](DWORD rva) { return at<Store>(exe, rva) == Store{ .offset = offset_depth, .value = 16 }; }) &&
         std::ranges::all_of(listed_stores, [](DWORD rva) {
             const BYTE* code = exe + rva;
@@ -99,31 +111,17 @@ bool as_expected()
         });
 }
 
-/* the primary monitor's size */
-Size display_size()
-{
-    MONITORINFO monitor = { .cbSize = sizeof(monitor) };
-
-    if (!GetMonitorInfoW(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY), &monitor))
-        return { 1920, 1080 };
-
-    const RECT& r = monitor.rcMonitor;
-
-    return { r.right - r.left, r.bottom - r.top };
-}
-
 float shape_of(Aspect aspect)
 {
     return aspect == Aspect::wide_10 ? 16 / 10.0f : aspect == Aspect::wide ? 16 / 9.0f : display_aspect();
 }
 
-/* too wide a size (a very wide screen, or written by hand) keeps its shape */
+/* too large a size (written by hand) keeps its shape */
 Size limited(Size size)
 {
-    if (size.w <= max_width)
-        return size;
+    const float k = std::min({ 1.0f, static_cast<float>(max_size.w) / size.w, static_cast<float>(max_size.h) / size.h });
 
-    return { max_width, (size.h * max_width / size.w) & ~1 };
+    return k < 1 ? Size{ static_cast<int>(size.w * k) & ~7, static_cast<int>(size.h * k) & ~1 } : size;
 }
 
 /*
@@ -152,7 +150,7 @@ void take_next()
     log_line("resolution: in game {}x{}, UI {}% ({:.2f}x the world)", g_in_game.size.w, g_in_game.size.h, g_in_game.ui_size, g_in_game.ui_scale);
 }
 
-/* the next game's picture as chosen */
+/* the picture as chosen, from the next time the game sets its mode */
 void set_next()
 {
     const Size size = size_of(g_choice);
@@ -164,6 +162,18 @@ void set_next()
             set(c, size);
 }
 
+}
+
+Size display_size()
+{
+    MONITORINFO monitor = { .cbSize = sizeof(monitor) };
+
+    if (!GetMonitorInfoW(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY), &monitor))
+        return { 1920, 1080 };
+
+    const RECT& r = monitor.rcMonitor;
+
+    return { r.right - r.left, r.bottom - r.top };
 }
 
 float display_aspect()
@@ -201,10 +211,10 @@ const Choice& chosen()
     return g_choice;
 }
 
-void choose(const Choice& choice)
+bool choose(const Choice& choice)
 {
     if (choice == g_choice)
-        return;
+        return false;
 
     g_choice = choice;
 
@@ -217,7 +227,8 @@ void choose(const Choice& choice)
 
     ini_write(L"ui_size", choice.ui_size);
     set_next();
-    log_line("resolution: the next game {}x{}, UI {}%", g_next.size.w, g_next.size.h, g_next.ui_size);
+    log_line("resolution: {}x{}, UI {}% chosen", g_next.size.w, g_next.size.h, g_next.ui_size);
+    return true;
 }
 
 void mode_set(Size size)
@@ -261,6 +272,9 @@ bool init()
 
     for (DWORD rva : listed_stores)
         patch::write_value(exe + rva, listed);
+
+    for (DWORD rva : view_heights)
+        patch::write(exe + rva, height_as_is);
 
     return true;
 }

@@ -19,18 +19,16 @@ cbuffer draw : register(b0)
     uint4 mode;         /* cover, colour, blend, light; ps_dim: x the kind */
     float4 c0;          /* colours, straight */
     float4 c1;
-    float4 lv;          /* x: the level / 16 (Blend::level's, Colour::scale's; ps_dim: the factor), z: the light's row y or fixed level */
+    float4 lv;          /* x: the level / 16 (Blend::level's, Colour::scale's; ps_dim: the factor), yzw: the light's factors where it is even */
     float4 m0, m1, m2;  /* a colour table's matrix, rows r, g, b, w the offset */
     float4 n0, n1, n2;  /* Blend::shade: the one for what is there */
-    float4 grid;        /* the light grid: cols, rows, cell; ps_dim's map: its top left in zw */
+    float4 grid;        /* where p is in tlight (uv): p * xy + zw; ps_dim's map: its top left in zw */
     uint4 mask;         /* x: Colour::mask's 565 mask; y: 1 covered by the original picture (toutline) */
 };
 
-cbuffer light : register(b1) { float4 K[18]; };
-
 Texture2D tsrc : register(t0);
 Texture2D tdst : register(t1);          /* what is there, for what reads it: a copy, target pixels */
-Texture2D<uint> tgrid : register(t2);
+Texture2D tlight : register(t2);        /* the light's factors, a texel a cell */
 Texture2D<uint> tmap : register(t3);
 Texture2D<float> tglyph : register(t4);
 Buffer<float4> rects : register(t5);
@@ -92,45 +90,14 @@ float3 tint(float3 c, float4 r, float4 g, float4 b) { return saturate(float3(dot
 uint to565(float3 c) { uint3 v = (uint3)round(saturate(c) * float3(31, 63, 31)); return v.r << 11 | v.g << 5 | v.b; }
 float3 from565(uint v) { return float3(v >> 11 & 31, v >> 5 & 63, v & 31) / float3(31, 63, 31); }
 
-/* ---- the light: a level a cell, each level's factors, between the cells' centres ---- */
-
-float3 light_k(float l)
-{
-    l = clamp(l, 0, 17);
-    int i = min((int)l, 16);
-    return lerp(K[i].rgb, K[i + 1].rgb, l - i);
-}
-
-float level_of(int2 c) { return (float)tgrid.Load(int3(clamp(c, 0, int2(grid.xy) - 1), 0)); }
-
-/* at p: a row R is centred on y = cell R - (cell / 2 - 0.5), a column C on x = cell C + cell / 2 - 0.5 (the scene pass's) */
-float level_at(float2 p)
-{
-    float c = grid.z;
-    float2 g = float2(p.x - c / 2, p.y + c / 2 - 1) / c;
-    int2 b = (int2)floor(g);
-    float2 f = g - b;
-    return lerp(lerp(level_of(b), level_of(b + int2(1, 0)), f.x), lerp(level_of(b + int2(0, 1)), level_of(b + int2(1, 1)), f.x), f.y);
-}
-
-/* on the grid row under y */
-float level_row(float x, float y)
-{
-    float c = grid.z;
-    float g = (x - c / 2) / c;
-    int b = (int)floor(g), r = (int)floor(y / c);
-    return lerp(level_of(int2(b, r)), level_of(int2(b + 1, r)), g - b);
-}
+/* ---- the light (mode.w): 1 its factors at p, between the cells' centres, 2 even ---- */
 
 float3 lit(float3 c, float2 p)
 {
-    uint l = mode.w;
-
-    if (l == 0)
+    if (mode.w == 0)
         return c;
 
-    float lf = l == 4 ? lv.z : l == 3 ? level_row(p.x, lv.z) : level_at(p);
-    return saturate(c * light_k(lf));
+    return saturate(c * (mode.w == 1 ? tlight.SampleLevel(s_lin, p * grid.xy + grid.zw, 0).rgb : lv.yzw));
 }
 
 /*
@@ -298,44 +265,13 @@ float4 ps_glyph(RV i) : SV_Target
 
 /* ---- the frame ---- */
 
-float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
-
-/*
- * A buffer shown: 4 taps a pixel (a buffer larger than the frame is reduced,
- * not aliased). Debanded when lv.xy (the radius, in uv) is given: neighbours
- * at two radii within about one 565 step of the pixel are averaged in, real
- * edges are left alone, then dithered (lv.z: the frame's number).
- */
+/* a buffer shown smaller than it is: 4 taps a pixel, so that it is not aliased */
 float4 ps_present(DV i) : SV_Target
 {
     float2 dx = ddx(i.uv) * 0.25, dy = ddy(i.uv) * 0.25;
-    float3 c = (tsrc.Sample(s_lin, i.uv + dx + dy) + tsrc.Sample(s_lin, i.uv - dx + dy) + tsrc.Sample(s_lin, i.uv + dx - dy) +
-        tsrc.Sample(s_lin, i.uv - dx - dy)).rgb / 4;
 
-    if (lv.x > 0)
-    {
-        const float3 thr = float3(1.25 / 31.0, 1.25 / 63.0, 1.25 / 31.0);
-        float a = hash(i.pos.xy) * 6.2831853;
-        float3 sum = c;
-        float n = 1;
-
-        [unroll] for (int k = 0; k < 8; k++)
-        {
-            float r = k < 4 ? 0.4 : 1.0;
-            float ang = a + k * 1.5707963 + (k < 4 ? 0.0 : 0.7853982);
-            float3 s = tsrc.SampleLevel(s_lin, i.uv + float2(cos(ang), sin(ang)) * r * lv.xy, 0).rgb;
-
-            if (all(abs(s - c) <= thr))
-            {
-                sum += s;
-                n += 1;
-            }
-        }
-
-        c = sum / n + (hash(i.pos.xy + lv.z) - 0.5) / 255.0;
-    }
-
-    return float4(c, 1);
+    return (tsrc.Sample(s_lin, i.uv + dx + dy) + tsrc.Sample(s_lin, i.uv - dx + dy) + tsrc.Sample(s_lin, i.uv + dx - dy) +
+        tsrc.Sample(s_lin, i.uv - dx - dy)) / 4;
 }
 
 /*

@@ -158,9 +158,8 @@ public:
     STDMETHODIMP Blt(RECT* to, IDirectDrawSurface7* source, RECT* from, DWORD flags, DDBLTFX* effects) override;
     STDMETHODIMP BltFast(DWORD x, DWORD y, IDirectDrawSurface7* source, RECT* from, DWORD flags) override;
 
-    STDMETHODIMP Lock(RECT* r, DDSURFACEDESC2* desc, DWORD flags, HANDLE) override
+    STDMETHODIMP Lock(RECT* r, DDSURFACEDESC2* desc, DWORD, HANDLE) override
     {
-
         const HRESULT hr = GetSurfaceDesc(desc);
 
         if (hr == DD_OK && r)

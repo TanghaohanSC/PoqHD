@@ -93,6 +93,7 @@ add_library(ddraw SHARED exports.def "${SHADERS}"
     src/draw/gpu/buffers.cpp
     src/draw/gpu/device.cpp
     src/draw/gpu/paint.cpp
+    src/draw/gpu/plan.cpp
     src/draw/gpu/render.cpp
     src/draw/gpu/textures.cpp
     src/draw/gpu/type.cpp
@@ -141,7 +142,7 @@ target_compile_options(ddraw PRIVATE -Wall -Wno-unknown-pragmas
 
 add_dependencies(ddraw openal_import)
 target_link_libraries(ddraw PRIVATE third_party minhook "${OPENAL_IMPORT}" delayimp
-    comctl32 d3d11 dwrite dxgi gdi32 mfplat mfreadwrite mfuuid ole32 synchronization uuid winmm)
+    d3d11 dwrite dxgi gdi32 mfplat mfreadwrite mfuuid ole32 synchronization uuid winmm)
 target_link_options(ddraw PRIVATE -static -Wl,--enable-stdcall-fixup
     -Wl,--delayload=soft_oal.dll -Wl,--delayload=mfplat.dll -Wl,--delayload=mfreadwrite.dll)
 

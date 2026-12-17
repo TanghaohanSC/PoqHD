@@ -75,8 +75,14 @@ int g_next = 1;
 
 Buf buf_new(int w, int h, Pic pic, BYTE* obj)
 {
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
+    if (w <= 0 || h <= 0)
         return 0;
+
+    if (w > max_side || h > max_side)
+    {
+        log_line("draw: a buffer of {}x{} is too large: not drawn", w, h);
+        return 0;
+    }
 
     if (g_free.empty())
     {
@@ -705,12 +711,14 @@ bool stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
     if (!rtbmp && flags == 1)
         m.cover = Cover::all;
 
-    /* with its alpha channel: the entry of the alpha the part shown has */
+    /* with its alpha channel: the entry of the part shown, with the alpha it has */
     if (m.cover == Cover::alpha)
     {
         int cx = std::max(sx, 0), cy = std::max(sy, 0);
 
         s.pic = pictures::of_alpha(s.pic, src, cx, cy, std::min(sx + sw, s.w) - cx, std::min(sy + sh, s.h) - cy);
+        sx -= cx;
+        sy -= cy;
 
         if (s.pic == no_pic)
         {
@@ -962,9 +970,12 @@ Decline4* g_decline_shade;
 Flat3* g_flat3232;
 Flat8* g_flat;
 Build* g_sbmp_build;
+Build* g_rtbmp_build;
 Build* g_dbuf_build;
 Dtor* g_sbmp_dtor;
 Dtor* g_rtbmp_dtor;
+gfx3d::Delete* g_sbmp_delete;
+gfx3d::Delete* g_rtbmp_delete;
 #ifdef POQHD_DEV
 Prepare* g_cdd_prepare;
 Prepare* g_sbmp_prepare;
@@ -1208,7 +1219,7 @@ void __thiscall flat(BYTE* self, int x, int y, int sx, int sy, int mw, int mh, u
     reference([&] { g_flat(self, x, y, sx, sy, mw, mh, map, clip); });
 }
 
-/* an SBMP made again from data: what it shows now */
+/* a picture object made, or made again, from data: what it showed before is gone */
 int __thiscall sbmp_build(BYTE* self, void* data)
 {
     gfx3d::Inside in;
@@ -1225,6 +1236,12 @@ int __thiscall sbmp_build(BYTE* self, void* data)
     return r;
 }
 
+int __thiscall rtbmp_build(BYTE* self, void* data)
+{
+    pictures::forget(self);
+    return g_rtbmp_build(self, data);
+}
+
 int __thiscall dbuf_build(BYTE* self, void* data)
 {
     gfx3d::Inside in;
@@ -1235,21 +1252,30 @@ int __thiscall dbuf_build(BYTE* self, void* data)
     return g_dbuf_build(self, data);
 }
 
-void __thiscall sbmp_dtor(BYTE* self)
+/* a picture object gone: its address is the next one's */
+void gone(BYTE* self)
 {
     pictures::forget(self);
 
-    if (Obj* o = obj_find(self))
-        obj_reset(*o, false);
-
-    g_obj.erase(self);
-    g_sbmp_dtor(self);
+    if (auto o = g_obj.find(self); o != g_obj.end())
+    {
+        buf_free(o->second.buf);
+        g_obj.erase(o);
+    }
 }
 
-void __thiscall rtbmp_dtor(BYTE* self)
+template <Dtor** original>
+void __thiscall destroyed(BYTE* self)
 {
-    pictures::forget(self);
-    g_rtbmp_dtor(self);
+    gone(self);
+    (*original)(self);
+}
+
+template <gfx3d::Delete** original>
+void* __thiscall deleted(BYTE* self, unsigned flags)
+{
+    gone(self);
+    return (*original)(self, flags);
 }
 
 BYTE* __cdecl create_sbmp(int w, int h)
@@ -1357,13 +1383,17 @@ void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, cons
     if (c.empty())
         return;
 
-    /* with its alpha channel: the entry of the alpha this paint shows */
+    /* with its alpha channel: the entry of the part asked for, with the alpha this paint shows */
     if (m.cover == Cover::alpha)
     {
         if (m.flip)
             not_yet("RTBMP mirrored", 0x100, src);
 
-        s.pic = s.buf ? no_pic : pictures::of_alpha(s.pic, src, c.x0 - dx, c.y0 - dy, c.x1 - c.x0, c.y1 - c.y0);
+        const Rect16 part = meet({ 0, 0, static_cast<i16>(s.w), static_cast<i16>(s.h) }, x - dx, y - dy, w, h);
+
+        s.pic = s.buf ? no_pic : pictures::of_alpha(s.pic, src, part.x0, part.y0, part.x1 - part.x0, part.y1 - part.y0);
+        dx += part.x0;
+        dy += part.y0;
 
         if (s.pic == no_pic)
         {
@@ -1526,9 +1556,12 @@ void init()
     g_flat3232 = gfx3d::take("?Flat3232@DBUF@@UAEXHHPAX@Z", flat3232);
     g_flat = gfx3d::take("?Flat@DBUF@@UAEXHHHHHHPAXPBVGRECT@@@Z", flat);
     g_sbmp_build = gfx3d::take("?Build@SBMP@@UAEHPAX@Z", sbmp_build);
+    g_rtbmp_build = gfx3d::take("?Build@RTBMP@@UAEHPAX@Z", rtbmp_build);
     g_dbuf_build = gfx3d::take("?Build@DBUF@@UAEHPAX@Z", dbuf_build);
-    g_sbmp_dtor = gfx3d::take("??1SBMP@@UAE@XZ", sbmp_dtor);
-    g_rtbmp_dtor = gfx3d::take("??1RTBMP@@UAE@XZ", rtbmp_dtor);
+    g_sbmp_dtor = gfx3d::take("??1SBMP@@UAE@XZ", destroyed<&g_sbmp_dtor>);
+    g_rtbmp_dtor = gfx3d::take("??1RTBMP@@UAE@XZ", destroyed<&g_rtbmp_dtor>);
+    g_sbmp_delete = gfx3d::take_delete(gfx3d::g_class.sbmp, deleted<&g_sbmp_delete>);
+    g_rtbmp_delete = gfx3d::take_delete(gfx3d::g_class.rtbmp, deleted<&g_rtbmp_delete>);
     g_create_sbmp = gfx3d::take("?CreateSbmp@@YAPAVSBMP@@HH@Z", create_sbmp);
     g_get_pixel = gfx3d::take("?GetPixel@DBUF@@QAEHHH@Z", get_pixel);
     g_save_dbuf = gfx3d::take("?SaveToXBmpFile@DBUF@@UAEJPBD@Z", save_dbuf);

@@ -3,24 +3,38 @@
  * (docs/architecture.md, 10). Each GPU buffer, reduced to the game's size, is
  * compared with what the game's own drawing left in its buffer: a pixel the
  * game keyed that the GPU covers, or one it drew that the GPU left
- * see-through, or whose colour differs by more than the redrawn pictures and
- * the smooth light explain, counts. A buffer with such pixels, or every one
- * when the file says so (keep), is saved as <game>\poqhd_check\<buffer>_{gpu,game}.png.
+ * see-through, counts; and a block of pixels of another mean colour: the
+ * redrawn pictures and the smooth light change the detail, not the mean. (The
+ * world's blocks are all the same, and a tile taken for another is not, even
+ * in the dark; the UI's redrawn pictures are a little lighter or darker in
+ * places.) A buffer with such pixels, or every one when the file says so
+ * (keep), is saved in <game>\poqhd_check as <buffer>_<w>x<h>_{game,gpu}.png.
  */
 #include "draw/draw.hpp"
 
 #include "base/config.hpp"
 #include "base/log.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <format>
+#include <vector>
 
 namespace draw::check
 {
 
 void compare(Buf b, const Image& gpu, const u16* game, bool keep)
 {
-    constexpr int colour_off = 48;      /* a channel this far off (of 255) */
+    constexpr int side = 8;             /* a block's */
+    constexpr int colour_off = 12;      /* a channel's mean this far off (of 255) */
+
+    struct Block
+    {
+        int n, off[3];                  /* the pixels both drew, the sum of their differences */
+    };
+
+    const int across = (gpu.w + side - 1) / side;
+    std::vector<Block> blocks(static_cast<size_t>(across) * ((gpu.h + side - 1) / side));
     Image drawn(gpu.w, gpu.h);          /* the game's */
     int keyed = 0, bare = 0, colour = 0;
 
@@ -39,13 +53,29 @@ void compare(Buf b, const Image& gpu, const u16* game, bool keep)
             o[3] = v == key565 ? 0 : 255;
 
             if (v == key565)
+            {
                 keyed += g[3] >= 128;
-            else if (g[3] < 128)
+                continue;
+            }
+
+            if (g[3] < 128)
+            {
                 bare++;
-            else
-                colour += std::abs(c.r - g[0]) > colour_off || std::abs(c.g - g[1]) > colour_off || std::abs(c.b - g[2]) > colour_off;
+                continue;
+            }
+
+            Block& block = blocks[static_cast<size_t>(y / side) * across + x / side];
+
+            block.n++;
+            block.off[0] += g[0] - c.r;
+            block.off[1] += g[1] - c.g;
+            block.off[2] += g[2] - c.b;
         }
     }
+
+    for (const Block& block : blocks)
+        if (std::ranges::any_of(block.off, [&](int off) { return std::abs(off) > colour_off * block.n; }))
+            colour += block.n;
 
     int off = keyed + bare + colour, all = gpu.w * gpu.h;
 

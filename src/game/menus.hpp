@@ -31,6 +31,13 @@ void init();
 /* the menus are shown: the game is in its menu display mode */
 bool shown();
 
+/*
+ * The game's picture made again at the size set now, as the game does it when
+ * its own settings change the mode: the display mode, its buffers, the view of
+ * the world, the windows' places. Nothing in the menus: entering a game makes it.
+ */
+void remake_picture();
+
 /* DialogInfo.ini for the page */
 std::optional<std::string> lay_out(std::string_view name, std::string_view text);
 

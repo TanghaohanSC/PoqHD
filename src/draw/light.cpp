@@ -244,7 +244,7 @@ int __thiscall row(BYTE* mgr, BYTE* dst, BYTE* spr, BYTE* grid, int x, int y, co
 
         send_light(mgr, grid);
         sprite(dst, spr, x, y, clip, { .light = outside ? Light::fixed : Light::row,
-            .lv = static_cast<i16>(outside ? mgr[mgr_ambient] * 256 : base_y) });
+            .lv = static_cast<i16>(outside ? mgr[mgr_ambient] : base_y) });
     }
 
     return follow::result(drawn, [&] { return g_row(mgr, dst, spr, grid, x, y, clip, base_y); }, __builtin_return_address(0));
@@ -258,7 +258,7 @@ int __thiscall level(BYTE* mgr, BYTE* dst, BYTE* spr, int x, int y, int l, const
     if (in.outermost() && drawn)
     {
         send_light(mgr, exe + grid_at);
-        sprite(dst, spr, x, y, clip, { .light = Light::fixed, .lv = static_cast<i16>(std::clamp(l, 0, light_levels - 1) * 256) });
+        sprite(dst, spr, x, y, clip, { .light = Light::fixed, .lv = static_cast<i16>(std::clamp(l, 0, light_levels - 1)) });
     }
 
     return follow::result(drawn, [&] { return g_level(mgr, dst, spr, x, y, l, clip); }, __builtin_return_address(0));

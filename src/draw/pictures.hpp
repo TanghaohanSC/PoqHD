@@ -65,7 +65,7 @@ Picture* get(Pic p);
 
 /* a game picture object's (RTBMP, SBMP) entry, made from its pixels if it has none; no_pic: none */
 Pic of_paper(BYTE* paper);
-/* paper painted with its alpha channel, as this paint shows its part cx, cy, vw, vh: an entry with that alpha */
+/* paper painted with its alpha channel, as this paint shows its part cx, cy, vw, vh: an entry of that part alone */
 Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh);
 /* the game object is gone */
 void forget(BYTE* paper);

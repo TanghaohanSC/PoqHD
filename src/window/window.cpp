@@ -518,14 +518,23 @@ void set_windowed(bool windowed)
     layout();
 }
 
+/*
+ * The first pixel of one is the first of the other, the last the last: at
+ * the edges of the game's screen the mouse scrolls the map.
+ */
+static int rescaled(int p, int from, int to)
+{
+    return from > 1 ? MulDiv(p, to - 1, from - 1) : 0;
+}
+
 POINT mouse_in_game(POINT p)
 {
     if (!g_mode.w || !g_picture.w || !g_picture.h)
         return p;
 
     const POINT at = {
-        std::clamp(std::lround(static_cast<float>(p.x - g_picture.x) * g_mode.w / g_picture.w), 0l, g_mode.w - 1l),
-        std::clamp(std::lround(static_cast<float>(p.y - g_picture.y) * g_mode.h / g_picture.h), 0l, g_mode.h - 1l),
+        std::clamp(rescaled(p.x - g_picture.x, g_picture.w, g_mode.w), 0, g_mode.w - 1),
+        std::clamp(rescaled(p.y - g_picture.y, g_picture.h, g_mode.h), 0, g_mode.h - 1),
     };
 
     return draw::ui::mouse_in_window(at);
@@ -538,14 +547,12 @@ POINT screen_to_game(POINT p)
     if (!g_picture.w || !g_picture.h)
         return p;
 
-    return { std::lround(static_cast<float>(p.x - g_picture.x) * g_mode.w / g_picture.w),
-        std::lround(static_cast<float>(p.y - g_picture.y) * g_mode.h / g_picture.h) };
+    return { rescaled(p.x - g_picture.x, g_picture.w, g_mode.w), rescaled(p.y - g_picture.y, g_picture.h, g_mode.h) };
 }
 
 POINT game_to_screen(POINT p)
 {
-    POINT at = { g_picture.x + std::lround(static_cast<float>(p.x) * g_picture.w / g_mode.w),
-        g_picture.y + std::lround(static_cast<float>(p.y) * g_picture.h / g_mode.h) };
+    POINT at = { g_picture.x + rescaled(p.x, g_mode.w, g_picture.w), g_picture.y + rescaled(p.y, g_mode.h, g_picture.h) };
 
     ClientToScreen(g_hwnd, &at);
     return at;

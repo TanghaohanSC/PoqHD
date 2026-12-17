@@ -124,11 +124,11 @@ def main():
         bx = x + d["box_dx"]
         by = d["choice_y"] + r * d["choice_dy"] + d["box_dy"] - Y0
         sec[by * K:by * K + box.shape[0], bx * K:bx * K + box.shape[1]] = box
-    for r in range(d["toggle_rows"]):
-        for c in range(d["toggle_cols"]):
-            ex = d["toggle_x"] + c * d["toggle_dx"]
-            ey = d["toggle_y"] + r * d["toggle_dy"] - Y0
-            sec[ey * K:ey * K + emblem.shape[0], ex * K:ex * K + emblem.shape[1]] = emblem
+    for i in range(d["toggle_count"]):
+        r, c = divmod(i, d["toggle_cols"])
+        ex = d["toggle_x"] + c * d["toggle_dx"]
+        ey = d["toggle_y"] + r * d["toggle_dy"] - Y0
+        sec[ey * K:ey * K + emblem.shape[0], ex * K:ex * K + emblem.shape[1]] = emblem
 
     page[Y0 * K:(Y0 + ADD) * K] = sec
 

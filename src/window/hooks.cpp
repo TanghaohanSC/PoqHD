@@ -320,6 +320,8 @@ LONG WINAPI get_window_long(HWND hwnd, int index)
 
 /* ---- modules loaded later ---- */
 
+void apply();
+
 template <auto Load, class... Args> HMODULE WINAPI load_library(Args... args)
 {
     HMODULE module = Load(args...);
@@ -373,8 +375,6 @@ void find(std::span<const Replacement> list)
                 g_replaced[function] = r.function;
 }
 
-}
-
 void apply()
 {
     for (const char* name : modules)
@@ -383,6 +383,8 @@ void apply()
                 if (const auto it = g_replaced.find(slot); it != g_replaced.end())
                     patch::write_value(&slot, it->second);
             });
+}
+
 }
 
 void init()

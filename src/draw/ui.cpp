@@ -35,7 +35,6 @@
 #include <array>
 #include <mutex>
 #include <optional>
-#include <utility>
 #include <vector>
 
 namespace draw::ui
@@ -55,6 +54,7 @@ constexpr DWORD dialog_is_shown = 0x7072;
 constexpr DWORD dialog_style = 0x2E00;
 constexpr DWORD cursor_thunk = 0x65EB;              /* XMOUSE::Paint(dst) */
 constexpr DWORD cursor_target = 0xA05E0;
+constexpr int cursor_under = 0x40, cursor_which = 0x48;     /* XMOUSE: two DBUFs for what is under it, the one in use */
 constexpr DWORD invalidate_thunk = 0x4381;          /* CUIObject::Invalidate(const GRECT*, BOOL) */
 constexpr DWORD invalidate_target = 0x181590;
 
@@ -400,20 +400,28 @@ int __thiscall tips_paint(BYTE* self, BYTE* device, int pass)
     return 1;
 }
 
-/* the cursor (with an item dragged), drawn where the game is told the mouse is: shown where it is, at the UI size */
+/*
+ * The cursor (with an item dragged), drawn where the game is told the mouse
+ * is: shown where it is, at the UI size. It first keeps what is under it, as
+ * for a screen drawn once: nothing reads that (the game has no caller of what
+ * would put it back), and it is not carried out.
+ */
 int __thiscall cursor_paints(BYTE* self, BYTE* dst)
 {
+    const Buf under = follow::dst_of(at<BYTE*>(self, cursor_under + 4 * at<int>(self, cursor_which)));
     Buf screen = active() && dst ? follow::dst_of(dst) : 0;
     Route r = screen ? route_new() : 0;
 
-    if (!r)
-        return g_cursor_paint(self, dst);
-
+    route(under, route_drop);
     route(screen, r);
 
     int result = g_cursor_paint(self, dst);
 
     route(screen, 0);
+    route(under, 0);
+
+    if (!r)
+        return result;
 
     if (!route_extent(r).empty())
     {

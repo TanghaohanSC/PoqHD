@@ -15,10 +15,7 @@ struct Replacement
     void* function;
 };
 
-/* what is replaced is found, and the modules loaded so far are changed (when the DLL is loaded) */
+/* what is replaced is found, and the modules loaded so far are changed (when the DLL is loaded); those loaded later as they are */
 void init();
-
-/* the modules loaded since */
-void apply();
 
 }

@@ -7,7 +7,6 @@
 
 #include "base/com.hpp"
 #include "base/config.hpp"
-#include "base/files.hpp"
 #include "base/log.hpp"
 #include "base/text.hpp"
 #include "draw/gfx3d.hpp"
@@ -172,7 +171,6 @@ Pic add(const Key& key, std::vector<u16> px, std::vector<u8> alpha)
     p.entry = nullptr;
     p.file.clear();
     p.native = 1;
-    p.gen++;
     p.used = g_tick;
     g_bytes += bytes_of(p);
     g_by_key[key] = i;
@@ -308,7 +306,10 @@ Image read_packed(Picture& p)
 
     int s = pack_scale(p);
 
-    return p.native > s ? reduced(hd, { p.w * s, p.h * s }) : hd;
+    if (p.native > s)
+        return reduced(hd, { p.w * s, p.h * s });
+
+    return hd;
 }
 
 /* what waits for the redrawn version goes on */
@@ -544,28 +545,31 @@ BYTE* page_background(u32 hash)
     if (!canvas_px(canvas))
         return nullptr;
 
-    std::scoped_lock lock(g_lock);
-    Pic p = entry();
-
-    if (p == no_pic && (p = add({ hash, page.size.w, page.size.h }, std::move(px), {})) != no_pic)
+    if (std::scoped_lock lock(g_lock); true)
     {
-        Picture& a = g_pic[p];
+        Pic p = entry();
 
-        a.file = page.file;
-        fit_outline(hd, a);
-        a.hd = std::move(hd);
-        a.state = State::ready;
+        if (p == no_pic && (p = add({ hash, page.size.w, page.size.h }, std::move(px), {})) != no_pic)
+        {
+            Picture& a = g_pic[p];
+
+            a.file = page.file;
+            fit_outline(hd, a);
+            a.hd = std::move(hd);
+            a.state = State::ready;
+        }
+
+        if (p != no_pic)
+        {
+            std::ranges::copy(g_pic[p].px, canvas_px(canvas));
+            hold(canvas, p);
+            return canvas;
+        }
     }
 
-    if (p == no_pic)
-    {
-        gfx3d::destroy(canvas);
-        return nullptr;
-    }
-
-    std::ranges::copy(g_pic[p].px, canvas_px(canvas));
-    hold(canvas, p);
-    return canvas;
+    /* the table is full (not under the lock: a picture destroyed is forgotten here) */
+    gfx3d::destroy(canvas);
+    return nullptr;
 }
 
 /* CreateXBmp: a dialog's background laid out again replaced (the menus, a dialog being made) */
@@ -626,17 +630,18 @@ bool own_outline(const Picture& p)
     return p.pack && p.pack->own_outline;
 }
 
+/* FNV-1a: the packs are made with it (hdart/) */
+constexpr u32 fnv_offset = 2166136261, fnv_prime = 16777619;
+
 u32 hash_of(std::span<const u16> px, int w, int h)
 {
-    /* FNV-1a, its offset and prime: the packs are made with it (hdart/) */
-    constexpr u32 prime = 16777619;
-    u32 hash = 2166136261;
+    u32 hash = fnv_offset;
 
     for (std::byte b : std::as_bytes(px))
-        hash = (hash ^ std::to_integer<u32>(b)) * prime;
+        hash = (hash ^ std::to_integer<u32>(b)) * fnv_prime;
 
-    hash = (hash ^ static_cast<u32>(w)) * prime;
-    return (hash ^ static_cast<u32>(h)) * prime;
+    hash = (hash ^ static_cast<u32>(w)) * fnv_prime;
+    return (hash ^ static_cast<u32>(h)) * fnv_prime;
 }
 
 std::vector<u16> pixels_of(BYTE* paper, int w, int h)
@@ -676,6 +681,9 @@ Pic of_paper(BYTE* paper)
  * painted on black and on white. Gfx3D blends 4 pixels at a time with the 8
  * bit alpha (MMX) and the rest of a run with its upper 4 bits: known to about
  * a 565 step, from green: 63 * (256 - alpha) / 256.
+ *
+ * The part is a picture of its own: it may be one of many side by side (the
+ * strip's cells), and drawn larger its edge is not to be mixed with the next.
  */
 Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh)
 {
@@ -696,15 +704,18 @@ Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh)
     paint(paper, black, -cx, -cy, 0x100);
     paint(paper, white, -cx, -cy, 0x100);
 
-    std::vector<u8> alpha(a->px.size());
+    std::vector<u16> px(n);
+    std::vector<u8> alpha(n);
 
     for (int y = 0; y < vh; y++)
         for (int x = 0; x < vw; x++)
         {
-            u16 b = black.px()[y * vw + x], w = white.px()[y * vw + x];
-            size_t i = static_cast<size_t>(y + cy) * a->w + x + cx;
+            size_t i = static_cast<size_t>(y) * vw + x;
+            u16 b = black.px()[i], w = white.px()[i];
 
-            if (a->px[i] == key565)
+            px[i] = a->px[static_cast<size_t>(y + cy) * a->w + x + cx];
+
+            if (px[i] == key565)
             {
                 if (b != 0 || w != 0xFFFF)
                     return no_pic;
@@ -720,17 +731,17 @@ Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh)
             alpha[i] = static_cast<u8>(std::clamp(256 - (through * 256 + 31) / 63, 0, 255));
         }
 
-    Key key = { a->hash, a->w, a->h };
+    Key key = { hash_of(px, vw, vh), vw, vh };
 
     for (u8 v : alpha)
-        key.hash = (key.hash ^ v) * 16777619u;
+        key.hash = (key.hash ^ v) * fnv_prime;
 
     key.hash ^= 0xA1FA;     /* not the hash of a picture without alpha */
 
     std::scoped_lock lock(g_lock);
     Pic p = find(key);
 
-    return p != no_pic ? p : add(key, a->px, std::move(alpha));
+    return p != no_pic ? p : add(key, std::move(px), std::move(alpha));
 }
 
 void forget(BYTE* paper)
@@ -833,6 +844,7 @@ void collect()
         p.px = {};
         p.alpha = {};
         p.hd = {};
+        p.gen++;
         g_free.push_back(i);
         return true;
     });

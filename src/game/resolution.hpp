@@ -9,8 +9,8 @@
 namespace resolution
 {
 
-inline constexpr int max_width = 3200;          /* wider (3840) the camera can not pan left any more */
-inline constexpr int max_panel_width = 1920;    /* of the settings panel's sizes */
+/* 8K: a texture is at most 8192 wide (Direct3D 10), and the view on a small map goes no further beside it (camera.cpp) */
+inline constexpr Size max_size = { 8192, 4320 };
 
 /* the menus' page (src/game/menus.cpp) */
 inline constexpr Size menu_size = { 1280, 720 };
@@ -41,7 +41,8 @@ Size size_of(const Choice& choice);
 /* the in-game width for a shape and height, a multiple of 8 */
 int width_for(Aspect aspect, int height);
 
-/* the primary monitor's shape, width / height */
+/* the primary monitor's size, and its shape: width / height */
+Size display_size();
 float display_aspect();
 
 /* a UI size on a picture this high, its windows relative to the world: 100 percent cover the same part of any screen */
@@ -61,12 +62,12 @@ struct Picture
 const Picture& in_game();
 
 /*
- * The choice for the next game, kept in ddraw.ini: the game takes its size
- * from the patched instructions each time it enters a game, so a new one
- * applies on loading a save.
+ * The choice, kept in ddraw.ini: the game takes its size from the patched
+ * instructions each time it sets its mode, entering a game or made to
+ * (menus::remake_picture). choose: true if it is another than before.
  */
 const Choice& chosen();
-void choose(const Choice& choice);
+bool choose(const Choice& choice);
 
 /* the game sets this display mode: the size chosen is in force */
 void mode_set(Size size);

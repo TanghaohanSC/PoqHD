@@ -45,7 +45,7 @@ enum Slot : UINT
 {
     slot_source,
     slot_below,         /* what is there */
-    slot_grid,
+    slot_light,
     slot_map,
     slot_glyphs,
     slot_rects,
@@ -109,14 +109,15 @@ struct Device
 
     HWND hwnd = nullptr;
     com_ptr<IDXGISwapChain1> swapchain;
-    wil::unique_handle ready;                   /* the swap chain takes another frame */
+    wil::unique_handle ready;                   /* the swap chain takes another frame: signalled once for each */
+    bool taking = false;                        /* it has been, and no frame shown since */
     UINT flags = 0;
     bool tearing = false;                       /* a frame can be shown without waiting for the display */
     Tex frame;                                  /* the swap chain's: the frame being composed */
 
     com_ptr<ID3D11VertexShader> vs_draw, vs_rects, vs_particle;
     com_ptr<ID3D11PixelShader> ps_solid, ps_draw, ps_draw_one, ps_dim, ps_glyph, ps_present, ps_video, ps_particle;
-    com_ptr<ID3D11Buffer> constants, levels;    /* levels: the light levels' factors */
+    com_ptr<ID3D11Buffer> constants;
     com_ptr<ID3D11SamplerState> linear;
     com_ptr<ID3D11BlendState> over;
     com_ptr<ID3D11RasterizerState> raster;
@@ -133,6 +134,9 @@ bool device_make(const Screen& screen);
 /* the swap chain at the window's size, a new one for another window */
 bool device_fit(const Screen& screen);
 void device_release();
+
+/* the swap chain takes a frame, waited for ms at most */
+bool device_ready(DWORD most);
 
 /* the frame composed shown; at_refresh: in step with the display */
 HRESULT device_show(bool at_refresh, bool tear);

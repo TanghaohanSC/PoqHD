@@ -42,7 +42,6 @@ bool make_shaders()
 bool make_states()
 {
     CD3D11_BUFFER_DESC constants(sizeof(Constants), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
-    CD3D11_BUFFER_DESC levels(light_levels * sizeof(Float4), D3D11_BIND_CONSTANT_BUFFER);
     CD3D11_SAMPLER_DESC sampler(CD3D11_DEFAULT{});
     CD3D11_BLEND_DESC over(CD3D11_DEFAULT{});
     CD3D11_RASTERIZER_DESC raster(CD3D11_DEFAULT{});
@@ -56,18 +55,15 @@ bool make_states()
     raster.ScissorEnable = TRUE;
 
     if (FAILED(g.device->CreateBuffer(&constants, nullptr, g.constants.put())) ||
-        FAILED(g.device->CreateBuffer(&levels, nullptr, g.levels.put())) ||
         FAILED(g.device->CreateSamplerState(&sampler, g.linear.put())) ||
         FAILED(g.device->CreateBlendState(&over, g.over.put())) ||
         FAILED(g.device->CreateRasterizerState(&raster, g.raster.put())))
         return false;
 
     /* what stays bound */
-    ID3D11Buffer* buffers[] = { g.constants.get(), g.levels.get() };
-
     g.ctx->RSSetState(g.raster.get());
-    g.ctx->VSSetConstantBuffers(0, std::size(buffers), buffers);
-    g.ctx->PSSetConstantBuffers(0, std::size(buffers), buffers);
+    g.ctx->VSSetConstantBuffers(0, 1, g.constants.addressof());
+    g.ctx->PSSetConstantBuffers(0, 1, g.constants.addressof());
     g.ctx->PSSetSamplers(0, 1, g.linear.addressof());
     return true;
 }
@@ -402,6 +398,7 @@ bool device_fit(const Screen& screen)
         /* (a window has one at a time: the old one's end carried out first) */
         g.swapchain.reset();
         g.ready.reset();
+        g.taking = false;
         g.ctx->Flush();
 
         if (!make_swapchain(screen))
@@ -433,8 +430,20 @@ void device_release()
     g = {};
 }
 
+bool device_ready(DWORD most)
+{
+    if (!g.swapchain || !g.frame)
+        return false;
+
+    if (!g.taking)
+        g.taking = !g.ready || WaitForSingleObject(g.ready.get(), most) == WAIT_OBJECT_0;
+
+    return g.taking;
+}
+
 HRESULT device_show(bool at_refresh, bool tear)
 {
+    g.taking = false;
     return g.swapchain->Present(at_refresh ? 1 : 0, tear && g.tearing && !at_refresh ? DXGI_PRESENT_ALLOW_TEARING : 0);
 }
 

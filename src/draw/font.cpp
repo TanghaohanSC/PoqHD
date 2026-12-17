@@ -17,7 +17,8 @@ namespace
 
 com_ptr<IDWriteFactory2> g_factory;
 com_ptr<IDWriteTextFormat> g_format;
-std::vector<com_ptr<IDWriteFontFace>> g_faces;      /* those met, the text's font first */
+com_ptr<IDWriteFontFace> g_font;                    /* the text's, as opened (the game's thread measures with it too) */
+std::vector<com_ptr<IDWriteFontFace>> g_faces;      /* those layouts drew with (the render thread's) */
 
 int face_index(IDWriteFontFace* face)
 {
@@ -52,7 +53,7 @@ DWRITE_FONT_METRICS design()
 {
     DWRITE_FONT_METRICS m;
 
-    g_faces.front()->GetMetrics(&m);
+    g_font->GetMetrics(&m);
     return m;
 }
 
@@ -62,8 +63,8 @@ bool glyph_metrics(wchar_t ch, DWRITE_GLYPH_METRICS* m)
     UINT32 code = ch;
     UINT16 gid = 0;
 
-    return ready() && SUCCEEDED(g_faces.front()->GetGlyphIndices(&code, 1, &gid)) && gid &&
-        SUCCEEDED(g_faces.front()->GetDesignGlyphMetrics(&gid, 1, m, FALSE));
+    return ready() && SUCCEEDED(g_font->GetGlyphIndices(&code, 1, &gid)) && gid &&
+        SUCCEEDED(g_font->GetDesignGlyphMetrics(&gid, 1, m, FALSE));
 }
 
 /* the glyphs a layout draws: where they are, which characters they are of (used on the stack: not counted) */
@@ -156,7 +157,7 @@ bool open()
             continue;
 
         g_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        g_faces.push_back(face);
+        g_font = std::move(face);
         log_line("font: {}, weight {}", utf8(family), g_config.text_weight);
         return true;
     }
@@ -167,7 +168,7 @@ bool open()
 
 bool ready()
 {
-    return !g_faces.empty();
+    return g_font != nullptr;
 }
 
 Metrics metrics()

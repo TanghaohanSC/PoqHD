@@ -16,15 +16,18 @@ constexpr int max_tables = 1024;
 
 std::array<std::array<Float4, 3>, max_tables> g_tables;     /* the colour tables' matrices */
 
+/* factors of red, green and blue, as a texture has them */
+using Half4 = std::array<_Float16, 4>;
+
 /* the light as last sent */
 struct
 {
-    std::vector<u8> levels;     /* none: no light */
-    int cols, rows, cell = 1;
-    std::array<Float4, light_levels> factors;
+    std::vector<Half4> cells;                   /* each cell's factors; none: no light */
+    int cols, rows, cell;
+    std::array<Float4, light_levels> levels;    /* each level's */
 } g_light;
 
-Tex g_grid;                     /* its levels */
+Tex g_cells;                    /* its cells */
 Tex g_map;                      /* a light map (DimKind::map) */
 Tex g_self;                     /* what a draw reads of its own source */
 
@@ -178,18 +181,44 @@ void dim(const OpDim& op, const Target& t)
         quad(t, c, *px, g.ps_dim.get(), nullptr, false);
 }
 
-/* the light's grid and factors onto the GPU */
+/* the light onto the GPU */
 void upload_light()
 {
-    if (g_light.levels.empty() || !g_grid.make(g_light.cols, g_light.rows, DXGI_FORMAT_R8_UINT))
+    if (g_light.cells.empty() || !g_cells.make(g_light.cols, g_light.rows, DXGI_FORMAT_R16G16B16A16_FLOAT))
     {
-        g_grid = {};
+        g_cells = {};
         return;
     }
 
-    g_grid.write(g_light.levels.data(), g_light.cols);
-    g_grid.bind(slot_grid);
-    g.ctx->UpdateSubresource(g.levels.get(), 0, nullptr, g_light.factors.data(), 0, 0);
+    g_cells.write(g_light.cells.data(), g_light.cols * static_cast<int>(sizeof(Half4)));
+    g_cells.bind(slot_light);
+}
+
+/*
+ * How a draw is lit: from the cells, a point at the uv p * xy + zw of them (a
+ * row R is centred on y = cell R - (cell / 2 - 0.5), a column C on x = cell C
+ * + cell / 2 - 0.5, as the game's scene pass has it; Light::row: along the
+ * row lv is in), or evenly, at one level.
+ */
+void light(const Mode& m, Constants* c)
+{
+    if (m.light == Light::none || !g_cells)
+        return;
+
+    if (m.light == Light::fixed)
+    {
+        const Float4& k = g_light.levels[std::clamp<int>(m.lv, 0, light_levels - 1)];
+
+        c->mode[3] = 2;
+        c->lv = { c->lv[0], k[0], k[1], k[2] };
+        return;
+    }
+
+    float w = static_cast<float>(g_light.cell) * g_light.cols, h = static_cast<float>(g_light.cell) * g_light.rows;
+
+    c->mode[3] = 1;
+    c->grid = m.light == Light::row ? Float4{ 1 / w, 0, 0, (m.lv / g_light.cell + 0.5f) / g_light.rows } :
+        Float4{ 1 / w, 1 / h, 0, (g_light.cell - 1) / h };
 }
 
 }
@@ -223,16 +252,15 @@ void draw_source(const Target& t, Rect16 clip, Source s, const Mode& m, const Fl
         return;
 
     Constants c = constants_for(t, clip);
-    Light light = g_grid || m.light == Light::fixed ? m.light : Light::none;
 
     c.map = map;
     c.src = { s.w, s.h, 1 / s.w, 1 / s.h };
-    c.mode = { static_cast<u32>(m.cover), static_cast<u32>(m.colour), static_cast<u32>(m.blend), static_cast<u32>(light) };
+    c.mode = { static_cast<u32>(m.cover), static_cast<u32>(m.colour), static_cast<u32>(m.blend), 0 };
     c.c0 = colour(m.c0);
     c.c1 = colour(m.c1);
     c.mask = { m.c1, s.outline != nullptr };
-    c.lv = float4(m.level / 16.0f, 0, light == Light::fixed ? m.lv / 256.0f : m.lv, 0);
-    c.grid = float4(g_grid.w, g_grid.h, g_light.cell, 0);
+    c.lv[0] = m.level / 16.0f;
+    light(m, &c);
 
     if (m.table < max_tables)
         c.m = g_tables[m.table];
@@ -251,7 +279,7 @@ void draw_source(const Target& t, Rect16 clip, Source s, const Mode& m, const Fl
     bool one = !reads && !s.outline && std::max(fx, fy) <= 1.49f;
     bool opaque = m.cover == Cover::all && m.blend == Blend::replace;
 
-    if (one && opaque && m.colour == Colour::source && light == Light::none && fx == 1 && fy == 1 && copy_texels(t, *px, s, map))
+    if (one && opaque && m.colour == Colour::source && !c.mode[3] && fx == 1 && fy == 1 && copy_texels(t, *px, s, map))
         return;
 
     if (reads && !copy_below(t, *px))
@@ -294,21 +322,26 @@ void set_table(const OpTable& op)
 {
     if (op.id < max_tables)
         std::ranges::copy(op.m, g_tables[op.id].front().data());
-
-    blob_free(op.lut);
 }
 
 void set_light(const OpGrid& op)
 {
-    auto* levels = reinterpret_cast<const u8*>(op.levels);
+    std::span levels(reinterpret_cast<const u8*>(op.levels), static_cast<size_t>(op.cols) * op.rows);
+    std::array<Half4, light_levels> halves;
 
-    g_light.levels.assign(levels, levels + static_cast<size_t>(op.cols) * op.rows);
+    for (int l = 0; l < light_levels; l++)
+    {
+        auto [r, gr, b] = op.k[l];
+
+        g_light.levels[l] = { r, gr, b, 0 };
+        halves[l] = { static_cast<_Float16>(r), static_cast<_Float16>(gr), static_cast<_Float16>(b), 0 };
+    }
+
     g_light.cols = op.cols;
     g_light.rows = op.rows;
     g_light.cell = std::max<int>(op.cell, 1);
-
-    for (int l = 0; l < light_levels; l++)
-        g_light.factors[l] = { op.k[l][0], op.k[l][1], op.k[l][2], 0 };
+    g_light.cells.resize(levels.size());
+    std::ranges::transform(levels, g_light.cells.begin(), [&](u8 l) { return halves[std::min<int>(l, light_levels - 1)]; });
 
     blob_free(op.levels);
 
@@ -323,7 +356,7 @@ void paint_restore()
 
 void paint_release()
 {
-    g_grid = {};
+    g_cells = {};
     g_map = {};
     g_self = {};
 }

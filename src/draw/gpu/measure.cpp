@@ -130,13 +130,14 @@ void trace_begin()
     log_line("trace: buffer {} {}, {} frames", b, words(g_trace.r), g_trace.frames);
 }
 
-void trace(const Head* h)
+void trace(const Step& s)
 {
+    const Head* h = s.h;
     Rect16 e = extent(h);
     const Rect16& r = g_trace.r;
 
     if (g_trace.frames && h->dst == g_trace.buf && e.x1 > r.x0 && e.x0 < r.x1 && e.y1 > r.y0 && e.y0 < r.y1)
-        log_line("trace: {}", words(h));
+        log_line("trace: {}", s.needed ? words(h) : std::format("({})", words(h)));
 }
 
 /* ---- the time ---- */
@@ -345,18 +346,21 @@ void stage(Stage s)
     while (t.frame && t.frame->n <= static_cast<size_t>(s))
         t.frame->stamp();
 
-    if (s != Stage::end || !t.frame)
+    if (s != Stage::end)
         return;
 
-    t.frame->end();
-    t.frame = nullptr;
-
-    if (t.each == Timing::making)
+    if (t.frame)
     {
-        t.what.push_back("the frame shown");
-        t.operations.stamp();
-        t.operations.end();
-        t.each = Timing::made;
+        t.frame->end();
+        t.frame = nullptr;
+
+        if (t.each == Timing::making)
+        {
+            t.what.push_back("the frame shown");
+            t.operations.stamp();
+            t.operations.end();
+            t.each = Timing::made;
+        }
     }
 
     read_frames();
@@ -368,9 +372,13 @@ void stage(Stage s)
         report();
 }
 
-void before(const Head* h)
+void before(const Step& s)
 {
-    trace(h);
+    trace(s);
+
+    if (!s.needed)
+        return;
+
     stage(Stage::operations);
 
     if (g_time.each == Timing::wanted && g_time.frame)
@@ -381,12 +389,12 @@ void before(const Head* h)
     }
 }
 
-void after(const Head* h)
+void after(const Step& s)
 {
-    if (g_time.each != Timing::making || h->kind == Kind::present)
+    if (g_time.each != Timing::making || !s.needed || s.h->kind == Kind::present)
         return;
 
-    g_time.what.push_back(words(h));
+    g_time.what.push_back(words(s.h));
     g_time.operations.stamp();
 }
 

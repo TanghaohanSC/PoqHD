@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <charconv>
 #include <ranges>
-#include <span>
 #include <vector>
 
 namespace tables
@@ -92,12 +91,7 @@ public:
         const bool as_expected = row != rows.end() && column < row->size() && (*row)[column] == value;
 
         if (as_expected)
-        {
-            /* with the empty line after it: the rows stay one line apart */
-            auto next = row + 1;
-
-            rows.erase(row, next != rows.end() && next->size() == 1 && next->front().empty() ? next + 1 : next);
-        }
+            rows.erase(row);
 
         made(key, as_expected);
     }

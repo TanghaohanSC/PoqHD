@@ -5,13 +5,14 @@
  * Pictures are drawn from their redrawn version when there is one, else from
  * their pixels. Operations of a route (ui.cpp) are kept for the frame and
  * executed at present onto it, placed as the frame's list of routes has them.
- * A frame waits for the swap chain unless a newer one is already there: then
- * it is not shown (its operations are executed all the same), so the newest
- * frame is shown at each refresh.
+ * Nothing is executed before the swap chain takes a frame; then the newest
+ * frame there is is shown, and of all the operations up to it those are
+ * executed that it, or a later one, shows something of (plan.hpp).
  */
 #include "draw/gpu/buffers.hpp"
 #include "draw/gpu/measure.hpp"
 #include "draw/gpu/paint.hpp"
+#include "draw/gpu/plan.hpp"
 
 #include "base/config.hpp"
 #include "base/files.hpp"
@@ -55,7 +56,7 @@ void device_lost(HRESULT hr);
 /* ---- the frame ---- */
 
 /* texels uv (u0, v0, u1, v1) of t drawn into the frame's place */
-void blit(const Tex& t, const Float4& uv, const Float4& place, ID3D11PixelShader* ps, u32 mode, const Float4& lv)
+void blit(const Tex& t, const Float4& uv, const Float4& place, ID3D11PixelShader* ps, u32 mode = 0)
 {
     Target frame = { &g.frame, 1, 1, 0, 0 };
     auto [x0, y0, x1, y1] = place;
@@ -72,7 +73,6 @@ void blit(const Tex& t, const Float4& uv, const Float4& place, ID3D11PixelShader
     c.map = { kx, ky, uv[0] - x0 * kx, uv[1] - y0 * ky };
     c.src = float4(t.w, t.h, 1.0f / t.w, 1.0f / t.h);
     c.mode[0] = mode;
-    c.lv = lv;
     quad(frame, c, *px, ps, t.srv.get(), false);
 }
 
@@ -99,7 +99,7 @@ bool draw_video(bool* fresh)
     float x = (g.frame.w - w * k) / 2, y = (g.frame.h - h * k) / 2;
     Float4 uv = now->bottom_up ? Float4{ 0, h, w, 0 } : Float4{ 0, 0, w, h };
 
-    blit(g_video, uv, { x, y, x + w * k, y + h * k }, g.ps_video.get(), static_cast<u32>(g_config.filter.load()), {});
+    blit(g_video, uv, { x, y, x + w * k, y + h * k }, g.ps_video.get(), static_cast<u32>(g_config.filter.load()));
     return true;
 }
 
@@ -133,28 +133,30 @@ void draw_route(Route route, const Target& t)
 /* the game's picture: the buffer shown, the weather, the frame's routes */
 void draw_game(const OpPresent& op)
 {
-    const Tex* shown = target_of(op.h.dst).tex;
     const Place& p = g_screen.picture;
     const Rect16& r = op.r;
 
-    if (!shown || r.empty())
+    if (r.empty())
         return;
 
     /* the frame's pixels a game pixel, and where the game's 0, 0 is */
     float sx = static_cast<float>(p.w) / (r.x1 - r.x0), sy = static_cast<float>(p.h) / (r.y1 - r.y0);
     float ox = p.x - r.x0 * sx, oy = p.y - r.y0 * sy;
-    float k = static_cast<float>(buffer(op.h.dst).s);
+    const Target frame = { &g.frame, sx, sy, ox, oy };
+    const auto shown = source_of(op.h.dst, no_pic, frame);
 
-    /* the radius that is smoothed over: 8 pixels of a 1080 line frame */
-    float band = (g_config.deband ? 8 : 0) * (r.y1 - r.y0) / 1080.0f * k;
+    if (!shown)
+        return;
 
-    blit(*shown, { r.x0 * k, r.y0 * k, r.x1 * k, r.y1 * k }, float4(p.x, p.y, p.x + p.w, p.y + p.h), g.ps_present.get(), 0,
-        float4(band / shown->w, band / shown->h, g_frame & 1023, 0));
+    if (float k = static_cast<float>(buffer(op.h.dst).s); k > sx || k > sy)
+        blit(*shown->tex, { r.x0 * k, r.y0 * k, r.x1 * k, r.y1 * k }, float4(p.x, p.y, p.x + p.w, p.y + p.h), g.ps_present.get());
+    else
+        draw_source(frame, r, *shown, { .cover = Cover::all }, { 1, 1, 0, 0 });
 
     measure::stage(Stage::weather);
 
     if (op.weather)
-        draw_weather({ &g.frame, sx, sy, ox, oy }, { reinterpret_cast<const weather::Particle*>(op.weather), static_cast<size_t>(op.weather_n) });
+        draw_weather(frame, { reinterpret_cast<const weather::Particle*>(op.weather), static_cast<size_t>(op.weather_n) });
 
     measure::stage(Stage::layers);
 
@@ -207,11 +209,10 @@ void save_screenshot()
     }).detach();
 }
 
-/* a frame composed and shown: op's, or a playing video's (null: only that) */
+/* a frame composed and shown (device_ready): op's, or a playing video's (null: only that) */
 void show(const OpPresent* op)
 {
-    /* the swap chain waited for, unless a newer frame is already there: then this one is not shown */
-    if (!g.swapchain || !g.frame || (g.ready && WaitForSingleObject(g.ready.get(), more_waiting() ? 0 : 50) != WAIT_OBJECT_0))
+    if (!g.frame)
         return;
 
     bool fresh = false;
@@ -253,8 +254,6 @@ void present(const OpPresent& op)
         buffers_scale({ op.r.x1 - op.r.x0, op.r.y1 - op.r.y0 }, { g_screen.picture.w, g_screen.picture.h });
         show(&op);
     }
-
-    measure::stage(Stage::end);     /* (a frame not shown) */
 
     if (g.device)
     {
@@ -332,7 +331,8 @@ void device_lost(HRESULT hr)
 
 /* ---- the stream ---- */
 
-void run(const Head* h)
+/* an operation executed, or (not needed) what came with it let go */
+void run(const Head* h, bool needed)
 {
     if (h->route)
     {
@@ -363,7 +363,7 @@ void run(const Head* h)
     {
         auto& op = *reinterpret_cast<const OpPresent*>(h);
 
-        if (g.device || remake())
+        if (needed && (g.device || remake()))
             present(op);
 
         blob_free(op.over);
@@ -385,12 +385,38 @@ void run(const Head* h)
         return blob_free(reinterpret_cast<const OpCheck*>(h)->pixels);
 
     default:
-        if (!g.device)
+        if (!needed || !g.device)
             return;
 
         execute(h, target_of(h->dst));
         return buffer_drawn(h->dst);
     }
+}
+
+constexpr DWORD patience = 50;          /* ms waited for the next chunk, or for the swap chain, before going on without */
+constexpr size_t most_chunks = 16;      /* gathered for a frame */
+
+std::vector<std::unique_ptr<Chunk>> g_chunks;       /* taken, not executed yet */
+
+/* a frame ends with it, or the game's thread waits for it */
+bool completes(const std::unique_ptr<Chunk>& c)
+{
+    return c->last == Kind::present || c->last == Kind::pull;
+}
+
+void execute_chunks(size_t n, bool shown)
+{
+    for (const Step& s : plan({ g_chunks.data(), n }, shown, g_routed))
+    {
+        measure::before(s);
+        run(s.h, s.needed);
+        measure::after(s);
+    }
+
+    for (size_t i = 0; i < n; i++)
+        done(std::move(g_chunks[i]));
+
+    g_chunks.erase(g_chunks.begin(), g_chunks.begin() + static_cast<std::ptrdiff_t>(n));
 }
 
 /* (a video's frame wakes it: the game shows nothing while one plays) */
@@ -400,27 +426,37 @@ void render()
 
     while (g_run)
     {
-        std::unique_ptr<Chunk> c = take(50ms);
-
-        if (!c)
+        if (auto c = take(std::chrono::milliseconds(patience)))
         {
-            if (g.device && video::frame())
+            g_chunks.push_back(std::move(c));
+
+            /* the rest of the frame comes */
+            if (!completes(g_chunks.back()) && g_chunks.size() < most_chunks)
+                continue;
+        }
+        else if (g_chunks.empty())
+        {
+            if (g.device && video::frame() && device_ready(patience))
                 show(nullptr);
 
             continue;
         }
 
-        for (u32 at = 0; at < c->used;)
-        {
-            auto* h = reinterpret_cast<const Head*>(c->data + at);
+        bool shown = false;
 
-            measure::before(h);
-            run(h);
-            measure::after(h);
-            at += h->size;
+        if (g_chunks.back()->last == Kind::present)
+        {
+            /* (without a device the frame tries to make one) */
+            shown = !g.device || device_ready(patience);
+
+            while (more_waiting())
+                g_chunks.push_back(take({}));
         }
 
-        done(std::move(c));
+        /* what comes after the last frame's end waits for the rest of its own */
+        const auto after = std::ranges::find_if(g_chunks.rbegin(), g_chunks.rend(), completes).base();
+
+        execute_chunks(after == g_chunks.begin() ? g_chunks.size() : static_cast<size_t>(after - g_chunks.begin()), shown);
     }
 }
 
