@@ -101,7 +101,7 @@ void hd_gone(Pic p, u16 gen);
 void collect();
 
 /*
- * The scale the packs' redrawn versions are kept at (the GPU buffers' K), each
+ * The scale the packs' redrawn versions are kept at (the GPU buffers' texels a pixel), each
  * within the device's largest texture; and that of one, 0: not a pack's
  */
 void set_scale(int k);

@@ -39,8 +39,9 @@ struct Info
     ddraw::Surface* surface = nullptr;      /* or a DirectDraw surface's */
     int w = 0, h = 0;
     bool live = false;
-    float scale = 1;                        /* relative to the world's (OpHold) */
-    bool remade = false;                    /* what it holds the game makes again (OpHold) */
+    float scale = 1;                        /* relative to the world's (OpHold, as the next two) */
+    Density density = Density::whole;
+    bool remade = false;                    /* what it holds the game makes again */
     u32 pulled = 0;                         /* changes(b) when its pixels were last read back (pull) */
 };
 
@@ -736,6 +737,20 @@ void fill(Buf d, Rect16 r, u16 colour)
 {
     if (!d || r.empty())
         return;
+
+    /* beside the last one: one rectangle (what has not been seen of the map is black square by square, 2000 of them) */
+    if (auto* was = reinterpret_cast<OpFill*>(last(Kind::fill, d)); was && was->colour == colour)
+    {
+        const Rect16& a = was->r;
+        bool row = a.y0 == r.y0 && a.y1 == r.y1 && r.x0 <= a.x1 && a.x0 <= r.x1;
+        bool column = a.x0 == r.x0 && a.x1 == r.x1 && r.y0 <= a.y1 && a.y0 <= r.y1;
+
+        if (row || column)
+        {
+            was->r = unite(a, r);
+            return;
+        }
+    }
 
     auto* op = put<OpFill>(Kind::fill, d);
 
@@ -1495,7 +1510,14 @@ void hold(Buf b)
     auto* op = put<OpHold>(Kind::hold, b);
 
     op->ui = g_buf[b].scale;
+    op->density = g_buf[b].density;
     op->remade = g_buf[b].remade;
+}
+
+void dense(Buf b, Density density)
+{
+    if (b && std::exchange(g_buf[b].density, density) != density)
+        hold(b);
 }
 
 }
@@ -1730,7 +1752,14 @@ void frame(ddraw::Surface& source, const RECT& area)
     /* the world's buffers the game draws again when asked */
     if (BYTE* view = view_now())
         for (int buffer : view_buffers)
-            remade(at<BYTE*>(view, buffer));
+        {
+            BYTE* world = at<BYTE*>(view, buffer);
+
+            remade(world);
+            dense(dst_of(world), Density::art);
+        }
+
+    dense(source.gpu, Density::screen);
 
     auto* op = put<OpPresent>(Kind::present, source.gpu);
 

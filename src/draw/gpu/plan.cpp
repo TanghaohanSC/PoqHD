@@ -26,7 +26,7 @@ Size size_of(Buf b)
 
 bool holds(const Rect16& r, Size size)
 {
-    return r.x0 <= 0 && r.y0 <= 0 && r.x1 >= size.w && r.y1 >= size.h;
+    return r.holds({ 0, 0, static_cast<i16>(size.w), static_cast<i16>(size.h) });
 }
 
 /* an operation that draws its whole buffer, opaque (a buffer drawn: large enough for it) */

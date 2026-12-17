@@ -102,7 +102,7 @@ void draw(const OpDraw& op, const Target& t)
     if (op.mode.flip & flip_y)
         map[1] = -1, map[3] = static_cast<float>(op.dy + s->size.h);
 
-    draw_source(t, op.clip, *s, op.mode, map);
+    draw_source(t, op.src && op.mode.cover == Cover::key ? drawn_part(op) : op.clip, *s, op.mode, map);
 }
 
 void stretch(const OpStretch& op, const Target& t)
@@ -129,7 +129,7 @@ void fill(const OpFill& op, const Target& t)
     if (g.ctx1)
         g.ctx1->ClearView(t.tex->rtv.get(), c.data(), &*px, 1);
     else
-        rectangles(t, constants_for(t, op.r), *px, g.ps_solid.get(), { { { float4(op.r.x0, op.r.y0, op.r.x1, op.r.y1), {}, c } } }, false);
+        rectangles(t, constants_for(t, op.r), *px, g.ps_solid.get(), { { { float4(op.r.x0, op.r.y0, op.r.x1, op.r.y1), {}, c } } }, nullptr);
 }
 
 void pixels(const OpPixels& op, const Target& t)
@@ -147,7 +147,7 @@ void pixels(const OpPixels& op, const Target& t)
     for (const Run& r : std::span(reinterpret_cast<const Run*>(&op + 1), op.n))
         list.push_back({ float4(r.x, r.y, r.x + r.n, r.y + 1), {}, c });
 
-    rectangles(t, constants_for(t, op.clip), *px, g.ps_solid.get(), list, false);
+    rectangles(t, constants_for(t, op.clip), *px, g.ps_solid.get(), list, nullptr);
 }
 
 void dim(const OpDim& op, const Target& t)
@@ -162,8 +162,14 @@ void dim(const OpDim& op, const Target& t)
     c.mode[0] = static_cast<u32>(op.dim);
     c.lv[0] = std::ldexp(1.0f, -op.level);
 
-    if (op.dim == DimKind::table && op.table < max_tables)
+    if (op.dim == DimKind::table)
+    {
+        if (op.table >= max_tables || !copy_below(t, *px))
+            return;
+
         c.m = g_tables[op.table];
+        return quad(t, c, *px, g.ps_tint.get(), nullptr, nullptr);
+    }
 
     if (op.dim == DimKind::map)
     {
@@ -177,8 +183,7 @@ void dim(const OpDim& op, const Target& t)
         c.grid = float4(0, 0, op.mx, op.my);
     }
 
-    if (copy_below(t, *px))
-        quad(t, c, *px, g.ps_dim.get(), nullptr, false);
+    quad(t, c, *px, g.ps_dim.get(), nullptr, g.times.get());
 }
 
 /* the light onto the GPU */
@@ -233,7 +238,7 @@ std::optional<Source> source_of(Buf buf, Pic pic, const Target& t)
         if (!tex)
             return std::nullopt;
 
-        return Source{ tex, static_cast<float>(tex->w) / f.s, static_cast<float>(tex->h) / f.s, f.size, nullptr, tex == t.tex };
+        return Source{ tex, static_cast<float>(f.size.w), static_cast<float>(f.size.h), f.size, nullptr, tex == t.tex };
     }
 
     auto p = picture_texture(pic);
@@ -269,18 +274,22 @@ void draw_source(const Target& t, Rect16 clip, Source s, const Mode& m, const Fl
         c.n = g_tables[m.c0];
 
     /*
-     * The source's texels a target pixel: above 1.5 the shader takes the mean
-     * over the pixel's footprint. A draw that needs neither that, nor what is
-     * there, nor the original's outline, takes the shader without them
-     * (ps_draw_one, the same result); a copy texel for texel is the GPU's copy.
+     * The source's texels a target pixel. A draw that needs neither what is
+     * there nor the original's outline takes a shader without them: with one
+     * sample, or with four where the source is made smaller, up to twice
+     * (more: the mean over the pixel's footprint, ps_draw). A copy texel for
+     * texel is the GPU's copy.
      */
     float fx = std::abs(map[0]) * s.tex->w / (s.w * t.ax), fy = std::abs(map[1]) * s.tex->h / (s.h * t.ay);
+    auto same = [](float f) { return std::abs(f - 1) < 1e-5f; };
     bool reads = m.blend == Blend::shade || m.blend == Blend::glow;
-    bool one = !reads && !s.outline && std::max(fx, fy) <= 1.49f;
     bool opaque = m.cover == Cover::all && m.blend == Blend::replace;
 
-    if (one && opaque && m.colour == Colour::source && !c.mode[3] && fx == 1 && fy == 1 && copy_texels(t, *px, s, map))
+    if (opaque && m.colour == Colour::source && !c.mode[3] && !s.outline && same(fx) && same(fy) && copy_texels(t, *px, s, map))
         return;
+
+    float most = std::max(fx, fy);
+    ID3D11PixelShader* ps = (reads || s.outline || most > 2.01f ? g.ps_draw : most > 1.05f ? g.ps_draw_four : g.ps_draw_one).get();
 
     if (reads && !copy_below(t, *px))
         return;
@@ -288,7 +297,7 @@ void draw_source(const Target& t, Rect16 clip, Source s, const Mode& m, const Fl
     if (s.outline)
         s.outline->bind(slot_outline);
 
-    quad(t, c, *px, one ? g.ps_draw_one.get() : g.ps_draw.get(), s.tex->srv.get(), !reads && !opaque);
+    quad(t, c, *px, ps, s.tex->srv.get(), reads || opaque ? nullptr : g.over.get());
 }
 
 void execute(const Head* h, const Target& t)

@@ -116,10 +116,11 @@ struct Device
     Tex frame;                                  /* the swap chain's: the frame being composed */
 
     com_ptr<ID3D11VertexShader> vs_draw, vs_rects, vs_particle;
-    com_ptr<ID3D11PixelShader> ps_solid, ps_draw, ps_draw_one, ps_dim, ps_glyph, ps_present, ps_video, ps_particle;
+    com_ptr<ID3D11PixelShader> ps_solid, ps_draw, ps_draw_one, ps_draw_four, ps_dim, ps_tint, ps_glyph, ps_video, ps_particle;
     com_ptr<ID3D11Buffer> constants;
     com_ptr<ID3D11SamplerState> linear;
-    com_ptr<ID3D11BlendState> over;
+    com_ptr<ID3D11BlendState> over;             /* what is drawn over what is there (premultiplied) */
+    com_ptr<ID3D11BlendState> times;            /* what is there multiplied by it, its alpha kept */
     com_ptr<ID3D11RasterizerState> raster;
     List rects;
     Tex below;                                  /* what a draw reads of its target */
@@ -154,16 +155,17 @@ Constants constants_for(const Target& t, Rect16 r);
 /* what the target has within px copied to where the shaders read it (slot_below) */
 bool copy_below(const Target& t, const D3D11_RECT& px);
 
-/* c.rect drawn within px; blend: over what is there */
-void quad(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, ID3D11ShaderResourceView* source, bool blend);
+/* c.rect drawn within px; blend: with what is there (nullptr: in its place) */
+void quad(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, ID3D11ShaderResourceView* source,
+    ID3D11BlendState* blend);
 
 /* the same of a list of rectangles */
 void rectangles(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, std::span<const Rectangle> list,
-    bool blend);
+    ID3D11BlendState* blend);
 
 /* as many vertices (triangles), made by vs from list */
 void triangles(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11VertexShader* vs, ID3D11PixelShader* ps, Slot slot,
-    const List& list, int vertices, bool blend);
+    const List& list, int vertices, ID3D11BlendState* blend);
 
 /* a copy of a part of tex (null: all of it) the CPU can read; null: none */
 com_ptr<ID3D11Texture2D> staged(ID3D11Texture2D* tex, const D3D11_BOX* part = nullptr);

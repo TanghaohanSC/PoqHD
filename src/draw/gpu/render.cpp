@@ -55,27 +55,6 @@ void device_lost(HRESULT hr);
 
 /* ---- the frame ---- */
 
-/* texels uv (u0, v0, u1, v1) of t drawn into the frame's place */
-void blit(const Tex& t, const Float4& uv, const Float4& place, ID3D11PixelShader* ps, u32 mode = 0)
-{
-    Target frame = { &g.frame, 1, 1, 0, 0 };
-    auto [x0, y0, x1, y1] = place;
-    Rect16 r = { static_cast<i16>(std::floor(x0)), static_cast<i16>(std::floor(y0)), static_cast<i16>(std::ceil(x1)), static_cast<i16>(std::ceil(y1)) };
-    auto px = pixels_of(frame, r);
-
-    if (!px)
-        return;
-
-    Constants c = constants_for(frame, r);
-    float kx = (uv[2] - uv[0]) / (x1 - x0), ky = (uv[3] - uv[1]) / (y1 - y0);
-
-    c.rect = place;
-    c.map = { kx, ky, uv[0] - x0 * kx, uv[1] - y0 * ky };
-    c.src = float4(t.w, t.h, 1.0f / t.w, 1.0f / t.h);
-    c.mode[0] = mode;
-    quad(frame, c, *px, ps, t.srv.get(), false);
-}
-
 /* a playing video in place of the game's frame, as large as it fits; false: none plays */
 bool draw_video(bool* fresh)
 {
@@ -94,12 +73,22 @@ bool draw_video(bool* fresh)
         *fresh = true;
     }
 
+    /* p in the video's pixels */
     float w = static_cast<float>(now->w), h = static_cast<float>(now->h);
     float k = std::min(g.frame.w / w, g.frame.h / h);
-    float x = (g.frame.w - w * k) / 2, y = (g.frame.h - h * k) / 2;
-    Float4 uv = now->bottom_up ? Float4{ 0, h, w, 0 } : Float4{ 0, 0, w, h };
+    const Target frame = { &g.frame, k, k, (g.frame.w - w * k) / 2, (g.frame.h - h * k) / 2 };
+    const Rect16 all = { 0, 0, static_cast<i16>(now->w), static_cast<i16>(now->h) };
 
-    blit(g_video, uv, { x, y, x + w * k, y + h * k }, g.ps_video.get(), static_cast<u32>(g_config.filter.load()));
+    if (auto px = pixels_of(frame, all))
+    {
+        Constants c = constants_for(frame, all);
+
+        c.map = now->bottom_up ? Float4{ 1, -1, 0, h } : Float4{ 1, 1, 0, 0 };
+        c.src = { w, h, 1 / w, 1 / h };
+        c.mode[0] = static_cast<u32>(g_config.filter.load());
+        quad(frame, c, *px, g.ps_video.get(), g_video.srv.get(), nullptr);
+    }
+
     return true;
 }
 
@@ -113,7 +102,7 @@ void draw_weather(const Target& t, std::span<const weather::Particle> particles)
     D3D11_RECT all = { 0, 0, t.tex->w, t.tex->h };
 
     triangles(t, constants_for(t, {}), all, g.vs_particle.get(), g.ps_particle.get(), slot_particles, g_particles,
-        static_cast<int>(particles.size()) * 6, true);
+        static_cast<int>(particles.size()) * 6, g.over.get());
 }
 
 /* the operations of a route */
@@ -148,10 +137,7 @@ void draw_game(const OpPresent& op)
     if (!shown)
         return;
 
-    if (float k = static_cast<float>(buffer(op.h.dst).s); k > sx || k > sy)
-        blit(*shown->tex, { r.x0 * k, r.y0 * k, r.x1 * k, r.y1 * k }, float4(p.x, p.y, p.x + p.w, p.y + p.h), g.ps_present.get());
-    else
-        draw_source(frame, r, *shown, { .cover = Cover::all }, { 1, 1, 0, 0 });
+    draw_source(frame, r, *shown, { .cover = Cover::all }, { 1, 1, 0, 0 });
 
     measure::stage(Stage::weather);
 
@@ -389,7 +375,7 @@ void run(const Head* h, bool needed)
             return;
 
         execute(h, target_of(h->dst));
-        return buffer_drawn(h->dst);
+        return buffer_drawn(h);
     }
 }
 

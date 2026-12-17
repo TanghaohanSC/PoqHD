@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -154,7 +155,26 @@ struct Rect16
     i16 x0, y0, x1, y1;
 
     bool empty() const { return x1 <= x0 || y1 <= y0; }
+    bool holds(const Rect16& r) const { return r.empty() || (x0 <= r.x0 && y0 <= r.y0 && x1 >= r.x1 && y1 >= r.y1); }
 };
+
+/* the least that holds both */
+inline Rect16 unite(Rect16 a, Rect16 b)
+{
+    if (a.empty())
+        return b;
+
+    if (b.empty())
+        return a;
+
+    return { std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1) };
+}
+
+/* what is in both */
+inline Rect16 meet(Rect16 a, Rect16 b)
+{
+    return { std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1), std::min(a.y1, b.y1) };
+}
 
 struct OpCreate
 {
@@ -169,11 +189,22 @@ struct OpRelease
     Head h;
 };
 
-/* from now on dst at ui x the world's scale (what it shows resampled); remade: what it holds the game makes again (not kept) */
+/* how many texels a buffer has for a pixel of the game's */
+enum class Density : u8
+{
+    whole,          /* a whole number, at least as many as it is shown with at ui x the world's scale */
+    art,            /* the same, but no more than the redrawn pictures have: the world, made of nothing else */
+    screen,         /* as many as the frame: the game's screen, and copies of it */
+};
+
+inline constexpr int art_scale = 2;         /* a redrawn picture's */
+
+/* from now on dst so dense (what it shows resampled); remade: what it holds the game makes again (not kept) */
 struct OpHold
 {
     Head h;
     float ui;
+    Density density;
     bool remade;
 };
 
@@ -380,6 +411,9 @@ struct Chunk
 
 /* an operation of type T with extra bytes after it, filled by the caller; nullptr: too large for one */
 void* put(Kind kind, Buf dst, size_t bytes);
+
+/* the operation put last, if it is of this kind into dst and still here: one that continues it can be made part of it (game thread) */
+Head* last(Kind kind, Buf dst);
 
 /* operations into dst go to route r from now on, 0: into dst (game thread) */
 void route(Buf dst, Route r);

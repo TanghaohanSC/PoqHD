@@ -36,7 +36,7 @@ void shot(BYTE* dbuf, const RECT& r, u32 hash, int scale, const std::filesystem:
 /* dbuf's pixels (a Gfx3D drawing buffer, 16 bits) as the GPU drew them, *pitch their row's bytes; nullptr: none */
 const BYTE* pixels(BYTE* dbuf, int* pitch);
 
-/* everything the GPU buffers hold drawn again by the game, between its next frames: K changed, the device was lost (any thread) */
+/* everything the GPU buffers hold drawn again by the game, between its next frames: they were resampled, the device was lost (any thread) */
 void repaint();
 
 namespace light

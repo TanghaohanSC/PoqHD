@@ -36,24 +36,9 @@ std::unique_ptr<Chunk> g_fill;          /* being filled */
 u32 g_seq = 1;
 std::array<Route, max_buffers> g_route;     /* where operations into a buffer go */
 std::array<u32, max_buffers> g_changes;     /* operations put into a buffer */
+Head* g_tail;                           /* the last operation in g_fill */
 Head* g_last;                           /* the last operation put with a route: its extent not counted yet */
 std::array<Rect16, max_routes> g_extent;
-
-Rect16 unite(Rect16 a, Rect16 b)
-{
-    if (a.empty())
-        return b;
-
-    if (b.empty())
-        return a;
-
-    return { std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1) };
-}
-
-Rect16 meet(Rect16 a, Rect16 b)
-{
-    return { std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1), std::min(a.y1, b.y1) };
-}
 
 /* the last routed operation, filled by now, counted */
 void settle()
@@ -114,7 +99,16 @@ void* put(Kind kind, Buf dst, size_t bytes)
     g_fill->used += static_cast<u32>(bytes);
     g_fill->last = kind;
     g_last = h->route ? h : nullptr;
+    g_tail = h;
     return h;
+}
+
+Head* last(Kind kind, Buf dst)
+{
+    /* (a route's whose extent has been asked for since stays as it is) */
+    bool open = g_tail && g_tail->kind == kind && g_tail->dst == dst && g_tail->route == g_route[dst] && (!g_tail->route || g_last == g_tail);
+
+    return open ? g_tail : nullptr;
 }
 
 void route(Buf dst, Route r)
@@ -187,6 +181,7 @@ Rect16 extent(const Head* h)
 void flush()
 {
     settle();
+    g_tail = nullptr;
 
     if (!g_fill)
         return;

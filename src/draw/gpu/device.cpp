@@ -35,28 +35,31 @@ bool make_shaders()
 {
     return shader(g.vs_draw, g_shader_vs_draw) && shader(g.vs_rects, g_shader_vs_rects) && shader(g.vs_particle, g_shader_vs_particle) &&
         shader(g.ps_solid, g_shader_ps_solid) && shader(g.ps_draw, g_shader_ps_draw) && shader(g.ps_draw_one, g_shader_ps_draw_one) &&
-        shader(g.ps_dim, g_shader_ps_dim) && shader(g.ps_glyph, g_shader_ps_glyph) && shader(g.ps_present, g_shader_ps_present) &&
-        shader(g.ps_video, g_shader_ps_video) && shader(g.ps_particle, g_shader_ps_particle);
+        shader(g.ps_draw_four, g_shader_ps_draw_four) && shader(g.ps_dim, g_shader_ps_dim) && shader(g.ps_tint, g_shader_ps_tint) &&
+        shader(g.ps_glyph, g_shader_ps_glyph) && shader(g.ps_video, g_shader_ps_video) && shader(g.ps_particle, g_shader_ps_particle);
 }
 
 bool make_states()
 {
     CD3D11_BUFFER_DESC constants(sizeof(Constants), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
     CD3D11_SAMPLER_DESC sampler(CD3D11_DEFAULT{});
-    CD3D11_BLEND_DESC over(CD3D11_DEFAULT{});
+    CD3D11_BLEND_DESC over(CD3D11_DEFAULT{}), times(CD3D11_DEFAULT{});
     CD3D11_RASTERIZER_DESC raster(CD3D11_DEFAULT{});
-    D3D11_RENDER_TARGET_BLEND_DESC& blend = over.RenderTarget[0];
+    auto blend = [](D3D11_RENDER_TARGET_BLEND_DESC& b, D3D11_BLEND source, D3D11_BLEND there, D3D11_BLEND there_alpha) {
+        b.BlendEnable = TRUE;
+        b.SrcBlend = b.SrcBlendAlpha = source;
+        b.DestBlend = there;
+        b.DestBlendAlpha = there_alpha;
+    };
 
-    /* premultiplied */
-    blend.BlendEnable = TRUE;
-    blend.SrcBlend = blend.SrcBlendAlpha = D3D11_BLEND_ONE;
-    blend.DestBlend = blend.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend(over.RenderTarget[0], D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA);
+    blend(times.RenderTarget[0], D3D11_BLEND_ZERO, D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ONE);
     raster.CullMode = D3D11_CULL_NONE;
     raster.ScissorEnable = TRUE;
 
     if (FAILED(g.device->CreateBuffer(&constants, nullptr, g.constants.put())) ||
         FAILED(g.device->CreateSamplerState(&sampler, g.linear.put())) ||
-        FAILED(g.device->CreateBlendState(&over, g.over.put())) ||
+        FAILED(g.device->CreateBlendState(&over, g.over.put())) || FAILED(g.device->CreateBlendState(&times, g.times.put())) ||
         FAILED(g.device->CreateRasterizerState(&raster, g.raster.put())))
         return false;
 
@@ -128,7 +131,8 @@ bool make_swapchain(const Screen& screen)
 /* ---- each draw ---- */
 
 /* the states a draw into t within px has */
-void begin(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11VertexShader* vs, ID3D11PixelShader* ps, bool blend)
+void begin(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11VertexShader* vs, ID3D11PixelShader* ps,
+    ID3D11BlendState* blend)
 {
     D3D11_VIEWPORT viewport = { 0, 0, static_cast<float>(t.tex->w), static_cast<float>(t.tex->h), 0, 1 };
     D3D11_MAPPED_SUBRESOURCE m;
@@ -140,7 +144,7 @@ void begin(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11Vert
     }
 
     g.ctx->OMSetRenderTargets(1, t.tex->rtv.addressof(), nullptr);
-    g.ctx->OMSetBlendState(blend ? g.over.get() : nullptr, nullptr, 0xFFFFFFFF);
+    g.ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
     g.ctx->RSSetViewports(1, &viewport);
     g.ctx->RSSetScissorRects(1, &px);
     g.ctx->VSSetShader(vs, nullptr, 0);
@@ -310,7 +314,8 @@ bool copy_below(const Target& t, const D3D11_RECT& px)
     return true;
 }
 
-void quad(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, ID3D11ShaderResourceView* source, bool blend)
+void quad(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, ID3D11ShaderResourceView* source,
+    ID3D11BlendState* blend)
 {
     begin(t, c, px, g.vs_draw.get(), ps, blend);
     g.ctx->PSSetShaderResources(slot_source, 1, &source);
@@ -319,7 +324,7 @@ void quad(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11Pixel
 }
 
 void triangles(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11VertexShader* vs, ID3D11PixelShader* ps, Slot slot,
-    const List& list, int vertices, bool blend)
+    const List& list, int vertices, ID3D11BlendState* blend)
 {
     begin(t, c, px, vs, ps, blend);
     g.ctx->VSSetShaderResources(slot, 1, list.srv.addressof());
@@ -327,7 +332,8 @@ void triangles(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11
     g.ctx->Draw(vertices, 0);
 }
 
-void rectangles(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, std::span<const Rectangle> list, bool blend)
+void rectangles(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11PixelShader* ps, std::span<const Rectangle> list,
+    ID3D11BlendState* blend)
 {
     while (!list.empty())
     {

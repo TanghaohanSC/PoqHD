@@ -3,19 +3,21 @@
  *
  * The game paints its UI into the screen buffer with the world: every
  * top-level window (a CDialogBox in CUIWinManager's z-order list) paints
- * itself into its own buffer and copies that onto the screen; a translucent
- * window (CChooseDialog: the dialogue's options) first copies the screen under
- * it into a scratch buffer, darkens it there and pastes it back; tooltips
+ * itself into its own buffer and copies that onto the screen; tooltips
  * (CToolTipManager's, the NPC speech box among them) and the cursor with a
- * dragged item (XMOUSE) draw straight into the screen after the windows.
+ * dragged item (XMOUSE) draw straight into the screen after the windows. What
+ * is translucent (CChooseDialog, the dialogue's options; a tooltip) first
+ * copies the screen under it into a scratch buffer, darkens it there and
+ * pastes it back.
  *
  * All of it is left as it is. While a window, a tooltip or the cursor is
  * painted, the operations into the screen take its route (ops.hpp), so the
  * GPU draws them at present onto the frame, at the UI size around an anchor
  * by the third of the screen the window rests in (left, centre, right; top,
- * middle, bottom: windows in one region keep their arrangement). A window's
- * scratch darkening is routed with the window, where it shows; the paste back
- * is not drawn. A hover tooltip of a scaled window is shown by the real mouse
+ * middle, bottom: windows in one region keep their arrangement). The
+ * darkening has a route of its own right under the piece's: it darkens the
+ * frame, whatever is there, and the copy and the paste back are not drawn. A
+ * hover tooltip of a scaled window is shown by the real mouse
  * at that window's scale; the cursor at the real mouse. A point over a scaled
  * window is mapped back into the window's own rectangle before the game reads
  * it. Full-screen windows are not routed.
@@ -115,21 +117,24 @@ struct Window
     Shown shown;
 };
 
+/* what is under a piece darkened: in a scratch buffer, whose 0, 0 is the screen's dx, dy */
 struct Scratch
 {
     BYTE* device;
     Buf buf;
+    Route route;
+    int dx, dy;
 };
 
 /* the frame being painted (game thread) */
 struct Frame
 {
     std::vector<Window> windows;        /* bottom first */
-    const Window* painted;              /* the one being painted */
     BYTE* screen_device;
     Buf screen;                         /* the screen's GPU buffer */
     bool in_manager;
-    std::vector<Scratch> scratch;       /* of the window being painted */
+    Route piece;                        /* the window's or tooltip's being painted, 0: none */
+    std::vector<Scratch> scratch;       /* its */
     std::vector<Layer> layers;
     int routes = 1;                     /* the next free */
 };
@@ -171,6 +176,44 @@ void show(Route r, Shown s)
 {
     if (r && g_frame.layers.size() < max_layers)
         g_frame.layers.push_back({ r, {}, s.k, s.ox, s.oy });
+}
+
+/* a window or a tooltip is painted: what it draws onto the screen goes to route r */
+void piece_begins(Route r)
+{
+    g_frame.piece = r;
+    route(g_frame.screen, r);
+}
+
+/* where in the screen it has drawn */
+Rect16 piece_extent()
+{
+    Rect16 all = route_extent(g_frame.piece);
+
+    for (const Scratch& s : g_frame.scratch)
+        if (Rect16 e = route_extent(s.route); !e.empty())
+            all = unite(all, { static_cast<i16>(e.x0 + s.dx), static_cast<i16>(e.y0 + s.dy), static_cast<i16>(e.x1 + s.dx), static_cast<i16>(e.y1 + s.dy) });
+
+    return all;
+}
+
+/* it is painted: shown there, over what it darkens */
+void piece_ends(Shown at)
+{
+    Frame& f = g_frame;
+    auto [k, ox, oy] = at;
+
+    route(f.screen, 0);
+
+    for (const Scratch& s : f.scratch)
+    {
+        route(s.buf, 0);
+        show(s.route, { k, s.dx * k + ox, s.dy * k + oy });
+    }
+
+    show(f.piece, at);
+    f.scratch.clear();
+    f.piece = 0;
 }
 
 /*
@@ -287,54 +330,44 @@ int __thiscall window_paints(BYTE* dialog, BYTE* device, int pass)
     Frame& f = g_frame;
     auto window = std::ranges::find(f.windows, dialog, &Window::dialog);
 
-    if (!f.in_manager || !(pass & 2) || f.painted || device != f.screen_device || !f.screen || window == f.windows.end() || !window->route)
+    if (!f.in_manager || !(pass & 2) || f.piece || device != f.screen_device || !f.screen || window == f.windows.end() || !window->route)
         return g_window_paint[I](dialog, device, pass);
 
-    f.painted = &*window;
-    route(f.screen, window->route);
+    piece_begins(window->route);
 
     int result = g_window_paint[I](dialog, device, pass);
 
-    route(f.screen, 0);
-
-    for (const Scratch& s : f.scratch)
-        route(s.buf, 0);
-
-    f.scratch.clear();
-    f.painted = nullptr;
-    show(window->route, window->shown);
+    piece_ends(window->shown);
     return result;
 }
 
 /*
- * Within a window's paint: the screen copied into a scratch buffer, the copy
- * carried out on the scratch's GPU buffer (what the window draws from the
- * scratch reads it); what it then does there shown with the window, where its
- * copy came from; and the scratch pasted back (not drawn: the window's route
- * has the darkening).
+ * Within a piece's paint: the screen copied into a scratch buffer (not drawn),
+ * what is then done there shown where the copy came from; and the scratch
+ * pasted back (not drawn either).
  */
 int __thiscall device_paints(BYTE* self, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWORD flags, void* clip)
 {
     Frame& f = g_frame;
     auto paint = [&] { return g_device_paint(self, dst, x, y, w, h, sx, sy, flags, clip); };
 
-    if (!f.painted || !dst)
+    if (!f.piece || !dst)
         return paint();
 
     if (self == f.screen_device && dst != f.screen_device)
     {
-        int result = paint();
         Buf b = follow::dst_of(dbuf_of(dst));
+        Route r = b ? route_new() : 0;
 
-        if (Route r = b ? route_new() : 0)
-        {
-            auto [k, ox, oy] = f.painted->shown;
+        if (!r)
+            return paint();
 
-            f.scratch.push_back({ dst, b });
-            route(b, r);
-            show(r, { k, (sx - x) * k + ox, (sy - y) * k + oy });
-        }
+        route(b, route_drop);
 
+        int result = paint();
+
+        route(b, r);
+        f.scratch.push_back({ dst, b, r, sx - x, sy - y });
         return result;
     }
 
@@ -344,7 +377,7 @@ int __thiscall device_paints(BYTE* self, BYTE* dst, int x, int y, int w, int h, 
 
         int result = paint();
 
-        route(f.screen, f.painted->route);
+        route(f.screen, f.piece);
         return result;
     }
 
@@ -373,9 +406,10 @@ int __thiscall tips_paint(BYTE* self, BYTE* device, int pass)
     /* made anew for each tooltip */
     follow::remade(dbuf_of(at<BYTE*>(self, tips_device)));
 
-    Buf screen = active() && device ? follow::dst_of(dbuf_of(device)) : 0;
+    g_frame.screen_device = device;
+    g_frame.screen = active() && device ? follow::dst_of(dbuf_of(device)) : 0;
 
-    if (!screen)
+    if (!g_frame.screen)
         return g_tips_paint(self, device, pass);
 
     for (BYTE *node = at<BYTE*>(self, tips_list), *next; node; node = next)
@@ -387,14 +421,12 @@ int __thiscall tips_paint(BYTE* self, BYTE* device, int pass)
         if (!tip)
             continue;
 
-        Route r = route_new();
-
-        route(screen, r);
+        piece_begins(route_new());
         call_virtual<int>(tip, tip_paint, device, pass);
-        route(screen, 0);
 
-        if (Rect16 e = r ? route_extent(r) : Rect16{}; !e.empty())
-            show(r, tip_shown({ e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0 }));
+        Rect16 e = g_frame.piece ? piece_extent() : Rect16{};
+
+        piece_ends(tip_shown({ e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0 }));
     }
 
     return 1;

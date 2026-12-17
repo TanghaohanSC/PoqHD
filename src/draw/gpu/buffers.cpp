@@ -21,14 +21,33 @@ constexpr u32 settled = 30;         /* frames not drawn into: it is kept */
 constexpr int copies = 2;           /* asked for a frame */
 
 std::array<Buffer, max_buffers> g_buffers;
-int g_k = 1;
+Size g_game = { 1, 1 }, g_shown = { 1, 1 };     /* the game's picture, and the size it is shown at */
 
-/* a buffer's texels a pixel at ui x the world's scale, within the largest texture */
-int scale_of(float ui, Size size)
+/* the whole number of texels a pixel for what is shown at ui x the picture's scale: as sharp as that, or a little less */
+int texels_for(float ui)
 {
-    int s = std::clamp(static_cast<int>(std::ceil(g_k * ui - 0.01f)), 1, 8);
+    float need = std::max(static_cast<float>(g_shown.w) / g_game.w, static_cast<float>(g_shown.h) / g_game.h) * ui;
 
-    return std::clamp(g.max_texture / std::max({ size.w, size.h, 1 }), 1, s);
+    return std::clamp(static_cast<int>(std::ceil(need - 0.05f)), 1, 8);
+}
+
+/* the texture a buffer should have, within the largest there can be */
+Size texels_of(const Buffer& f)
+{
+    const auto [w, h] = f.size;
+
+    /* (no smaller than the game's: its lines are one pixel wide) */
+    if (f.density == Density::screen)
+        return { std::clamp(w * g_shown.w / g_game.w, w, std::max(w, g.max_texture)),
+            std::clamp(h * g_shown.h / g_game.h, h, std::max(h, g.max_texture)) };
+
+    int s = texels_for(f.ui);
+
+    if (f.density == Density::art)
+        s = std::min(s, art_scale);
+
+    s = std::clamp(g.max_texture / std::max({ w, h, 1 }), 1, s);
+    return { w * s, h * s };
 }
 
 Rect16 whole(const Buffer& f)
@@ -36,21 +55,30 @@ Rect16 whole(const Buffer& f)
     return { 0, 0, static_cast<i16>(f.size.w), static_cast<i16>(f.size.h) };
 }
 
-/* a buffer at another scale: what it shows resampled */
-void rescale(Buf b, float ui)
+/* its texture is another now than the one kept */
+void changed(Buffer& f)
+{
+    f.drawn = g_frame + 1;
+    f.kept.now = false;
+}
+
+/* a buffer's texture the one it should have, what it shows resampled; true: it was not */
+bool refit(Buf b)
 {
     Buffer& f = g_buffers[b];
 
-    f.ui = ui;
-
-    if (!f.tex || scale_of(ui, f.size) == f.s)
-        return;
+    if (!f.tex || texels_of(f) == Size{ f.tex.w, f.tex.h })
+        return false;
 
     Tex old = std::exchange(f.tex, {});
 
+    const Rect16 covered = f.covered;
+
     draw_source(target_of(b), whole(f), { &old, static_cast<float>(f.size.w), static_cast<float>(f.size.h), f.size, nullptr, false },
         { .cover = Cover::all }, { 1, 1, 0, 0 });
-    buffer_drawn(b);
+    f.covered = covered;
+    changed(f);
+    return true;
 }
 
 /* the copy asked for frames ago, if it is there and still what the texture holds */
@@ -91,20 +119,19 @@ Target target_of(Buf b)
 
     if (!f.tex)
     {
-        f.s = scale_of(f.ui, f.size);
+        Size texels = texels_of(f);
 
-        if (!f.tex.make(f.size.w * f.s, f.size.h * f.s, bgra, true))
+        if (!f.tex.make(texels.w, texels.h, bgra, true))
         {
-            log_line("gpu: a {}x{} buffer at {}x could not be made", f.size.w, f.size.h, f.s);
+            log_line("gpu: a {}x{} texture for a {}x{} buffer could not be made", texels.w, texels.h, f.size.w, f.size.h);
             return {};
         }
 
         g.ctx->ClearRenderTargetView(f.tex.rtv.get(), Float4{ 0, 0, 0, 1 }.data());
+        f.covered = whole(f);
     }
 
-    float s = static_cast<float>(f.s);
-
-    return { &f.tex, s, s, 0, 0 };
+    return { &f.tex, static_cast<float>(f.tex.w) / f.size.w, static_cast<float>(f.tex.h) / f.size.h, 0, 0 };
 }
 
 void buffer_create(const OpCreate& op)
@@ -123,7 +150,7 @@ void buffer_create(const OpCreate& op)
     if (auto s = source_of(0, op.pic, t); t.tex && s)
     {
         draw_source(t, whole(f), *s, { .cover = Cover::all }, { 1, 1, 0, 0 });
-        buffer_drawn(op.h.dst);
+        changed(f);
     }
 }
 
@@ -136,17 +163,59 @@ void buffer_hold(const OpHold& op)
 {
     Buffer& f = g_buffers[op.h.dst];
 
-    rescale(op.h.dst, op.ui);
+    f.ui = op.ui;
+    f.density = op.density;
     f.remade = op.remade;
+    refit(op.h.dst);
 
     if (f.remade)
         f.kept = {};
 }
 
-void buffer_drawn(Buf b)
+void buffer_drawn(const Head* h)
 {
-    g_buffers[b].drawn = g_frame + 1;
-    g_buffers[b].kept.now = false;
+    Buffer& f = g_buffers[h->dst];
+    const Rect16 r = extent(h);
+    Rect16 now = r;                 /* what it has of it */
+    bool over = false;              /* nothing of what was there is left */
+
+    if (h->kind == Kind::fill)
+    {
+        over = true;
+
+        if (reinterpret_cast<const OpFill*>(h)->colour == key565)
+            now = {};
+    }
+    else if (h->kind == Kind::draw)
+    {
+        auto& op = *reinterpret_cast<const OpDraw*>(h);
+
+        over = op.mode.cover == Cover::all && op.mode.blend == Blend::replace;
+
+        if (op.src)
+            now = drawn_part(op);
+    }
+
+    f.covered = over && r.holds(f.covered) ? now : unite(f.covered, now);
+    changed(f);
+}
+
+Rect16 drawn_part(const OpDraw& op)
+{
+    const Rect16& c = g_buffers[op.src].covered;
+
+    if (c.empty())
+        return {};
+
+    /* (mirrored, or its see-through pixels drawn in a colour) */
+    if (op.mode.flip || op.mode.colour == Colour::two)
+        return op.clip;
+
+    /* a pixel more around: the filter's */
+    auto within = [](int v, i16 least, i16 most) { return static_cast<i16>(std::clamp<int>(v, least, std::max(least, most))); };
+
+    return { within(c.x0 + op.dx - 1, op.clip.x0, op.clip.x1), within(c.y0 + op.dy - 1, op.clip.y0, op.clip.y1),
+        within(c.x1 + op.dx + 1, op.clip.x0, op.clip.x1), within(c.y1 + op.dy + 1, op.clip.y0, op.clip.y1) };
 }
 
 Image buffer_read(Buf b, Rect16 r)
@@ -172,25 +241,31 @@ Image buffer_read_reduced(Buf b)
 
 void buffers_scale(Size game, Size shown)
 {
-    if (game.w <= 0 || game.h <= 0)
+    if (game.w <= 0 || game.h <= 0 || (game == g_game && shown == g_shown))
         return;
 
-    float need = std::max(static_cast<float>(shown.w) / game.w, static_cast<float>(shown.h) / game.h);
-    int k = std::clamp(static_cast<int>(std::ceil(need - 0.05f)), 1, 4);
+    int was = texels_for(1);
 
-    if (k == g_k)
-        return;
+    g_game = game;
+    g_shown = shown;
 
-    log_line("gpu: the world at {}x (was {}x)", k, g_k);
-    g_k = k;
-    pictures::set_scale(k);
-    pictures_rescale();
+    if (int k = texels_for(1); k != was)
+    {
+        log_line("gpu: buffers at {}x (were {}x)", k, was);
+        pictures::set_scale(k);
+        pictures_rescale();
+    }
+
+    /* (the screen is drawn anew for each frame) */
+    bool resampled = false;
 
     for (int b = 1; b < max_buffers; b++)
-        rescale(static_cast<Buf>(b), g_buffers[b].ui);
+        if (refit(static_cast<Buf>(b)) && g_buffers[b].density != Density::screen)
+            resampled = true;
 
-    /* shown resampled until the game draws them again */
-    repaint();
+    /* shown so until the game draws them again */
+    if (resampled)
+        repaint();
 }
 
 void buffers_keep()

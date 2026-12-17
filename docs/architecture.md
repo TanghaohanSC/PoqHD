@@ -2,7 +2,7 @@
 
 The game draws its whole picture in software, into 16-bit buffers, through one library (Gfx3D.dll)
 and a handful of DirectDraw calls. PoqHD implements that library on the GPU: every call is carried
-out on a GPU buffer, K times the size of the game's, with the redrawn pictures and text drawn as
+out on a GPU buffer, as sharp as it is shown, with the redrawn pictures and text drawn as
 text. What reaches the screen is the GPU buffer the game presents. There is no path on which the
 game's own pixels are shown in place of drawing PoqHD did not do: a call not implemented is a bug of
 PoqHD, found by the development build's check, not a case the design allows.
@@ -35,9 +35,12 @@ used as a destination, the primary. A **picture** is anything drawn from that is
 RTBMPs and SBMPs as loaded from the game's files, glyph bitmaps, an SBMP the game builds from data.
 
 Every buffer has a **GPU buffer**, made with it (CreateSurface; the SBMP constructors): a texture
-of w·K × h·K, RGBA8, premultiplied. Its alpha is 1 where the buffer holds a colour and 0 where it
-holds the colour key (0xF81F), with the sprites' redrawn edges in between (section 5): a keyed copy
-lets through what the buffer's key lets through, and keeps those edges smooth.
+of so many texels a pixel (section 8), RGBA8, premultiplied. Its alpha is 1 where the buffer holds a
+colour and 0 where it holds the colour key (0xF81F), with the sprites' redrawn edges in between
+(section 5): a keyed copy lets through what the buffer's key lets through, and keeps those edges
+smooth. Of each the rectangle outside which all is see-through is known (`covered`): a keyed copy is
+drawn no larger. The view's overlay, copied over the world in every frame and nearly always empty,
+costs nothing.
 
 A GPU buffer starts as its buffer starts: a DirectDraw surface black (its memory is zeroed), an SBMP
 made from a picture as that picture. Released with its buffer (Release, the SBMP's destructor). The
@@ -46,8 +49,8 @@ development build logs every destination that has no GPU buffer.
 Measured in the village (load, walk, talk, inventory, map): 42 buffers drawn into — three 1280x720
 surfaces (the back buffer every frame, the world buffer when it changes), six 1280x720 SBMPs (pages,
 UI composition), three 600x150 dialogue buffers, about fifteen UI buffers between 41x185 and
-1024x163, and thirteen 2x10 / 3x3 surfaces the game fills pixel by pixel. About 170 MB of GPU buffers at
-K = 2, 380 MB at K = 3.
+1024x163, and thirteen 2x10 / 3x3 surfaces the game fills pixel by pixel. About 170 MB of GPU buffers
+at two texels a pixel.
 
 ## 3. The operation stream
 
@@ -65,12 +68,12 @@ An operation names its destination GPU buffer, a clip rectangle (game pixels), a
 | `rotate` picture | RotatePaint | a rotated quad |
 | `fill` colour | Clear, FastClear16, Rectangle (filled), colour-fill Blt | a clear of the rectangle |
 | `pixels` runs of one colour | SetPixel, Line, Rectangle (outline) | solid quads, one per run |
-| `dim` kind | Decline (level 1–4: >> level, 5: black), DeclineFast, DeclineByPixelShade (table), Flat/Flat3232 (light map n/8) | a multiply over what is there |
+| `dim` kind | Decline (level 1–4: >> level, 5: black), DeclineFast, DeclineByPixelShade (table), Flat/Flat3232 (light map n/8) | what is there multiplied (by the blending); through a table: read and replaced |
 | `text` line | DrawLine, CTextDevice::Out/OutInt (characters painted through CFontBuffer; control characters, a tooltip line's leading tabs, are not text) | DirectWrite glyph runs |
 | `picture` | SBMP::Build, the picture constructors drawn into a GPU buffer | the picture drawn opaque |
 | `present` buffer, rect, overlays | the Blt to the primary | the GPU buffer to the swap chain, then the overlays |
 | `create` / `free` GPU buffer | first use, CreateSurface; Release, destructor | allocate / release |
-| `shot` buffer, rect | a save's thumbnail | read back at K (section 7) |
+| `shot` buffer, rect | a save's thumbnail | read back as it is (section 7) |
 | `pull` buffer | before the game reads a buffer (release) | read back, 1x 565, into its memory (section 9) |
 | `check` (development) | every so often | compare with a copy of the game's buffer |
 
@@ -83,15 +86,17 @@ process, only buffer and picture numbers and data of their own: the executor can
 redrawn pictures and the GPU buffers out of the game's 32-bit address space.
 
 Each operation is one draw call (a quad, or its runs and glyphs as rectangles of one call): about
-50 a frame in the village, too few for batching to pay.
+50 a frame in the village, too few for batching to pay. A fill beside the one before it, of the same
+colour, is made part of that: what has not been seen of the map is blacked out square by square,
+900 of them in a repaint, about 60 fills then.
 
-**The cheapest exact form.** A draw that needs neither the mean over a shrunk source's footprint,
-nor what is there, nor the original's outline is drawn by the shader without them (`ps_draw_one`,
-one sample); one that is a copy texel for texel (opaque, unlit, the source at the target's density
-on whole pixels) is the GPU's copy (CopySubresourceRegion); a fill is a clear of its rectangle
-(ClearView, where the driver has it; a solid quad otherwise). Each gives the pixels the general form gives (the check, run with them and without,
-finds the same). A quad's pixels and its scissor are the same set: those whose centres the
-rectangle holds.
+**The cheapest form that is right.** A draw that needs neither what is there nor the original's
+outline is drawn by a shader without them: with one sample where the source is not made smaller
+(`ps_draw_one`), with four where it is, to half at most (`ps_draw_four`; more: the mean over the
+pixel's footprint, `ps_draw`). One that is a copy texel for texel (opaque, unlit, the source at the
+target's density on whole pixels) is the GPU's copy (CopySubresourceRegion); a fill is a clear of
+its rectangle (ClearView, where the driver has it; a solid quad otherwise). A quad's pixels and its
+scissor are the same set: those whose centres the rectangle holds.
 
 ## 4. Drawing modes (Gfx3D's flags, each with its GPU form)
 
@@ -142,7 +147,7 @@ operation never draws a picture that has been replaced or reused.
 coverage from the original's pixel under each point (nearest; an alpha channel filtered only among
 the pixels the original covers), the colour from the redrawn version. The original pictures meet
 pixel for pixel at 1x (the ground's diamonds, the black diamonds over what has not been seen, the
-896x32 fade strip that softens that black's edge), and so they meet at any K; a redrawn version's own
+896x32 fade strip that softens that black's edge), and so they meet at any size; a redrawn version's own
 soft edge, or a filtered key edge, would leave the seams between them see-through (a grid over the
 black). A redrawn version is fitted to this when it is read (`fit_outline`): its alpha the
 original's coverage, its colour carried into the texels of the outline the redrawing left
@@ -180,34 +185,36 @@ more: where the game's drawing runs (the development build), it is the original'
 The game composes its UI into the screen buffer with the world: every top-level window (a
 CDialogBox in CUIWinManager's z-order list) paints itself into its own buffer, which
 CDialogBox::Paint copies onto the screen (CGfxRenderDevice::Paint; StretchPaint while it opens or
-closes); a translucent window first copies the screen under it into a scratch buffer, darkens it
-there (DeclineByPixelShade) and pastes it back; tooltips (CToolTipManager, the NPC speech box
-among them) and the cursor with a dragged item (XMOUSE) draw straight into the screen after the
-windows.
+closes); tooltips (CToolTipManager, the NPC speech box among them) and the cursor with a dragged
+item (XMOUSE) draw straight into the screen after the windows. What is translucent, a window or a
+tooltip, first copies the screen under it into a scratch buffer, darkens it there
+(DeclineByPixelShade) and pastes it back.
 
 **Routes.** The game's drawing of all this is left as it is. While a piece of UI is painted, the
 operations into the screen carry its route, and the GPU executes them into that piece instead of
 the screen's GPU buffer:
 
 * a window's copy onto the screen → the window's layer: its own GPU buffer, shown at present;
-* a translucent background's darkening → a `dim` under the window's layer, as the window shows;
-  the scratch copy and its paste back are not executed;
 * a tooltip's operations → a tooltip layer; the cursor's → the cursor layer;
+* a translucent background's darkening → a layer of its own right under its window's or tooltip's:
+  it darkens the frame, whatever is there (a tooltip over a window darkens the window). The copy
+  into the scratch buffer and the paste back are not drawn: nothing reads the screen's GPU buffer
+  within a frame, and one that is not shown need not be drawn;
 * the copy the cursor keeps of what is under it → nowhere: nothing of the game reads it (its two
   readers, POQ.exe `0xA09D0` and `0xA0A20`, have no callers), and a frame's world
   would have to be drawn for it alone.
 
-So the screen's GPU buffer has the world and no windows: there the check finds the two buffers
-different, and each window's own buffer the same.
+So the screen's GPU buffer has the world and no windows, and a scratch buffer nothing: there the
+check finds the two buffers different, and each window's own buffer the same.
 
 **Scale.** A layer is shown at the UI size, around an anchor chosen by the third of the screen its
 window rests in (left, centre, right; top, middle, bottom), so windows in one region keep their
 arrangement; a window larger than the screen at that size is shown as large as fits; a resting
 window is kept on the screen. A hover tooltip of a scaled window is shown by the real mouse, at that
-window's scale. Full-screen windows are not layers. Every GPU buffer has a scale of its own: a
-window's GPU buffer is made at K × the UI size (rounded up), so a scaled window is as sharp as the
-world; tooltips and the cursor, whose operations are kept for the frame, are executed at present
-straight onto the frame at their scale (their translucency over what is really under them).
+window's scale. Full-screen windows are not layers. A window's GPU buffer is made for the size the
+window is shown at (section 8), so a scaled window is as sharp as the world; tooltips and the
+cursor, whose operations are kept for the frame, are executed at present straight onto the frame at
+their scale (their translucency over what is really under them).
 
 **Mouse.** A point over a scaled window is mapped back into the window's own rectangle before the
 game reads it. The cursor layer (the cursor, an item being dragged) is drawn at the UI size around
@@ -215,7 +222,7 @@ the real mouse, so a dragged item is as large as the scaled window's cells it go
 
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
 of its source. The render thread composes the frame straight in the swap chain's back buffer: that
-source's GPU buffer (scaled to the window, its shape kept; at the window's own density a copy), then
+source's GPU buffer (it has the frame's pixels: a copy; section 8), then
 the weather, then the layers in the game's order (windows with their dims, tooltips, the cursor),
 then the FPS counter (text as the game's is, DirectWrite glyphs drawn by the GPU); a video replaces
 the scene, its frames uploaded from the decoder's own buffers.
@@ -231,22 +238,41 @@ one more, which made the next one late: a GPU that needed 11 ms a frame showed 1
 
 Measured on the iGPU (AMD Radeon, two compute units), village, with the `time` file (section 10):
 
-| The world | Shown in | A frame |
+| The picture's height | Shown in | A frame |
 | --- | --- | --- |
-| 1920x1080 | a 1284x722 window | 2.4–3.0 ms |
-| 1920x1080 | 3840x2160, full screen | 10.3–11.0 ms |
-| 3840x2160 | 3840x2160, full screen | 12.3 ms |
+| 1080 | a 1284x722 window, the map open | 3.1 ms |
+| 720 | 3840x2160, full screen | 9.0 ms |
+| 900 | 3840x2160, full screen | 9.2 ms |
+| 1080 | 3840x2160, full screen | 7.5–7.7 ms |
+| 1200 | 3840x2160, full screen | 11.9 ms |
+| 1440, 1600 | 3840x2160, full screen | 12.6 ms |
+| 2160 | 3840x2160, full screen | 9.0 ms |
 
-60 frames a second in each.
+60 frames a second in each; 48 at 1440 with the map open over the game (14.1 ms a frame, 17 in those
+that draw the map anew). This GPU lowers its clock when it can: the times are to be compared with
+each other.
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
-the view into for it, at K.
+the view into for it, as sharp as that is.
 
-## 8. The scale K, and GPU buffers made again
+## 8. The buffers' densities, and GPU buffers made again
 
-K = ⌈the screen's pixels per game pixel⌉, 1 to 4. When the window changes size so that K changes,
-every GPU buffer is resampled to the new K at once, and the game is asked to draw again what it can
-(`draw::repaint`; done on the game thread before its next frame):
+How many texels a GPU buffer has for a pixel of the game's (`Density`, set by the game thread with
+an `OpHold`):
+
+* the game's screen (the buffer it presents): as many as the frame, whatever fraction that is. It is
+  drawn anew for each frame and shown as it is;
+* the others a whole number, ⌈the frame's pixels a game pixel × the scale it is shown at⌉, so that
+  what the game moves within a buffer (it scrolls the world by copying it onto itself) stays as it
+  was drawn;
+* of these the world's no more than 2, the redrawn pictures' own: it is made of nothing else. The
+  windows' have text too, and go on.
+
+With the screen at a whole number as well, a picture 1440 high was drawn at 5120x2880 and then made
+smaller to 3840x2160: 22 ms a frame, 30 frames a second.
+
+When the window changes size so that a buffer's texels change, it is resampled at once, and the game
+is asked to draw again what it can (`draw::repaint`; done on the game thread before its next frame):
 
 * the world: the view's `Invalidate(NULL)` (CViewPort, POQ.exe `0x5AE10`): its next paint draws
   every cell, object and fog strip of the view;
@@ -262,7 +288,7 @@ A **lost device** (a driver reset) is made again with everything on it. Of the G
 * the others (a panel's buffer drawn once, the weather's drops, a speech bubble) are kept in memory
   once they have not changed for 30 frames (read back, two a frame at most), and made again from
   that copy, as the original's buffers in system memory outlived a lost screen. In the village:
-  six buffers, 2 MB at K = 2;
+  six buffers, 2 MB at two texels a pixel;
 * the light's grid and factors are kept as last sent and uploaded again; pictures and glyphs are
   uploaded again as they are next drawn.
 
@@ -272,7 +298,7 @@ operations' bookkeeping (pictures made and let go, buffers held, tables, the lig
 a device, so that what is made again is what the game has now.
 
 A GPU buffer's or a picture's texture is at most the device's largest (8192 at feature level 10,
-16384 from 11): K is lowered for one that would be larger.
+16384 from 11): one that would be larger has fewer texels a pixel.
 
 ## 9. Pixels the game reads
 
@@ -316,8 +342,8 @@ a channel: the redrawn pictures change the detail, not the mean, so the world is
 the dark; the UI's redrawn pictures are a little lighter or darker in places). A buffer with more
 than 0.1% of such pixels, or every buffer when the file has anything in it, is saved as
 `<game>\poqhd_check\<buffer>_<w>x<h>_{game,gpu}.png`. A difference outside the UI's redrawn pictures
-means a call not followed, or followed wrongly; or a buffer the GPU leaves alone on purpose (what is
-under the cursor, section 7).
+means a call not followed, or followed wrongly; or a buffer the GPU leaves alone on purpose (the
+scratch buffers, what is under the cursor: section 7).
 
 The file `<game>\trace`, `buffer x0 y0 x1 y1 [frames]`, logs every operation executed into that
 rectangle of that buffer for that many frames (1): what drew a pixel, in order, with its picture's
@@ -385,7 +411,7 @@ and the cursor, PoqHD's CPU lighting and glow in the game's pixels, `gpu_draw=0`
    levels, alpha, fills, text, the light painters, copies, Blt); the check. The world view, the
    UI and the menus drawn entirely on the GPU.
 2. Every remaining mode and primitive of section 4, decoded and checked; glow; thumbnails.
-3. K and UI size changes, lost devices.
+3. Changes of the window's and the UI's size, lost devices.
 4. The release build without the game's own drawing (section 9); the iGPU's and the CPU's load
    measured and tuned (sections 3, 7 and 9).
 
@@ -405,7 +431,7 @@ original). Each correction:
 * **Banding.** The game mixes, lights and fades in 16-bit colours; every GPU buffer and the light's
   factors have the full precision, so there are no steps to smooth.
 * **Silhouettes (flags 0x12).** The game softens a silhouette's edge pixels by hand; the GPU draws
-  the silhouette smooth at K.
+  the silhouette smooth at the buffer's density.
 * **Text.** Drawn in a font at the screen's resolution; control characters the game paints as
   blanks (a tooltip line's leading tabs) are not text.
 * **The UI at its own size.** Windows, tooltips, the cursor and a dragged item at the UI size.

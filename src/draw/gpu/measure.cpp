@@ -39,7 +39,7 @@ std::string words(Rect16 r)
 std::string words(Buf src, Pic pic)
 {
     if (src)
-        return std::format("buffer {} (at {})", src, buffer(src).s);
+        return std::format("buffer {} ({} wide)", src, buffer(src).tex.w);
 
     const pictures::Picture* p = pic == no_pic ? nullptr : pictures::get(pic);
 
@@ -66,7 +66,7 @@ std::string words(const OpText& op)
 std::string words(const Head* h)
 {
     const Buffer& f = buffer(h->dst);
-    std::string s = std::format("{} into {} ({}x{} at {}) route {} ", name_of(h->kind), h->dst, f.size.w, f.size.h, f.s, h->route);
+    std::string s = std::format("{} into {} ({}x{}, {} wide) route {} ", name_of(h->kind), h->dst, f.size.w, f.size.h, f.tex.w, h->route);
 
     switch (h->kind)
     {

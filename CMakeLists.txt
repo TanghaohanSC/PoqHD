@@ -71,8 +71,8 @@ set(SHADERS "${PROJECT_BINARY_DIR}/generated/gpu_shaders.h")
 add_custom_command(OUTPUT "${SHADERS}"
     COMMAND hlslc "${PROJECT_SOURCE_DIR}/src/draw/gpu/gpu.hlsl" "${SHADERS}"
         vs_draw:vs_4_0 vs_rects:vs_4_0 vs_particle:vs_4_0
-        ps_solid:ps_4_0 ps_draw:ps_4_0 ps_draw_one:ps_4_0 ps_dim:ps_4_0 ps_glyph:ps_4_0
-        ps_present:ps_4_0 ps_video:ps_4_0 ps_particle:ps_4_0
+        ps_solid:ps_4_0 ps_draw:ps_4_0 ps_draw_one:ps_4_0 ps_draw_four:ps_4_0 ps_dim:ps_4_0 ps_tint:ps_4_0
+        ps_glyph:ps_4_0 ps_video:ps_4_0 ps_particle:ps_4_0
     DEPENDS hlslc src/draw/gpu/gpu.hlsl
     VERBATIM)
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/generated")

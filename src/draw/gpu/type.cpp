@@ -114,7 +114,7 @@ public:
     void draw()
     {
         g_atlas.tex.bind(slot_glyphs);
-        rectangles(t, c, px, g.ps_glyph.get(), list, true);
+        rectangles(t, c, px, g.ps_glyph.get(), list, g.over.get());
         list.clear();
     }
 
@@ -261,7 +261,7 @@ void draw_label(const Target& t, std::wstring_view text, float x, float y, float
     Glyphs gathered(t, c, *px);
 
     c.lv[0] = 1;
-    rectangles(t, c, *px, g.ps_solid.get(), { { { float4(r.x0, r.y0, r.x1, r.y1), {}, dark } } }, true);
+    rectangles(t, c, *px, g.ps_solid.get(), { { { float4(r.x0, r.y0, r.x1, r.y1), {}, dark } } }, g.over.get());
 
     for (const font::Placed& p : line.glyphs)
         gathered.add(p, em8, x + em / 2 + p.x, std::floor(y + (h + (ascent - descent) * em) / 2), light);

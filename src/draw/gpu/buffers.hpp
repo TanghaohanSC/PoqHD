@@ -1,7 +1,10 @@
 /*
- * The GPU buffers: a game buffer's at S texels a pixel (S = K, the world's
- * scale, times its own: a window's is shown at the UI size), alpha where it is
- * not the key colour.
+ * The GPU buffers, alpha where a game buffer is not the key colour. The
+ * game's screen has the pixels of the frame it is shown in: it is drawn anew
+ * for each, and shown as it is. The others have a whole number of texels a
+ * pixel, as many as they are shown with (a window's: at the UI size), so that
+ * what the game moves within one, as it scrolls the world, stays as it was
+ * drawn.
  *
  * What they hold is kept in memory once it stops changing: the device lost,
  * they are made again from it, as the original's buffers in memory outlived a
@@ -21,10 +24,11 @@ struct Buffer
 {
     Size size = {};             /* the game's */
     float ui = 1;               /* its scale relative to the world's */
-    int s = 1;                  /* texels a pixel */
+    Density density = Density::whole;
     bool live = false;
     bool remade = false;        /* what it holds the game makes again: not kept */
     Tex tex;
+    Rect16 covered = {};        /* outside it everything is see-through */
     u32 drawn = 0;              /* the frame (+ 1) it was last drawn into, 0: not yet */
 
     /* what it holds, as far as it is kept */
@@ -48,14 +52,17 @@ Target target_of(Buf b);
 void buffer_create(const OpCreate& op);
 void buffer_release(Buf b);
 void buffer_hold(const OpHold& op);
-void buffer_drawn(Buf b);       /* it has been drawn into */
+void buffer_drawn(const Head* h);       /* an operation that draws has been executed */
+
+/* the part of a draw from a buffer where that buffer has anything */
+Rect16 drawn_part(const OpDraw& op);
 
 /* r of it as it is (opaque) */
 Image buffer_read(Buf b, Rect16 r);
 /* all of it, reduced to its game buffer's size */
 Image buffer_read_reduced(Buf b);
 
-/* K for a picture of the game this large shown at this size: the buffers at least as sharp as the screen shows them */
+/* the game's picture is this large, and shown at this size: the buffers at least as sharp as that */
 void buffers_scale(Size game, Size shown);
 
 void buffers_keep();            /* once a frame */

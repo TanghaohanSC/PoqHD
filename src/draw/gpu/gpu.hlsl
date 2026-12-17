@@ -2,11 +2,11 @@
  * PoqHD's shaders (src/draw/gpu): the game's drawing executed on its GPU
  * buffers, the frame composed from them.
  *
- * A GPU buffer holds a game buffer at S texels a pixel, premultiplied, alpha
- * where it is not see-through (the key colour). Everything drawn into a
+ * A GPU buffer holds a game buffer at so many texels a pixel, premultiplied,
+ * alpha where it is not see-through (the key colour). Everything drawn into a
  * target goes through one placement: the target's pixel = p * place.xy +
- * place.zw, p in the destination's game pixels (a buffer: S, 0; the frame: a
- * route's scale and offset, then the frame's).
+ * place.zw, p in the destination's game pixels (a buffer: its texels a pixel,
+ * 0; the frame: a route's scale and offset, then the frame's).
  */
 
 cbuffer draw : register(b0)
@@ -163,20 +163,28 @@ float4 src_over(float2 uv, float2 duv, out float outline, out bool shrunk)
  * colour (mode.y: source, solid, two, grey, mask, scale, table), lit, mixed
  * how with what is there (mode.z: replace, half, level, shade, glow).
  *
- * all: the whole of it (ps_draw); else (ps_draw_one) a draw whose source is
- * not shrunk, of no outline, not reading what is there: one sample, the same
- * result (the render thread chooses which: paint.cpp, draw_source).
+ * samples 0: the whole of it (ps_draw). A draw of no outline, not reading what
+ * is there, needs less (the render thread chooses: paint.cpp, draw_source): 1,
+ * a source not shrunk; 4, one shrunk to half at most, so that it is not aliased.
  */
-float4 draw(DV i, uniform bool all)
+float4 draw(DV i, uniform int samples)
 {
+    const bool all = samples == 0;
     float outline = 0;
     bool shrunk = false;
     float4 s;
 
     if (all)
         s = src_over(i.uv, fwidth(i.uv), outline, shrunk);
-    else
+    else if (samples == 1)
         s = tsrc.SampleLevel(s_lin, i.uv, 0);
+    else
+    {
+        float2 a = fwidth(i.uv) * 0.25, b = float2(a.x, -a.y);
+
+        s = (tsrc.SampleLevel(s_lin, i.uv - a, 0) + tsrc.SampleLevel(s_lin, i.uv + a, 0) + tsrc.SampleLevel(s_lin, i.uv - b, 0) +
+            tsrc.SampleLevel(s_lin, i.uv + b, 0)) / 4;
+    }
 
     float a = s.a;
     float3 c = straight(s);
@@ -236,24 +244,22 @@ float4 draw(DV i, uniform bool all)
     return o;
 }
 
-float4 ps_draw(DV i) : SV_Target { return draw(i, true); }
-float4 ps_draw_one(DV i) : SV_Target { return draw(i, false); }
+float4 ps_draw(DV i) : SV_Target { return draw(i, 0); }
+float4 ps_draw_one(DV i) : SV_Target { return draw(i, 1); }
+float4 ps_draw_four(DV i) : SV_Target { return draw(i, 4); }
 
-/* what is there darkened (DimKind): mode.x 0 by lv.x, 1 through the table, 2 by a map (eighths a pixel, its top left at grid.zw) */
+/* what is there darkened (DimKind), the factor it is multiplied by: mode.x 0 lv.x, 2 a map's (eighths a pixel, its top left at grid.zw) */
 float4 ps_dim(DV i) : SV_Target
 {
+    return mode.x == 0 ? lv.x : tmap.Load(int3((int2)floor(i.p - grid.zw), 0)) / 8.0;
+}
+
+/* what is there through a colour table */
+float4 ps_tint(DV i) : SV_Target
+{
     float4 d = tdst.Load(int3(i.pos.xy, 0));
-    float3 c = straight(d);
-    uint k = mode.x;
 
-    if (k == 0)
-        c *= lv.x;
-    else if (k == 1)
-        c = tint(c, m0, m1, m2);
-    else
-        c *= tmap.Load(int3((int2)floor(i.p - grid.zw), 0)) / 8.0;
-
-    return float4(c * d.a, d.a);
+    return float4(tint(straight(d), m0, m1, m2) * d.a, d.a);
 }
 
 /* a glyph's coverage (its texels, one a target pixel) in its colour, lv.x of it */
@@ -264,15 +270,6 @@ float4 ps_glyph(RV i) : SV_Target
 }
 
 /* ---- the frame ---- */
-
-/* a buffer shown smaller than it is: 4 taps a pixel, so that it is not aliased */
-float4 ps_present(DV i) : SV_Target
-{
-    float2 dx = ddx(i.uv) * 0.25, dy = ddy(i.uv) * 0.25;
-
-    return (tsrc.Sample(s_lin, i.uv + dx + dy) + tsrc.Sample(s_lin, i.uv - dx + dy) + tsrc.Sample(s_lin, i.uv + dx - dy) +
-        tsrc.Sample(s_lin, i.uv - dx - dy)) / 4;
-}
 
 /*
  * Catmull-Rom in 5 bilinear taps (the 9 tap form without its corners, whose
