@@ -425,6 +425,7 @@ void poqhd_init()
     poqhd_patch_mode_select(base);
     poqhd_menus_init();
     poqhd_data_init();
+    poqhd_thumb_init();     /* after the menus: its fopen goes on to theirs */
 
     if (g_poqhd.width > 0 && g_poqhd.height > 0)
     {

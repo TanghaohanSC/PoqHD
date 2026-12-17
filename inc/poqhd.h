@@ -300,6 +300,11 @@ POQHD_ART* poqhd_rec_art(const POQHD_ART_REC* r);    /* a record's picture, NULL
 /* the k-th bitmap a text record's line was painted with (each character's shadow, then itself): FALSE: not painted */
 BOOL poqhd_text_paint(const struct POQHD_ART_LIST* l, const POQHD_ART_REC* r, int k, int* art, int* x, int* y);
 void poqhd_hdart_lit(BYTE* src, BYTE* dst, int x, int y, int w, int h, const int* clip, BOOL blend, int light, int lv);
+/* a picture's redrawn version in a file of its own (a save's thumbnail), by the picture's hash */
+void poqhd_hdart_redrawn_file(DWORD hash, const char* png);
+DWORD poqhd_hdart_xbm_hash(void* data);     /* the hash of the picture an XBM file's data makes, 0: none */
+BYTE* poqhd_rgba_reduce(const BYTE* src, int sw, int sh, int dw, int dh);    /* each pixel the average of the area it covers (malloc) */
+void poqhd_thumb_init();
 
 /* the scene's light grid of a frame (poqhd_light.c): level per 4x4 cell, kept for a few frames */
 typedef struct

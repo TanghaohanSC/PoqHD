@@ -153,6 +153,31 @@ static void hdart_scan()
     qsort(g_avail, g_avail_n, sizeof(AVAIL), hdart_cmp);
 }
 
+/*
+ * Redrawn versions in files of their own, not shipped: a save's thumbnail
+ * (poqhd_thumb.c), by its picture's hash. Under g_cs.
+ */
+#define MAX_FILES 64
+
+typedef struct
+{
+    DWORD hash;
+    char path[MAX_PATH];
+} HDFILE;
+
+static HDFILE g_files[MAX_FILES];
+static int g_files_n;
+static CRITICAL_SECTION g_cs;
+
+static const HDFILE* hdart_file_find(DWORD hash)
+{
+    for (int i = 0; i < g_files_n && i < MAX_FILES; i++)
+        if (g_files[i].hash == hash)
+            return &g_files[i];
+
+    return NULL;
+}
+
 /* background decode of a redrawn picture */
 static DWORD WINAPI hdart_load(LPVOID param)
 {
@@ -161,7 +186,15 @@ static DWORD WINAPI hdart_load(LPVOID param)
     unsigned w, h;
     BYTE* px = NULL;
 
-    _snprintf(path, sizeof(path), "%s\\%08X.png", g_dir, (unsigned)a->hash);
+    EnterCriticalSection(&g_cs);
+    const HDFILE* f = hdart_file_find(a->hash);
+
+    if (f)
+        strcpy(path, f->path);
+    else
+        _snprintf(path, sizeof(path), "%s\\%08X.png", g_dir, (unsigned)a->hash);
+
+    LeaveCriticalSection(&g_cs);
 
     if (lodepng_decode32_file(&px, &w, &h, path) == 0 && px && w > 0 && h > 0)
     {
@@ -275,7 +308,7 @@ static int hdart_pak_scale()
 }
 
 /* RGBA reduced from sw x sh to dw x dh, each pixel the average of the area it covers */
-static BYTE* hdart_reduce(const BYTE* src, int sw, int sh, int dw, int dh)
+BYTE* poqhd_rgba_reduce(const BYTE* src, int sw, int sh, int dw, int dh)
 {
     float* row = calloc((size_t)dw * sh * 4, sizeof(float));
     BYTE* out = malloc((size_t)dw * dh * 4);
@@ -349,7 +382,7 @@ static void hdart_pak_load(POQHD_ART* a)
 
         if ((int)(w / a->w) > s)
         {
-            BYTE* small = hdart_reduce(px, (int)w, (int)h, a->w * s, a->h * s);
+            BYTE* small = poqhd_rgba_reduce(px, (int)w, (int)h, a->w * s, a->h * s);
 
             if (small)
             {
@@ -514,7 +547,6 @@ BOOL poqhd_gpu_draw()
 #define HASH_SLOTS 32768
 
 static int g_by_hash[HASH_SLOTS];      /* art + 1 */
-static CRITICAL_SECTION g_cs;
 
 /*
  * The picture entry for these pixels (taken over): the same picture loaded
@@ -547,6 +579,10 @@ static int hdart_art_for(WORD* px, int w, int h, BOOL all)
     }
 
     int avail = hdart_find_avail(hash);
+
+    if (avail < 0 && hdart_file_find(hash))
+        avail = INT_MAX;    /* in a file of its own */
+
     int pak = avail < 0 && g_gpu ? hdart_pak_find(hash, w, h) : -1;
     size_t bytes = (size_t)w * h * 2;
 
@@ -1271,6 +1307,67 @@ static int __cdecl hdart_create_xbmp(void* data, BYTE** paper)
 
     LeaveCriticalSection(&g_cs);
     return r;
+}
+
+/*
+ * A picture's redrawn version in a file of its own (a save's thumbnail): the
+ * picture with this hash gets it, also the one there is already.
+ */
+void poqhd_hdart_redrawn_file(DWORD hash, const char* png)
+{
+    if (!g_on || !png || strlen(png) >= MAX_PATH)
+        return;
+
+    EnterCriticalSection(&g_cs);
+    HDFILE* f = (HDFILE*)hdart_file_find(hash);
+
+    if (!f)
+        f = &g_files[g_files_n++ % MAX_FILES];
+
+    f->hash = hash;
+    strcpy(f->path, png);
+
+    DWORD s = hash * 2654435761u >> 17;
+
+    for (int i = 0; i < HASH_SLOTS; i++)
+    {
+        int e = g_by_hash[(s + i) & (HASH_SLOTS - 1)];
+
+        if (!e)
+            break;
+
+        POQHD_ART* a = &g_art[e - 1];
+
+        if (a->hash == hash && a->state == POQHD_ART_ORIG && !a->pak)
+        {
+            a->state = POQHD_ART_LOADING;
+            HANDLE t = CreateThread(NULL, 0, hdart_load, a, 0, NULL);
+
+            if (t)
+                CloseHandle(t);
+            else
+                a->state = POQHD_ART_ORIG;
+        }
+    }
+
+    LeaveCriticalSection(&g_cs);
+}
+
+/* the hash of the picture this XBM file's data makes, as the game reads it (CreateXBmp), 0: none */
+DWORD poqhd_hdart_xbm_hash(void* data)
+{
+    BYTE* p = NULL;
+
+    if (!g_on || !data || !g_create_xbmp(data, &p) || !p)
+        return 0;
+
+    int w = *(int*)(p + 0xC), h = *(int*)(p + 0x10);
+    WORD* px = w > 0 && h > 0 && w <= 2048 && h <= 2048 && p[0x40] == 16 ? hdart_pixels(p, w, h) : NULL;
+    DWORD hash = px ? poqhd_art_hash(px, w, h) : 0;
+
+    free(px);
+    ((DTORPROC)(*(void***)p)[0])(p, 1);
+    return hash;
 }
 
 /* ---- where the pictures are painted ---- */
@@ -3497,7 +3594,9 @@ POQHD_ART_LIST* poqhd_hdart_buffer_records(BYTE* buf)
 {
     EnterCriticalSection(&g_cs);
 
-    POQHD_ART_LIST** lp = hdart_buffer_list(buf, FALSE);
+    /* a ddraw surface's (CDD), or one of the game's buffers' */
+    SURFACE* s = hdart_dst_surface(buf);
+    POQHD_ART_LIST** lp = s ? &s->hd : hdart_buffer_list(buf, FALSE);
     POQHD_ART_LIST* c = NULL;
 
     if (lp && *lp)

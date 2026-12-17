@@ -1392,6 +1392,7 @@ typedef struct
     ID3D11ShaderResourceView* mask;
     float kx, ky, vx, vy;
     BOOL layer;                 /* a UI window: its key colour is see-through */
+    BOOL offscreen;             /* into a texture of its own (no cover depth: that is the back buffer's size) */
 } RECVIEW;
 
 static RECVIEW g_view;
@@ -2721,7 +2722,7 @@ static void d3d11_draw_records()
     LARGE_INTEGER c0, c1, cf;
     QueryPerformanceCounter(&c0);
 #endif
-    g_d3d11.depth_on = batch && d3d11_depth_cover();
+    g_d3d11.depth_on = batch && !g_view.offscreen && d3d11_depth_cover();
 #ifdef POQHD_DEV
     QueryPerformanceCounter(&c1);
     QueryPerformanceFrequency(&cf);
@@ -3598,6 +3599,201 @@ void d3d11_screenshot()
     ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
 }
 
+/*
+ * A buffer to draw from its records (d3d11_records_capture): one at a time,
+ * kept apart from the renderer's state, which is made anew.
+ */
+static struct
+{
+    volatile LONG want;
+    POQHD_ART_LIST* recs;
+    WORD* pixels;
+    int w, h, k;
+    RECT r;
+    D3D11DRAWNPROC done;
+    void* ctx;
+} g_offscreen;
+
+void d3d11_records_capture(POQHD_ART_LIST* recs, WORD* pixels, int w, int h, const RECT* r, int k,
+    D3D11DRAWNPROC done, void* ctx)
+{
+    if (InterlockedCompareExchange(&g_offscreen.want, 2, 0) != 0)
+    {
+        /* one is being drawn */
+        free(recs);
+        free(pixels);
+        done(NULL, 0, 0, ctx);
+        return;
+    }
+
+    g_offscreen.recs = recs;
+    g_offscreen.pixels = pixels;
+    g_offscreen.w = w;
+    g_offscreen.h = h;
+    g_offscreen.k = k;
+    g_offscreen.r = *r;
+    g_offscreen.done = done;
+    g_offscreen.ctx = ctx;
+    InterlockedExchange(&g_offscreen.want, 1);
+    ReleaseSemaphore(g_ddraw.render.sem, 1, NULL);
+}
+
+/*
+ * Drawn as the frame is: its pixels (scaled up) where the records do not make
+ * it, its records in their squares, at k times its size. NULL: not drawn.
+ */
+static BYTE* d3d11_offscreen_draw(int* out_w, int* out_h)
+{
+    const RECT* r = &g_offscreen.r;
+    int W = g_offscreen.w, H = g_offscreen.h, k = g_offscreen.k;
+    int ow = (r->right - r->left) * k, oh = (r->bottom - r->top) * k;
+    const POQHD_ART_LIST* l = g_offscreen.recs;
+
+    if (!l || !g_offscreen.pixels || W <= 0 || H <= 0 || ow <= 0 || oh <= 0 || ow > 8192 || oh > 8192 || !g_d3d11.ps_rec)
+        return NULL;
+
+    /* its pixels, 565 -> BGRA */
+    D3D11TEX pic = {};
+    DWORD* bgra = d3d11_scratch((size_t)W * H);
+
+    if (!bgra || !d3d11_tex_alloc(&pic, W, H, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE))
+        return NULL;
+
+    for (int i = 0; i < W * H; i++)
+    {
+        WORD c = g_offscreen.pixels[i];
+        DWORD cr = (c >> 11) & 0x1F, cg = (c >> 5) & 0x3F, cb = c & 0x1F;
+
+        bgra[i] = 0xFF000000 | (((cr << 3) | (cr >> 2)) << 16) | (((cg << 2) | (cg >> 4)) << 8) | ((cb << 3) | (cb >> 2));
+    }
+
+    d3d11_upload(&pic, bgra, W * 4);
+
+    /* where it is drawn into */
+    com_ptr<ID3D11Texture2D> tex, staging;
+    com_ptr<ID3D11RenderTargetView> rtv;
+    D3D11_TEXTURE2D_DESC desc;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = ow;
+    desc.Height = oh;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    if (FAILED(g_d3d11.device->CreateTexture2D(&desc, NULL, tex.put())) ||
+        FAILED(g_d3d11.device->CreateRenderTargetView(tex, NULL, rtv.put())))
+    {
+        return NULL;
+    }
+
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    if (FAILED(g_d3d11.device->CreateTexture2D(&desc, NULL, staging.put())))
+        return NULL;
+
+    /* its squares drawn from the records */
+    int tw = (W + GPU_SQUARE - 1) / GPU_SQUARE, th = (H + GPU_SQUARE - 1) / GPU_SQUARE;
+    heap_array<BYTE> tile;
+    heap_array<short> low;
+    D3D11TEX mask = {};
+
+    if (!tile.alloc((size_t)tw * th) || !low.alloc((size_t)tw * th) || !d3d11_tex_alloc(&mask, tw, th, DXGI_FORMAT_R8_UNORM, TRUE))
+        return NULL;
+
+    /* the back buffer's size stands for the target's while it is drawn */
+    int bb_w = g_d3d11.bb_w, bb_h = g_d3d11.bb_h;
+    D3D11_VIEWPORT vp = { 0, 0, (float)ow, (float)oh, 0, 1 };
+    static const float black[4] = { 0, 0, 0, 1 };
+
+    g_d3d11.bb_w = ow;
+    g_d3d11.bb_h = oh;
+    g_d3d11.ctx->OMSetRenderTargets(1, rtv.addr(), NULL);
+    g_d3d11.ctx->ClearRenderTargetView(rtv, black);
+    g_d3d11.ctx->RSSetViewports(1, &vp);
+    g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+
+    float x0 = (float)-r->left * k, y0 = (float)-r->top * k;
+
+    d3d11_quad(pic.srv, g_d3d11.ps_copy, g_d3d11.linear, x0, y0, x0 + W * k, y0 + H * k, 0, 0, 1, 1, NULL, NULL);
+
+    memset(&g_view, 0, sizeof(g_view));
+    g_view.l = l;
+    g_view.W = W;
+    g_view.H = H;
+    g_view.tw = tw;
+    g_view.th = th;
+    g_view.tile = tile;
+    g_view.low = low;
+    g_view.mask = mask.srv;
+    g_view.kx = (float)k;
+    g_view.ky = (float)k;
+    g_view.vx = x0;
+    g_view.vy = y0;
+    g_view.offscreen = TRUE;
+
+    int drawn = d3d11_gpu_classify();
+
+    if (drawn && d3d11_write_rows(mask.tex, tile, tw, tw, th))
+        d3d11_draw_records();
+
+    ID3D11ShaderResourceView* none = NULL;
+    D3D11_VIEWPORT bb_vp = { 0, 0, (float)bb_w, (float)bb_h, 0, 1 };
+
+    g_d3d11.ctx->PSSetShaderResources(6, 1, &none);
+    g_d3d11.ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+    g_d3d11.ctx->OMSetRenderTargets(1, g_d3d11.rtv.addr(), NULL);
+    g_d3d11.ctx->RSSetViewports(1, &bb_vp);
+    g_d3d11.bb_w = bb_w;
+    g_d3d11.bb_h = bb_h;
+    memset(&g_view, 0, sizeof(g_view));
+
+    poqhd_log("offscreen: %dx%d from %d records, %d of %d squares\n", ow, oh, l->n, drawn, tw * th);
+
+    /* read back */
+    g_d3d11.ctx->CopyResource(staging, tex);
+
+    heap_array<BYTE> px;
+    d3d11_mapped m(staging, D3D11_MAP_READ);
+
+    if (!m || !px.alloc((size_t)ow * oh * 4))
+        return NULL;
+
+    for (int y = 0; y < oh; y++)
+    {
+        BYTE* d = px + (size_t)y * ow * 4;
+
+        memcpy(d, m.row(y), (size_t)ow * 4);
+
+        for (int x = 0; x < ow; x++)
+            d[x * 4 + 3] = 255;
+    }
+
+    *out_w = ow;
+    *out_h = oh;
+    return px.release();
+}
+
+static void d3d11_offscreen()
+{
+    int w = 0, h = 0;
+    BYTE* rgba = d3d11_offscreen_draw(&w, &h);
+    D3D11DRAWNPROC done = g_offscreen.done;
+    void* ctx = g_offscreen.ctx;
+
+    free(g_offscreen.recs);
+    free(g_offscreen.pixels);
+    g_offscreen.recs = NULL;
+    g_offscreen.pixels = NULL;
+    InterlockedExchange(&g_offscreen.want, 0);
+    done(rgba, w, h, ctx);
+}
+
 static void d3d11_device_lost(HRESULT hr)
 {
     poqhd_log("d3d11: device lost %08X (reason %08X), recreating\n", (unsigned)hr,
@@ -3775,7 +3971,7 @@ DWORD WINAPI d3d11_render_main(void)
             prof_mark(8, "records");
             d3d11_draw_hdart();
             d3d11_draw_weather();
-                d3d11_draw_ui();
+            d3d11_draw_ui();
             prof_mark(9, "ui");
         }
 
@@ -3785,6 +3981,10 @@ DWORD WINAPI d3d11_render_main(void)
 
         if (InterlockedExchange(&g_d3d11.screenshot, FALSE))
             d3d11_capture();
+
+        /* a buffer to draw from its records (a save's thumbnail), the frame drawn */
+        if (g_offscreen.want == 1)
+            d3d11_offscreen();
 
         prof_mark(10, "overlays");
         prof_end();

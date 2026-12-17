@@ -74,6 +74,14 @@ fallback and a reference.
   differing frames are saved as `poqhd_diff_<n>.bmp` (the frame | the redo, magenta where not redone).
   Known and kept: the place name sign's inner 38x20 (the original darkens it twice through a save and
   restore).
+* **Save thumbnails.** The game paints the world into the view buffer, shrinks it to 132x100 and
+  saves that beside the save (`.scn`). `poqhd_thumb.c` takes the middle of the view at 132:100
+  instead of squashing all of it, and gives the view buffer's records, taken over, to
+  `d3d11_records_capture`: the render thread draws them once more into a render target of their own
+  (2x, no depth cover), reads it back, and a worker writes `<save>.scn.<hash>.png` (132k x 100k).
+  The PNG is registered for the hash of the `.scn` picture, so the save dialogs, which read the
+  `.scn` back, show it as any redrawn picture. Saving anew deletes the old PNGs; opening a `.scn`
+  registers the PNGs beside it.
 * **Shaders.** The shaders are in `src/shaders.hlsl`. `build.ps1` compiles them with `tools/hlslc`
   (the system's D3DCompile; warnings are errors) into `obj/shaders.h`, so the DLL carries the
   bytecode.
