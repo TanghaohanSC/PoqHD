@@ -1361,6 +1361,20 @@ void trace(const Head* h)
         break;
     }
 
+    case Kind::text:
+    {
+        auto* op = reinterpret_cast<const OpText*>(h);
+        auto* gl = reinterpret_cast<const Glyph*>(op + 1);
+
+        poqhd_log("trace: r%d text at %d,%d cell %d alpha %d, %d characters:", h->route, op->x, op->y, op->cell, op->alpha, op->n);
+
+        for (int i = 0; i < op->n; i++)
+            poqhd_log(" %04X@%d+%d%s", gl[i].ch, gl[i].x, gl[i].adv, gl[i].painted & 1 ? "" : "(-)");
+
+        poqhd_log("\n");
+        break;
+    }
+
     default:
         poqhd_log("trace: r%d kind %d %d,%d-%d,%d\n", h->route, int(h->kind), e.x0, e.y0, e.x1, e.y1);
         break;

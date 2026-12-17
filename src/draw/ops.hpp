@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace draw
 {
@@ -363,10 +364,16 @@ void routes_clear();
 /* what an operation covers in its buffer: nothing for those that draw nothing */
 Rect16 extent(const Head* h);
 
+/* an operation, its fields 0 but its head's (what follows it, extra bytes, its maker fills) */
 template <class T>
 T* put(Kind kind, Buf dst, size_t extra = 0)
 {
-    return static_cast<T*>(put(kind, dst, sizeof(T) + extra));
+    auto* op = static_cast<T*>(put(kind, dst, sizeof(T) + extra));
+
+    if (op)
+        std::memset(reinterpret_cast<char*>(op) + sizeof(Head), 0, sizeof(T) - sizeof(Head));
+
+    return op;
 }
 
 void flush();                   /* the chunk being filled handed over (game thread) */

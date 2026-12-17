@@ -66,14 +66,16 @@ An operation names its destination GPU buffer, a clip rectangle (game pixels), a
 | `fill` colour | Clear, FastClear16, Rectangle (filled), colour-fill Blt | a solid quad |
 | `pixels` runs of one colour | SetPixel, Line, Rectangle (outline) | solid quads, one per run |
 | `dim` kind | Decline (level 1–4: >> level, 5: black), DeclineFast, DeclineByPixelShade (table), Flat/Flat3232 (light map n/8) | a multiply over what is there |
-| `text` line | DrawLine, CTextDevice::Out/OutInt (characters painted through CFontBuffer) | DirectWrite glyph runs |
+| `text` line | DrawLine, CTextDevice::Out/OutInt (characters painted through CFontBuffer; control characters, a tooltip line's leading tabs, are not text) | DirectWrite glyph runs |
 | `picture` | SBMP::Build, the picture constructors drawn into a GPU buffer | the picture drawn opaque |
 | `present` buffer, rect, overlays | the Blt to the primary | the GPU buffer to the swap chain, then the overlays |
 | `create` / `free` GPU buffer | first use, CreateSurface; Release, destructor | allocate / release |
 | `check` (development) | every so often | compare with a copy of the game's buffer |
 
 Operations are small fixed records in chunks (no allocation per call); a text line's characters and
-a check's pixels follow their operation in the chunk. Operations hold no pointers into the game
+a check's pixels follow their operation in the chunk. An operation is put with its fields 0, so a
+field its maker leaves (the frame's weather when there is none) is empty, never an earlier
+operation's bytes. Operations hold no pointers into the game
 process, only buffer and picture numbers and data of their own: the executor can be moved into a
 64-bit process of its own (the stream over shared memory, pictures in a shared heap), taking the
 redrawn pictures and the GPU buffers out of the game's 32-bit address space.
@@ -179,7 +181,8 @@ world; tooltips and the cursor, whose operations are kept for the frame, are exe
 straight onto the frame at their scale (their translucency over what is really under them).
 
 **Mouse.** A point over a scaled window is mapped back into the window's own rectangle before the
-game reads it; the cursor layer is drawn at the real mouse.
+game reads it. The cursor layer (the cursor, an item being dragged) is drawn at the UI size around
+the real mouse, so a dragged item is as large as the scaled window's cells it goes into.
 
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
 of its source. The render thread draws that source's GPU buffer into the swap chain (scaled to the
@@ -232,7 +235,8 @@ wrongly.
 
 The file `<game>\trace`, `buffer x0 y0 x1 y1 [frames]`, logs every operation executed into that
 rectangle of that buffer for that many frames (1): what drew a pixel, in order, with its picture's
-hash and whether its redrawn version was used.
+hash and whether its redrawn version was used; a line of text with its characters, their places and
+advances.
 
 To come: a 1x 565 shadow of each GPU buffer executing the same operations with the game's own
 arithmetic (the formulas of section 4, the original pictures, the game's text bitmaps), so that a

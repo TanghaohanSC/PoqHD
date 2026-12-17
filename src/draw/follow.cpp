@@ -524,7 +524,6 @@ void dim(Buf d, Rect16 r, DimKind kind, u8 level, u16 table)
         op->level = level;
         op->table = table;
         op->r = r;
-        op->mx = op->my = op->mw = op->mh = 0;
     }
 }
 
@@ -543,8 +542,6 @@ void dim_map(Buf d, Rect16 r, const u8* map, int x0, int y0, int stride)
             return;
 
         op->dim = DimKind::map;
-        op->level = 0;
-        op->table = 0;
         op->r = { r.x0, static_cast<i16>(y), r.x1, static_cast<i16>(y + n) };
         op->mx = r.x0;
         op->my = static_cast<i16>(y);
@@ -716,7 +713,6 @@ void table_send(u16 id)
 
     op->id = id;
     table_fit(t.lut, op->m, &err);
-    op->lut = 0;
 
 #ifdef POQHD_DEV
     Blob b;
@@ -1619,7 +1615,6 @@ extern "C" void draw_blt(SURFACE* dst, const RECT* d, SURFACE* src, const RECT* 
         if (!op)
             return;
 
-        std::memset(reinterpret_cast<BYTE*>(op) + sizeof(Head), 0, sizeof(OpDraw) - sizeof(Head));
         op->src = src->gpu;
         op->pic = no_pic;
         op->cover = keyed ? Cover::key : Cover::all;

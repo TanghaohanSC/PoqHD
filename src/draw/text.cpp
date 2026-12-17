@@ -275,9 +275,6 @@ void flush()
         op->y = static_cast<i16>(y);
         op->cell = static_cast<u8>(g_line.cell);
         op->alpha = g_line.alpha;
-        op->shadow = 0;
-        op->has_shadow = 0;
-        op->pad = 0;
         op->clip = g_line.clip;
 
         for (i = first; i < n && k < m; i++)
@@ -321,7 +318,8 @@ int TC font_paint(BYTE* self, BYTE* dst, int x, int y, int ch, int fg, int edge,
     gfx3d::Inside in;
     int r = g_font_paint(self, dst, x, y, ch, fg, edge, mode, clip, font);
 
-    if (!in.outermost() || !dst)
+    /* a control character (a tab leading a tooltip's line) is not text: its place is in the others' */
+    if (!in.outermost() || !dst || (ch >= 0 && ch < 0x20))
         return r;
 
     int fi = font == -1 ? *reinterpret_cast<int*>(self + font_current) : font;

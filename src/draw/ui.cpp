@@ -133,10 +133,10 @@ int g_hit_n;
 
 struct
 {
-    bool on;
+    bool on;                    /* over a scaled window */
     float rx, ry;               /* where the mouse really is */
     int mx, my;                 /* where the game is told it is */
-    float k;
+    float k;                    /* the window's scale */
 } g_hover;
 
 int screen_w()
@@ -409,7 +409,7 @@ int TC tips_paint(BYTE* self, BYTE* dev, int pass)
     return 1;
 }
 
-/* the cursor, drawn where the game is told the mouse is: shown where it is */
+/* the cursor (with an item dragged), drawn where the game is told the mouse is: shown where it is, at the UI size */
 int TC xmouse_paint(BYTE* self, BYTE* dst)
 {
     Buf screen = active() && dst ? follow::dst_of(dst) : 0;
@@ -428,8 +428,10 @@ int TC xmouse_paint(BYTE* self, BYTE* dst)
     auto hv = g_hover;
     ReleaseSRWLockShared(&g_lock);
 
+    float k = scale_now();
+
     if (!route_extent(r).empty())
-        over_add(r, hv.on ? Place{ 1, hv.rx - hv.mx, hv.ry - hv.my } : Place{});
+        over_add(r, { k, hv.rx - hv.mx * k, hv.ry - hv.my * k });
 
     return ret;
 }
@@ -503,13 +505,13 @@ extern "C" float poqhd_ui_scale_now()
     return draw::ui::scale_now();
 }
 
-/* a point of the game's screen over a scaled window: where it is in the window's own rectangle */
+/* a point of the game's screen (the mouse): over a scaled window, where it is in the window's own rectangle */
 extern "C" void poqhd_ui_map_mouse(int* x, int* y)
 {
     using namespace draw::ui;
 
     AcquireSRWLockExclusive(&g_lock);
-    g_hover.on = false;
+    g_hover = { false, static_cast<float>(*x), static_cast<float>(*y), *x, *y, 1 };
 
     for (int i = active() ? g_hit_n - 1 : -1; i >= 0; i--)
     {
@@ -519,7 +521,8 @@ extern "C" void poqhd_ui_map_mouse(int* x, int* y)
         if (*x < dx || *x >= dx + w.w * w.at.k || *y < dy || *y >= dy + w.h * w.at.k)
             continue;
 
-        g_hover = { w.at.k != 1.0f, static_cast<float>(*x), static_cast<float>(*y), 0, 0, w.at.k };
+        g_hover.on = w.at.k != 1.0f;
+        g_hover.k = w.at.k;
         *x = std::clamp(w.x + static_cast<int>((*x - dx) / w.at.k), w.x, w.x + w.w - 1);
         *y = std::clamp(w.y + static_cast<int>((*y - dy) / w.at.k), w.y, w.y + w.h - 1);
         g_hover.mx = *x;
