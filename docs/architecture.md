@@ -135,18 +135,44 @@ between cell centres (`light_smooth=2`), or the original's per cell (`0`). The e
 (`effect_glow`) is a GPU blend of the 50% effect draws. Neither changes the game's own pixels any
 more: where the game's drawing runs (the development build), it is the original's.
 
-## 7. Presenting and overlays
+## 7. The UI, and presenting
 
-At `present`, the render thread draws the presented GPU buffer into the swap chain (scaled to the window,
-the screen's shape kept), then: the UI windows when the UI is scaled (below), the weather, the
-cursor, the FPS counter; a video replaces the scene. Frames the render thread cannot show in time are
-not shown, but their operations are executed (the GPU buffers are persistent).
+The game composes its UI into the screen buffer with the world: every top-level window (a
+CDialogBox in CUIWinManager's z-order list) paints itself into its own buffer, which
+CDialogBox::Paint copies onto the screen (CGfxRenderDevice::Paint; StretchPaint while it opens or
+closes); a translucent window first copies the screen under it into a scratch buffer, darkens it
+there (DeclineByPixelShade) and pastes it back; tooltips (CToolTipManager, the NPC speech box
+among them) and the cursor with a dragged item (XMOUSE) draw straight into the screen after the
+windows.
 
-**UI scale.** With a UI size above 100%, a window's paint onto the screen is left out; instead the
-window's own GPU buffer is drawn at present, at the UI scale, over a `dim` of what is under it (its
-translucent background). Tooltips and the cursor, which the game draws into the screen, are drawn
-into GPU buffers of their own (their operations diverted while they are painted), shown at the UI
-scale at the mouse.
+**Routes.** The game's drawing of all this is left as it is. While a piece of UI is painted, the
+operations into the screen carry its route, and the GPU executes them into that piece instead of
+the screen's GPU buffer:
+
+* a window's copy onto the screen → the window's layer: its own GPU buffer, shown at present;
+* a translucent background's darkening → a `dim` under the window's layer, as the window shows;
+  the scratch copy and its paste back are not executed;
+* a tooltip's operations → a tooltip layer; the cursor's → the cursor layer.
+
+The development check executes every operation as the game did, routes ignored: its shadows stay
+the game's screen buffer.
+
+**Scale.** A layer is shown at the UI size, around an anchor chosen by the third of the screen its
+window rests in (left, centre, right; top, middle, bottom), so windows in one region keep their
+arrangement; a window larger than the screen at that size is shown as large as fits; a resting
+window is kept on the screen. A hover tooltip of a scaled window is shown by the real mouse, at that
+window's scale. Full-screen windows are not layers. Every GPU buffer has a scale of its own: a
+window's GPU buffer is made at K × the UI size (rounded up), so a scaled window is as sharp as the
+world; tooltips and the cursor, whose operations are kept for the frame, are executed at present
+straight onto the frame at their scale (their translucency over what is really under them).
+
+**Mouse.** A point over a scaled window is mapped back into the window's own rectangle before the
+game reads it; the cursor layer is drawn at the real mouse.
+
+**Present.** The render thread draws the screen's GPU buffer into the swap chain (scaled to the
+window, its shape kept), then the layers in the game's order with their dims, the tooltips, the
+weather, the cursor, the FPS counter; a video replaces the scene. A frame the render thread cannot
+show in time is not shown, but its operations are executed (the GPU buffers are persistent).
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, at K.
@@ -158,7 +184,8 @@ or the device is lost, the GPU buffers are made again by the game drawing again:
 
 * the world: the scene's `Invalidate(NULL)` (the game's own whole-world repaint);
 * the back buffer, dialogue and tooltip buffers: drawn again every frame or every use;
-* UI windows: the window manager's repaint of all windows (to be found);
+* UI windows: the window manager's repaint of all windows (to be found), also when the UI size
+  changes their scale;
 * a lost device: the primary reported lost, so the game restores and repaints as DirectDraw games do.
 
 Until a GPU buffer is made again at the new K, the old one is drawn scaled. The development build logs a
@@ -185,27 +212,33 @@ saved as BMPs. A difference means a call not followed, or followed wrongly.
 
 C++23 (clang, libc++, no exceptions, no RTTI), in `src/draw/`:
 
-* `ops.hpp`: the operation records and the stream (game thread → render thread).
+* `ops.hpp`, `stream.cpp`: the operation records and the stream (game thread → render thread).
+* `gfx3d.hpp`, `gfx3d.cpp`: Gfx3D's object layout, taking its functions over at their thunks.
 * `follow.cpp`: the hooks on Gfx3D, the light painters and DirectDraw → operations; buffers → GPU buffers.
 * `pictures.cpp`: picture entries, hashes, redrawn versions (packs, own files), lifetime.
 * `text.cpp`: lines of text from the characters painted.
-* `gpu.cpp`: the render thread's executor: GPU buffers, batches, atlas, shaders, present, overlays.
+* `ui.cpp`: the window manager, routes, layers, the UI scale, the mouse over scaled windows.
+* `gpu.cpp`: the render thread's executor: GPU buffers, batches, atlas, shaders, present, layers.
 * `check.cpp` (development): shadows, the 1x forms, the comparison.
 
 The DirectDraw emulation, audio, video, settings and the menus' layout stay C.
 
 Removed with this design: record lists and everything around them (carrying, covering, pruning,
 losing, patch pictures, joined pieces), the squares the game's frame showed through, the frame
-slots' record copies, the menus' overlay of redrawn pictures over the frame, pixel diffs for
-tooltips and the cursor, PoqHD's CPU lighting and glow in the game's pixels, `gpu_draw=0`.
+slots' record copies, the menus' overlay of redrawn pictures over the frame, the UI windows' pixel
+copies and the window paints left out of the game's screen, pixel diffs and undoing for tooltips
+and the cursor, PoqHD's CPU lighting and glow in the game's pixels, `gpu_draw=0`.
 
 ## 12. Stages
 
-1. Operations, GPU buffers, present; the modes the game uses in play (keyed, opaque, 50%, levels,
-   alpha, fills, text, the light painters, copies, Blt); the check. The world view and the menus
-   drawn entirely on the GPU.
-2. Every remaining mode and primitive of section 4, decoded and checked.
-3. UI scale, tooltips, cursor, thumbnails, glow.
-4. K changes and lost devices.
-5. The release build without the game's own drawing (section 9); the iGPU's and the CPU's load
+1. Operations, GPU buffers, present with the UI (windows and their translucent backgrounds at the
+   UI size, tooltips, the cursor, the mouse); the modes the game uses in play (keyed, opaque, 50%,
+   levels, alpha, fills, text, the light painters, copies, Blt); the check. The world view, the
+   UI and the menus drawn entirely on the GPU.
+2. Every remaining mode and primitive of section 4, decoded and checked; glow; thumbnails.
+3. K and UI size changes, lost devices.
+4. The release build without the game's own drawing (section 9); the iGPU's and the CPU's load
    measured and tuned.
+
+Sound is taken over the same way, on its own (`docs/audio.md`): the game's sound library (Mfx), its
+music and the videos' sound on one engine.

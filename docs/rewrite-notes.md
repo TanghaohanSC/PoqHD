@@ -11,8 +11,17 @@ Working notes for the rewrite described in `architecture.md`. Decisions, facts f
   COM friction), not MSVC (not installed; clang more conformant; PDB possible with -gcodeview).
   C modules unrelated to drawing stay C. render_d3d11.cpp moves to C++23 too.
 * "Twin" is renamed "GPU buffer" (one per game buffer).
-* Release build eventually does NOT run the game's software drawing (stage 5); dev build runs it as
+* Release build eventually does NOT run the game's software drawing (stage 4); dev build runs it as
   the check's reference.
+* The original's bugs are corrected on the GPU; only the check's 1x shadows reproduce its arithmetic.
+  Every correction listed in the docs.
+* The UI framework is part of the core (stage 1), not a later stage: routes during the window
+  manager / tooltips / cursor paints, layers at present, per-buffer scale (windows at K x UI size).
+  Keeps the old UI's knowledge (window list, anchors, dims, hover tooltip, mouse mapping).
+* Sound taken over the same way, as its own track after drawing stage 1: docs/audio.md.
+* 64-bit: the game stays 32-bit (SteamStub, no source); operations hold no game pointers (blobs by
+  number) so the executor can later move to a 64-bit process (shared memory stream, shared texture
+  presented in the game process). Not before drawing stage 4.
 
 ## Facts
 
@@ -46,8 +55,8 @@ Working notes for the rewrite described in `architecture.md`. Decisions, facts f
 
 ## Status
 
-* [x] Design (architecture.md), branch gpu-draw pushed.
-* [ ] Stage 1 — next: write src/draw/ops.hpp (operation records, chunked SPSC stream),
-  src/draw/gfx3d.hpp (layout constants, thunk patching), port pictures (hdart.c 1..1370: avail
-  files, packs, loaders, rgba_reduce, by-hash table, paper table, xbm, page backgrounds,
-  redrawn files) to src/draw/pictures.cpp with immutable entries.
+* [x] Design (architecture.md, audio.md), branch gpu-draw pushed.
+* [ ] Stage 1: done: ops.hpp + stream.cpp (blobs), gfx3d.hpp/.cpp, pictures.hpp/.cpp (syntax-checked,
+  not linked: poqhd_hdart.c still defines the same C exports). Next: follow.cpp (buffers registry,
+  Gfx3D thunk hooks -> ops), ui.cpp (from poqhd_ui.c: routes, layers), text.cpp, gpu.cpp executor,
+  check.cpp; then delete poqhd_hdart.c, poqhd_ui.c, record lists, frame slots, and link.
