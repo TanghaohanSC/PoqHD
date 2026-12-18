@@ -4,14 +4,17 @@
  * positions; at 4K a raindrop is a solid 4x20 bar. Here the two paint
  * functions record the particles instead (position, velocity, the colour of
  * the sprite the game built for them) and the GPU draws them at the display's
- * resolution: raindrops as thin translucent streaks along their direction of
- * fall, as long as the distance they cover in a tick (motion blur), snowflakes
- * as soft round flakes.
+ * resolution: raindrops as thin streaks along their direction of fall, as long
+ * as the distance they cover in a tick (motion blur), as light at the head as
+ * the game's drop is at its lower end and fading to the tail as its sprite
+ * does; snowflakes as soft round flakes, half as strong where the game's 3x3
+ * flake ends.
  *
- * The particles of a frame go with the frame the game shows (draw::frame), so
- * they always match the picture. Snow retires flakes whose paint call drew
- * nothing; that result (on screen or not) is computed exactly as Paint does.
- * weather_hd=0 keeps the original drawing.
+ * They are drawn where the game paints its own, into the same buffer at that
+ * point of the frame: what the game draws after them (a cutscene's black bars,
+ * the windows) is over them as it is over the original's. Snow retires flakes
+ * whose paint call drew nothing; that result (on screen or not) is computed
+ * exactly as Paint does. weather_hd=0 keeps the original drawing.
  *
  * Their number the game picks for 640, 800 and 1024 wide screens: here by the
  * picture's area, as dense as the original's.
@@ -27,7 +30,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <vector>
 
 namespace weather
@@ -61,26 +63,23 @@ static_assert(sizeof(Drop) == 0x34);
 using Paint = void __thiscall(BYTE* self, BYTE* dst);
 using SetAmount = int __thiscall(BYTE* self, int percent);
 using Colour = std::array<float, 3>;
-using Clock = std::chrono::steady_clock;
+using draw::Particle;
 
 Paint* g_rain_paint;
 Paint* g_snow_paint;
 SetAmount* g_set_amount;
 
-std::vector<Particle> g_pending;    /* painted since the last frame */
-std::vector<Particle> g_shown;
-bool g_painted;                     /* a weather paint ran since the last frame */
-Clock::time_point g_last_paint;
+std::vector<Particle> g_particles;      /* of the paint being made */
 
-/* the mean colour of a particle's sprite, black its colour key */
-Colour sprite_colour(BYTE* sprite)
+/* the mean colour of a particle's sprite, black its colour key; last_row: of its last row only */
+Colour sprite_colour(BYTE* sprite, bool last_row = false)
 {
     /* the game fills it pixel by pixel (SetPixel): drawn on the GPU */
     int pitch, n = 0;
     const BYTE* pixels = sprite ? draw::pixels(sprite, &pitch) : nullptr;
     Colour sum = {};
 
-    for (int y = 0; pixels && y < gfx3d::height(sprite); y++)
+    for (int y = last_row && pixels ? gfx3d::height(sprite) - 1 : 0; pixels && y < gfx3d::height(sprite); y++)
         for (int x = 0; x < gfx3d::width(sprite); x++)
             if (WORD c = at<WORD>(pixels, y * pitch + x * 2))
             {
@@ -109,20 +108,19 @@ bool on_screen(const BYTE* dst, const Drop& d)
     return x1 > x0 && y1 > y0;
 }
 
-void add(const Particle& p)
-{
-    if (g_pending.size() < max_particles)
-        g_pending.push_back(p);
-}
-
 /* what a paint of the weather's draws: all its drops */
 std::span<Drop> drops(BYTE* self, int count)
 {
     Drop* first = at<Drop*>(self, 8);
 
-    g_painted = true;
-    g_last_paint = Clock::now();
     return { first, static_cast<std::size_t>(first && count > 0 ? count : 0) };
+}
+
+/* the paint's particles drawn into dst, clipped as the game's are */
+void draw_into(BYTE* dst)
+{
+    draw::particles(dst, &at<int>(exe, clip_at), g_particles);
+    g_particles.clear();
 }
 
 void __thiscall rain_paint(BYTE* self, BYTE* dst)
@@ -130,10 +128,11 @@ void __thiscall rain_paint(BYTE* self, BYTE* dst)
     if (!g_config.weather_hd)
         return g_rain_paint(self, dst);
 
+    /* a drop's sprite grows lighter downwards: the streak's colour its last row's */
     std::array<Colour, 3> colours;
 
     for (int type = 0; type < 3; type++)
-        colours[type] = sprite_colour(at<BYTE*>(self, 0x1C + type * 4));
+        colours[type] = sprite_colour(at<BYTE*>(self, 0x1C + type * 4), true);
 
     for (const Drop& d : drops(self, at<int>(self, 4)))
     {
@@ -149,8 +148,10 @@ void __thiscall rain_paint(BYTE* self, BYTE* dst)
         float dx = static_cast<float>(slow ? 0 : d.vx), dy = static_cast<float>(slow ? d.h : d.vy);
         auto [r, g, b] = colours[d.type];
 
-        add({ { x - dx, y - dy }, { x, y }, d.w * 0.6f, 0, {}, { r, g, b, 0.55f } });
+        g_particles.push_back({ { x - dx, y - dy }, { x, y }, d.w * 0.6f, 0, {}, { r, g, b, 0.9f } });
     }
+
+    draw_into(dst);
 }
 
 /* a flake drawn nowhere dies */
@@ -171,8 +172,10 @@ void __thiscall snow_paint(BYTE* self, BYTE* dst)
 
         float x = d.x + d.w * 0.5f, y = d.y + d.h * 0.5f;
 
-        add({ { x, y }, { x, y }, std::max(d.w, d.h) * 0.65f, 1, {}, { r, g, b, 0.9f } });
+        g_particles.push_back({ { x, y }, { x, y }, static_cast<float>(std::max(d.w, d.h)), 1, {}, { r, g, b, 0.9f } });
     }
+
+    draw_into(dst);
 }
 
 /* the drops' number for a strength in percent: the game's for a wide screen is 1024x768's */
@@ -188,25 +191,6 @@ int __thiscall set_amount(BYTE* self, int percent)
     return result;
 }
 
-}
-
-std::span<const Particle> frame()
-{
-    /*
-     * Only a frame that painted weather replaces the particles, and they go
-     * away once no weather has been painted for a while (it stopped, another
-     * scene).
-     */
-    if (g_painted)
-    {
-        std::swap(g_shown, g_pending);
-        g_pending.clear();
-        g_painted = false;
-    }
-    else if (Clock::now() - g_last_paint > std::chrono::milliseconds(100))
-        g_shown.clear();
-
-    return g_shown;
 }
 
 void init()

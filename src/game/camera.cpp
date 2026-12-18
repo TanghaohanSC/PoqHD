@@ -17,8 +17,11 @@ namespace
 
 /*
  * The pan (0xAEBC50) steps with OmUtil's MoveForAngle, which truncates cos * v
- * and sin * v toward zero. Only that call is redirected: projectiles keep their
- * exact paths.
+ * and sin * v toward zero: a small step every tick, so its direction is lost.
+ * Only that call is redirected. The game's other calls are jumps of a whole
+ * cell (64) and places set once, where the truncation is nothing; what flies
+ * (CFlyEffect and its kind) keeps a place and a speed of its own in floats
+ * and arrives after an exact count of ticks.
  */
 constexpr DWORD step_call = 0x5BD28;    /* call [MoveForAngle] */
 

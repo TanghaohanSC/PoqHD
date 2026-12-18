@@ -9,8 +9,12 @@
  * or OutInt paints: each character twice, a shadow (the same character one
  * pixel right and down, of another colour) just before it. Its advances are those
  * of the font it is drawn in, so the game lays out, aligns and boxes the real
- * text; the font's CJK characters are as large as the game font's (measured
- * from its files, font\*.fnt).
+ * text; the font's CJK characters are as tall as the game font's, or where
+ * that makes them wider than the game font's (a script wider than tall) as
+ * wide, and its punctuation marks take a whole em or their ink's room as the
+ * game font's do (all measured from its files, font\*.fnt): the game's
+ * dialogs are boxed for text set so ("属性升级点数：" in 95 pixels, which a
+ * whole em for its colon does not fit in).
  */
 #include "draw/draw.hpp"
 #include "draw/follow.hpp"
@@ -37,7 +41,7 @@ namespace
 
 /* CFontBuffer */
 constexpr int font_current = 0x870;     /* its font index */
-constexpr int font_sbmp = 0x874;        /* the SBMP a character is built in */
+constexpr int font_sbmp = 0x874;        /* the SBMP a character is built in (a member, not a pointer to one) */
 
 constexpr int max_cell = 64;
 
@@ -61,16 +65,20 @@ constexpr std::wstring_view cjk_body =
     L"国经验的一是了我人有在中大不这上们来到说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实";
 
 std::array<float, max_cell> g_em;
+std::array<font::Marks, max_cell> g_marks;
 
 /*
  * The game's fonts (font\*.fnt): a 0xB4 byte head (cell height at 0x66, a
  * row's bytes at 0x68, a character's bytes at 0x69), then a bitmap per UTF-16
- * code (rows of bits, 0 where there is ink).
+ * code (rows of bits, 0 where there is ink), then two bytes per code, the
+ * first its advance.
  */
 struct GameFont
 {
     int cell;
     int top, bottom;        /* the rows its CJK characters' ink is on */
+    int advance;            /* an ideograph's, 0: not known */
+    font::Marks marks;      /* tight: a comma has less than half an ideograph's advance */
 };
 
 std::optional<GameFont> measure(const std::filesystem::path& file)
@@ -86,7 +94,13 @@ std::optional<GameFont> measure(const std::filesystem::path& file)
     if (!row || !bytes || data->size() < head + 0x10000 * bytes)
         return {};
 
-    GameFont font = { at<u16>(data->data(), 0x66), 255, 0 };
+    GameFont font = { at<u16>(data->data(), 0x66), 255, 0, 0, font::Marks::whole };
+
+    if (auto advances = std::span(*data).subspan(head + 0x10000 * bytes); advances.size() >= 0x20000)
+    {
+        font.advance = advances[2 * cjk_body.front()];
+        font.marks = advances[2 * L'，'] * 2 < font.advance ? font::Marks::tight : font::Marks::whole;
+    }
 
     for (wchar_t ch : cjk_body)
     {
@@ -124,7 +138,7 @@ int __thiscall cx_font(BYTE* self, int ch, int font)
 
     if (line[ch] == unknown)
     {
-        float w = font::advance(static_cast<wchar_t>(ch), em);
+        float w = font::advance(static_cast<wchar_t>(ch), em, g_marks[cell]);
 
         line[ch] = w < 0 ? none : static_cast<u8>(std::min(static_cast<int>(w + 0.5f), 253) + 1);
     }
@@ -145,11 +159,7 @@ std::unordered_map<u64, GlyphPic> g_glyphs;     /* by font, character and colour
 /* the glyph the paint just made unpacked into the font's SBMP (UnpackBitmap writes its pixels: no Build) */
 Pic glyph_pic(BYTE* font, int ch, int fg, int edge, int index)
 {
-    BYTE* sbmp = at<BYTE*>(font, font_sbmp);
-
-    if (!sbmp)
-        return no_pic;
-
+    BYTE* sbmp = font + font_sbmp;
     u64 key = static_cast<u64>(index & 0xFFFF) << 48 | static_cast<u64>(ch & 0xFFFF) << 32 | static_cast<u32>(fg & 0xFFFF) << 16 |
         static_cast<u32>(edge & 0xFFFF);
     auto known = g_glyphs.find(key);
@@ -288,7 +298,7 @@ u8 alpha_of(int mode, const BYTE* sbmp)
         return 8;
 
     case 0x280:
-        return sbmp ? static_cast<u8>(std::clamp(at<int>(sbmp, gfx3d::level16), 0, 16)) : 16;
+        return static_cast<u8>(std::clamp(at<int>(sbmp, gfx3d::level16), 0, 16));
 
     default:
         if (static int logged; dev_build && mode && mode != logged)
@@ -311,9 +321,9 @@ int __thiscall font_paint(BYTE* self, BYTE* dst, int x, int y, int ch, int fg, i
     if (!in.outermost() || !dst || (ch >= 0 && ch < 0x20))
         return advance;
 
-    BYTE* sbmp = at<BYTE*>(self, font_sbmp);
+    const BYTE* sbmp = self + font_sbmp;
     Rect16 clip16 = follow::clip_of(dst, clip);
-    bool painted = sbmp && !follow::meet(clip16, x, y, gfx3d::width(sbmp), gfx3d::height(sbmp)).empty();
+    bool painted = !follow::meet(clip16, x, y, gfx3d::width(sbmp), gfx3d::height(sbmp)).empty();
     Style style = { dst, follow::dst_of(dst), font_cell(self, font), alpha_of(mode, sbmp) };
 
     if (!g_paints.empty() && (style != g_style || g_paints.size() == max_characters))
@@ -392,6 +402,11 @@ float em_of(int cell)
     return cell > 0 && cell < max_cell ? g_em[cell] : 0;
 }
 
+font::Marks marks_of(int cell)
+{
+    return cell > 0 && cell < max_cell ? g_marks[cell] : font::Marks::whole;
+}
+
 void init()
 {
     g_font_paint = gfx3d::take("?Paint@CFontBuffer@@QAEHPAVDBUF@@HHHHHKPBVGRECT@@H@Z", font_paint);
@@ -411,14 +426,21 @@ void init()
         return;
 
     /* the game's fonts' sizes, before either thread asks */
-    float ink = font::ink_height(cjk_body);
+    const float ink = font::ink_height(cjk_body), wide = font::advance(cjk_body.front(), 1, font::Marks::whole);
 
     for (const wchar_t* name : { L"13Point.fnt", L"16Point.fnt", L"24Point.fnt" })
         if (auto font = ink > 0 ? measure(g_config.game / L"font" / name) : std::nullopt)
         {
-            g_em[font->cell] = static_cast<float>(font->bottom - font->top) / ink * g_config.text_scale;
-            log_line("text: {}: {} high, CJK on rows {}-{}, drawn at {:.1f}", utf8(name), font->cell, font->top, font->bottom - 1,
-                g_em[font->cell]);
+            float em = static_cast<float>(font->bottom - font->top) / ink;
+
+            /* an ideograph's advance, a whole number of pixels to the game, is not to be more than the game font's */
+            if (font->advance && wide > 0 && static_cast<int>(em * wide + 0.5f) > font->advance)
+                em = font->advance / wide;
+
+            g_em[font->cell] = em * g_config.text_scale;
+            g_marks[font->cell] = font->marks;
+            log_line("text: {}: {} high, CJK on rows {}-{}, drawn at {:.1f}, its marks {}", utf8(name), font->cell, font->top,
+                font->bottom - 1, g_em[font->cell], font->marks == font::Marks::tight ? "tight" : "on a whole em");
         }
 }
 

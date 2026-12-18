@@ -5,9 +5,10 @@
 #include "base/log.hpp"
 #include "base/text.hpp"
 
-#include <dwrite_2.h>
+#include <dwrite_3.h>
 
 #include <algorithm>
+#include <filesystem>
 
 namespace draw::font
 {
@@ -15,7 +16,7 @@ namespace draw::font
 namespace
 {
 
-com_ptr<IDWriteFactory2> g_factory;
+com_ptr<IDWriteFactory5> g_factory;
 com_ptr<IDWriteTextFormat> g_format;
 com_ptr<IDWriteFontFace> g_font;                    /* the text's, as opened (the game's thread measures with it too) */
 std::vector<com_ptr<IDWriteFontFace>> g_faces;      /* those layouts drew with (the render thread's) */
@@ -30,17 +31,50 @@ int face_index(IDWriteFontFace* face)
     return static_cast<int>(at - g_faces.begin());
 }
 
-/* the font of a family nearest the weight */
-com_ptr<IDWriteFontFace> family_face(const wchar_t* family, DWRITE_FONT_WEIGHT weight)
+/*
+ * The fonts PoqHD brings (PoqHD\fonts), a collection of their own: they are
+ * not installed. GDI has them for this process too, where the input method's
+ * window is given the text's font by its name. Null: none there.
+ */
+com_ptr<IDWriteFontCollection1> brought()
 {
-    com_ptr<IDWriteFontCollection> fonts;
+    com_ptr<IDWriteFontSetBuilder1> builder;
+    com_ptr<IDWriteFontSet> set;
+    com_ptr<IDWriteFontCollection1> fonts;
+    std::error_code error;
+    int files = 0;
+
+    if (FAILED(g_factory->CreateFontSetBuilder(builder.put())))
+        return nullptr;
+
+    for (const auto& f : std::filesystem::directory_iterator(g_config.game / L"PoqHD" / L"fonts", error))
+    {
+        com_ptr<IDWriteFontFile> file;
+
+        /* a file that is not a font is not added */
+        if (FAILED(g_factory->CreateFontFileReference(f.path().c_str(), nullptr, file.put())) || FAILED(builder->AddFontFile(file.get())))
+            continue;
+
+        AddFontResourceExW(f.path().c_str(), FR_PRIVATE, nullptr);
+        files++;
+    }
+
+    if (files && SUCCEEDED(builder->CreateFontSet(set.put())))
+        g_factory->CreateFontCollectionFromFontSet(set.get(), fonts.put());
+
+    return fonts;
+}
+
+/* the font of a family in a collection nearest the weight */
+com_ptr<IDWriteFontFace> family_face(IDWriteFontCollection* fonts, const wchar_t* family, DWRITE_FONT_WEIGHT weight)
+{
     com_ptr<IDWriteFontFamily> found;
     com_ptr<IDWriteFont> font;
     com_ptr<IDWriteFontFace> face;
     UINT32 index = 0;
     BOOL exists = FALSE;
 
-    if (SUCCEEDED(g_factory->GetSystemFontCollection(fonts.put(), FALSE)) &&
+    if (fonts &&
         SUCCEEDED(fonts->FindFamilyName(family, &index, &exists)) && exists &&
         SUCCEEDED(fonts->GetFontFamily(index, found.put())) &&
         SUCCEEDED(found->GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, font.put())))
@@ -65,6 +99,25 @@ bool glyph_metrics(wchar_t ch, DWRITE_GLYPH_METRICS* m)
 
     return ready() && SUCCEEDED(g_font->GetGlyphIndices(&code, 1, &gid)) && gid &&
         SUCCEEDED(g_font->GetDesignGlyphMetrics(&gid, 1, m, FALSE));
+}
+
+/* what a character's glyph is set without, before and after its ink (of an em) */
+struct Sides
+{
+    float before = 0, after = 0;
+};
+
+/* a mark set on a whole em, tight: all of its empty sides but a sixteenth of an em each */
+Sides cut_from(wchar_t ch, const DWRITE_GLYPH_METRICS& m, Marks marks)
+{
+    constexpr float kept = 1.0f / 16;
+    const float em = design().designUnitsPerEm;
+    WORD type = 0;
+
+    if (marks != Marks::tight || m.advanceWidth < em || !GetStringTypeW(CT_CTYPE1, &ch, 1, &type) || !(type & C1_PUNCT))
+        return {};
+
+    return { std::max(m.leftSideBearing / em - kept, 0.0f), std::max(m.rightSideBearing / em - kept, 0.0f) };
 }
 
 /* the glyphs a layout draws: where they are, which characters they are of (used on the stack: not counted) */
@@ -138,7 +191,7 @@ private:
 
 bool open()
 {
-    HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory2), g_factory.put_unknown());
+    HRESULT hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory5), g_factory.put_unknown());
 
     if (FAILED(hr))
     {
@@ -147,20 +200,25 @@ bool open()
     }
 
     auto weight = static_cast<DWRITE_FONT_WEIGHT>(g_config.text_weight);
+    com_ptr<IDWriteFontCollection1> own = brought(), windows;
 
-    for (const wchar_t* family : { g_config.text_font.c_str(), L"Microsoft YaHei", L"SimSun" })
-    {
-        auto face = family_face(family, weight);
+    g_factory->GetSystemFontCollection(FALSE, windows.put(), FALSE);
 
-        if (!face || FAILED(g_factory->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16,
-                L"zh-cn", g_format.put())))
-            continue;
+    /* the settings' font, else the one PoqHD brings, else Windows' own; each among PoqHD's files first */
+    for (const wchar_t* family : { g_config.text_font.c_str(), default_family, L"Microsoft YaHei", L"SimSun" })
+        for (IDWriteFontCollection* fonts : { own.get(), windows.get() })
+        {
+            auto face = family_face(fonts, family, weight);
 
-        g_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        g_font = std::move(face);
-        log_line("font: {}, weight {}", utf8(family), g_config.text_weight);
-        return true;
-    }
+            if (!face || FAILED(g_factory->CreateTextFormat(family, fonts, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16,
+                    L"zh-cn", g_format.put())))
+                continue;
+
+            g_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            g_font = std::move(face);
+            log_line("font: {}{}, weight {}", utf8(family), fonts == windows.get() ? "" : " (PoqHD\\fonts)", g_config.text_weight);
+            return true;
+        }
 
     log_line("font: {} not found", utf8(g_config.text_font));
     return false;
@@ -196,14 +254,19 @@ float ink_height(std::wstring_view characters)
     return top > bottom ? (top - bottom) / design().designUnitsPerEm : 0;
 }
 
-float advance(wchar_t ch, float em)
+float advance(wchar_t ch, float em, Marks marks)
 {
     DWRITE_GLYPH_METRICS m;
 
-    return glyph_metrics(ch, &m) ? m.advanceWidth * em / design().designUnitsPerEm : -1;
+    if (!glyph_metrics(ch, &m))
+        return -1;
+
+    const Sides cut = cut_from(ch, m, marks);
+
+    return (static_cast<float>(m.advanceWidth) / design().designUnitsPerEm - cut.before - cut.after) * em;
 }
 
-Line layout(std::wstring_view text, float em)
+Line layout(std::wstring_view text, float em, Marks marks)
 {
     com_ptr<IDWriteTextLayout> layout;
     DWRITE_TEXT_METRICS m = {};
@@ -217,6 +280,13 @@ Line layout(std::wstring_view text, float em)
 
     line.starts.assign(text.size() + 1, unknown);
     layout->SetFontSize(em, { 0, static_cast<UINT32>(text.size()) });
+
+    /* the marks as advance() measures them */
+    if (const auto spaced = marks == Marks::tight ? layout.try_query<IDWriteTextLayout1>() : nullptr)
+        for (UINT32 i = 0; i < text.size(); i++)
+            if (DWRITE_GLYPH_METRICS m; glyph_metrics(text[i], &m))
+                if (const Sides cut = cut_from(text[i], m, marks); cut.before > 0 || cut.after > 0)
+                    spaced->SetCharacterSpacing(-cut.before * em, -cut.after * em, 0, { i, 1 });
 
     Collector collector(line);
 
@@ -247,7 +317,7 @@ Ink raster(int face, std::uint16_t gid, float em, float phase)
     com_ptr<IDWriteGlyphRunAnalysis> analysis;
     RECT box = {};
 
-    if (FAILED(g_factory->CreateGlyphRunAnalysis(&run, nullptr, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_MEASURING_MODE_NATURAL,
+    if (FAILED(g_factory->CreateGlyphRunAnalysis(&run, nullptr, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, DWRITE_MEASURING_MODE_NATURAL,
             DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, phase, 0, analysis.put())) ||
         FAILED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &box)) || IsRectEmpty(&box))
         return {};

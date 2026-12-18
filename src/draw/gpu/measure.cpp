@@ -25,8 +25,8 @@ namespace
 
 const char* name_of(Kind k)
 {
-    constexpr const char* names[] = { "create", "release", "hold", "draw", "stretch", "fill", "pixels", "dim", "text", "table", "grid",
-        "present", "shot", "pull", "check" };
+    constexpr const char* names[] = { "create", "release", "hold", "draw", "stretch", "fill", "pixels", "dim", "text", "particles", "table",
+        "grid", "present", "shot", "pull", "check" };
 
     return names[static_cast<int>(k)];
 }
@@ -102,6 +102,13 @@ std::string words(const Head* h)
     case Kind::text:
         return s + words(*reinterpret_cast<const OpText*>(h));
 
+    case Kind::particles:
+    {
+        auto& op = *reinterpret_cast<const OpParticles*>(h);
+
+        return s + std::format("{} particles clip {}", op.n, words(op.clip));
+    }
+
     default:
         return s + words(extent(h));
     }
@@ -146,7 +153,7 @@ using Clock = std::chrono::steady_clock;
 using Query = com_ptr<ID3D11Query>;
 
 constexpr int stages = static_cast<int>(Stage::end);
-constexpr const char* stage_names[stages] = { "operations", "scene", "weather", "layers", "the rest" };
+constexpr const char* stage_names[stages] = { "operations", "scene", "layers", "the rest" };
 
 Query query(D3D11_QUERY kind)
 {

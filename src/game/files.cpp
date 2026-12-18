@@ -4,13 +4,19 @@
 #include "base/log.hpp"
 #include "base/patch.hpp"
 #include "base/text.hpp"
+#include "game/library.hpp"
 #include "game/menus.hpp"
+#include "game/scenes.hpp"
 #include "game/tables.hpp"
+#include "game/texts.hpp"
 #include "game/thumbs.hpp"
 
 #include <wil/resource.h>
 
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <io.h>
 #include <optional>
 #include <string>
 
@@ -21,17 +27,40 @@ namespace
 {
 
 using Open = FILE* __cdecl(const char* name, const char* mode);
-using Change = std::optional<std::string>(std::string_view name, std::string_view text);
+/* a stream's file (std::ifstream) is opened by this of the C++ library, with the stream's mode (std::ios_base::openmode) */
+using OpenStream = FILE* __cdecl(const char* name, int mode, int protection);
+
+constexpr const char* open_stream_name = "?_Fiopen@std@@YAPAU_iobuf@@PBDHH@Z";
+constexpr int stream_in = 1, stream_out = 2, stream_binary = 0x20;
+
+/* what changes a file, read as text: under the key the game's settings and tables are kept by, or plain */
+struct Change
+{
+    std::optional<std::string> (*make)(std::string_view name, std::string_view text);
+    bool keyed;
+};
 
 constexpr char key = 0x78;
 
-/* what changes the file with this name; null: nothing */
-Change* change_of(const std::string& name)
+/* what changes the file with this name; none: nothing */
+Change change_of(const std::string& name)
 {
     if (_stricmp(name.c_str(), "DialogInfo.ini") == 0)
-        return menus::lay_out;
+        return { menus::lay_out, true };
 
-    return tables::mends(name) ? tables::mend : nullptr;
+    if (tables::mends(name))
+        return { tables::mend, true };
+
+    if (scenes::mends(name))
+        return { scenes::mend, false };
+
+    if (library::lists(name))
+        return { library::list, false };
+
+    if (texts::mends(name))
+        return { texts::mend, false };
+
+    return {};
 }
 
 void apply_key(std::string& text)
@@ -40,26 +69,31 @@ void apply_key(std::string& text)
         c ^= key;
 }
 
-/* the file as it is changed, null: as it is */
-FILE* changed(const std::filesystem::path& file)
+/*
+ * The file as it is changed, null: as it is. Read as the game asked to read
+ * it: as text (its plain files: a line's end is \n to it) or as it is.
+ */
+FILE* changed(const std::filesystem::path& file, bool as_text)
 {
     const std::string name = utf8(file.filename().native());
-    Change* change = change_of(name);
-    auto data = change ? read_file(file) : std::nullopt;
+    const Change change = change_of(name);
+    auto data = change.make ? read_file(file) : std::nullopt;
 
     if (!data)
         return nullptr;
 
     std::string text(data->begin(), data->end());
 
-    apply_key(text);
+    if (change.keyed)
+        apply_key(text);
 
-    auto result = change(name, text);
+    auto result = change.make(name, text);
 
     if (!result)
         return nullptr;
 
-    apply_key(*result);
+    if (change.keyed)
+        apply_key(*result);
 
     wil::unique_file temporary(std::tmpfile());
 
@@ -70,6 +104,10 @@ FILE* changed(const std::filesystem::path& file)
     }
 
     std::rewind(temporary.get());
+
+    if (as_text)
+        _setmode(_fileno(temporary.get()), _O_TEXT);
+
     return temporary.release();
 }
 
@@ -82,7 +120,7 @@ template <int Module> FILE* __cdecl open(const char* name, const char* mode)
     {
         const std::filesystem::path file = game_path(name);
 
-        if (FILE* f = changed(file))
+        if (FILE* f = changed(file, !std::strchr(mode, 'b')))
             return f;
 
         thumbs::read(file);
@@ -99,12 +137,28 @@ template <int Module> void follow(const char* module)
         log_line("files: {}'s fopen not found, its files read as they are", module);
 }
 
+OpenStream* g_open_stream;
+
+FILE* __cdecl open_stream(const char* name, int mode, int protection)
+{
+    if (name && (mode & stream_in) && !(mode & stream_out))
+        if (FILE* f = changed(game_path(name), !(mode & stream_binary)))
+            return f;
+
+    return g_open_stream(name, mode, protection);
+}
+
 }
 
 void init()
 {
     follow<0>("POQ.exe");
     follow<1>("EasyRPG.dll");
+
+    g_open_stream = patch::import(GetModuleHandleA("POQ.exe"), "MSVCP140.dll", open_stream_name, open_stream);
+
+    if (!g_open_stream)
+        log_line("files: POQ.exe's streams not found, their files read as they are");
 }
 
 }

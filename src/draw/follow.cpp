@@ -15,7 +15,6 @@
 #include "dev/dev.hpp"
 #include "draw/draw.hpp"
 #include "draw/pictures.hpp"
-#include "game/weather.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1710,6 +1709,25 @@ void fill(ddraw::Surface& target, const RECT& area, WORD colour)
         follow::fill(target.gpu, within(target, area), colour);
 }
 
+void particles(BYTE* dbuf, const int* clip, std::span<const Particle> list)
+{
+    const Buf d = dst_of(dbuf);
+    const Rect16 r = clip_of(dbuf, clip);
+
+    if (!d || r.empty())
+        return;
+
+    for (; !list.empty(); list = list.subspan(std::min<size_t>(list.size(), most_particles)))
+    {
+        const auto now = list.first(std::min<size_t>(list.size(), most_particles));
+        auto* op = put<OpParticles>(Kind::particles, d, now.size_bytes());
+
+        op->n = static_cast<u16>(now.size());
+        op->clip = r;
+        std::ranges::copy(now, reinterpret_cast<Particle*>(op + 1));
+    }
+}
+
 void frame(ddraw::Surface& source, const RECT& area)
 {
     if (!source.gpu)
@@ -1734,13 +1752,6 @@ void frame(ddraw::Surface& source, const RECT& area)
 
     op->r = within(source, area);
     op->over = ui::frame();
-
-    if (std::span<const weather::Particle> particles = weather::frame(); !particles.empty())
-    {
-        op->weather = blob_new(particles.size_bytes());
-        op->weather_n = static_cast<int>(particles.size());
-        std::memcpy(op->weather, particles.data(), particles.size_bytes());
-    }
 
     if constexpr (dev_build)
         check_all();

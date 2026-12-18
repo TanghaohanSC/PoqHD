@@ -126,11 +126,11 @@ private:
 };
 
 /* text laid out, kept while it is drawn */
-const font::Line& line_of(const std::wstring& text, int em8)
+const font::Line& line_of(const std::wstring& text, int em8, font::Marks marks)
 {
     constexpr size_t most = 1024;
     static std::unordered_map<std::wstring, font::Line> lines;
-    std::wstring key = text + static_cast<wchar_t>(em8);
+    std::wstring key = text + static_cast<wchar_t>(em8) + static_cast<wchar_t>(marks);
 
     if (auto found = lines.find(key); found != lines.end())
         return found->second;
@@ -138,7 +138,7 @@ const font::Line& line_of(const std::wstring& text, int em8)
     if (lines.size() >= most)
         lines.clear();
 
-    return lines.emplace(std::move(key), font::layout(text, em8 / 8.0f)).first->second;
+    return lines.emplace(std::move(key), font::layout(text, em8 / 8.0f, marks)).first->second;
 }
 
 /* the line with the game's own glyphs: its shadow, then itself */
@@ -195,7 +195,7 @@ void draw_text(const OpText& op, const Target& t)
         text += static_cast<wchar_t>(gl.ch);
 
     int em8 = static_cast<int>(em_game * t.ay * 8 + 0.5f);
-    const font::Line& line = line_of(text, em8);
+    const font::Line& line = line_of(text, em8, text::marks_of(op.cell));
 
     if (line.starts.empty())
         return;
@@ -244,7 +244,7 @@ void draw_label(const Target& t, std::wstring_view text, float x, float y, float
     if (!font::ready() || !g_atlas.tex.make(atlas_size, atlas_size, DXGI_FORMAT_R8_UNORM))
         return;
 
-    const font::Line& line = line_of(std::wstring(text), em8);
+    const font::Line& line = line_of(std::wstring(text), em8, font::Marks::whole);
 
     if (line.starts.empty())
         return;

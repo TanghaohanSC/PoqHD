@@ -70,6 +70,7 @@ An operation names its destination GPU buffer, a clip rectangle (game pixels), a
 | `pixels` runs of one colour | SetPixel, Line, Rectangle (outline) | solid quads, one per run |
 | `dim` kind | Decline (level 1–4: >> level, 5: black), DeclineFast, DeclineByPixelShade (table), Flat/Flat3232 (light map n/8) | what is there multiplied (by the blending); through a table: read and replaced |
 | `text` line | DrawLine, CTextDevice::Out/OutInt (characters painted through CFontBuffer; control characters, a tooltip line's leading tabs, are not text) | DirectWrite glyph runs |
+| `particles` rain streaks, snowflakes | CRAIN::Paint, CSnow::Paint, in place of the drops they paint (`weather_hd`) | a quad each: a streak along its fall, a soft round flake |
 | `picture` | SBMP::Build, the picture constructors drawn into a GPU buffer | the picture drawn opaque |
 | `present` buffer, rect, overlays | the Blt to the primary | the GPU buffer to the swap chain, then the overlays |
 | `create` / `free` GPU buffer | first use, CreateSurface; Release, destructor | allocate / release |
@@ -77,10 +78,9 @@ An operation names its destination GPU buffer, a clip rectangle (game pixels), a
 | `pull` buffer | before the game reads a buffer (release) | read back, 1x 565, into its memory (section 9) |
 | `check` (development) | every so often | compare with a copy of the game's buffer |
 
-Operations are small fixed records in chunks (no allocation per call); a text line's characters and
-a check's pixels follow their operation in the chunk. An operation is put with its fields 0, so a
-field its maker leaves (the frame's weather when there is none) is empty, never an earlier
-operation's bytes. Operations hold no pointers into the game
+Operations are small fixed records in chunks (no allocation per call); a text line's characters, a
+weather paint's particles and a check's pixels follow their operation in the chunk. An operation is
+put with its fields 0, so a field its maker leaves is empty, never an earlier operation's bytes. Operations hold no pointers into the game
 process, only buffer and picture numbers and data of their own: the executor can be moved into a
 64-bit process of its own (the stream over shared memory, pictures in a shared heap), taking the
 redrawn pictures and the GPU buffers out of the game's 32-bit address space.
@@ -172,6 +172,21 @@ black). A redrawn version is fitted to this when it is read (`fit_outline`): its
 original's coverage, its colour carried into the texels of the outline the redrawing left
 see-through. The sprites (`sprite.pak`) stand alone and keep their own redrawn outline.
 
+**Pictures PoqHD adds** (`library.cpp`). A picture's number is its library's first number and
+its place in the library: `Res\Combination.json` lists the game's 14 libraries (name, first number,
+262,144 numbers each; a number's bits 18 to 23 tell its library), POQ.exe reads the list through a
+C++ stream and opens `Res\<name>.lib` for each. PoqHD's own library, `PoqHD\poqhd.lib`, is added to
+the list as the game reads it (`files.cpp` gives a stream its file changed as it gives the others:
+`std::_Fiopen` among POQ.exe's imports), by the name `..\PoqHD\poqhd` and from number 13,631,488,
+the megabyte after the game's last; a list that is not as expected, or no such file, and the list
+is the game's and nothing names the pictures. The file is in the game's format, written by
+`hdart/library.py` (which, as its check, writes all the run pictures of the game's `ResUI.Lib`
+again byte for byte): for each picture the xbm in runs, then the 44-byte record a table names (11
+ints, the xbm's number the seventh). A picture in it has the size the game's have (in the bag
+28x28) and is drawn like them: its redrawn version is found by its hash among the others'. The
+first is 《大众软件》 in the bag (`library::magazine`, named by `tables.cpp`'s item_49), made of the
+cover of the magazine's 13th issue of 2002, the one with the game on it (`hdart/magazine.py`).
+
 **Parts.** Of a picture painted with its alpha channel, the part painted is a picture of its own
 (`pictures::of_alpha`): the fade strip is many cells side by side whose alpha the game rewrites, and
 a part drawn larger than the game's pixels would be mixed at its edge with the cell beside it. Its
@@ -242,7 +257,7 @@ the real mouse, so a dragged item is as large as the scaled window's cells it go
 
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
 of its source. The render thread composes the frame straight in the swap chain's back buffer: that
-source's GPU buffer, then the weather, then the layers in the game's order (windows with their
+source's GPU buffer, then the layers in the game's order (windows with their
 dims, tooltips, the cursor), then the FPS counter (text as the game's is, DirectWrite glyphs drawn
 by the GPU); a video replaces the scene, its frames uploaded from the decoder's own buffers.
 
@@ -386,7 +401,9 @@ the dark; the UI's redrawn pictures are a little lighter or darker in places). A
 than 0.1% of such pixels, or every buffer when the file has anything in it, is saved as
 `<game>\poqhd_check\<buffer>_<w>x<h>_{game,gpu}.png`. A difference outside the UI's redrawn pictures
 means a call not followed, or followed wrongly; or a buffer the GPU leaves alone on purpose (the
-scratch buffers, what is under the cursor: section 7).
+scratch buffers, what is under the cursor: section 7). PoqHD's rain and snow are not the game's
+drops: while it snows the screen's buffer is a few percent off, flake by flake (with `weather_hd=0`
+the game's own drops are drawn, and compared like everything else).
 
 The file `<game>\trace`, `buffer x0 y0 x1 y1 [frames]`, logs every operation executed into that
 rectangle of that buffer for that many frames (1): what drew a pixel, in order, with its picture's
@@ -406,8 +423,8 @@ channels none otherwise than painted with, once what Gfx3D's paint leaves out is
 13: 638,630 pixels).
 
 The file `<game>\time` measures the GPU's time for 10 s (timestamp queries): a frame's on average
-and at worst, by stage (the operations into the GPU buffers, the scene shown, the weather, the
-layers, the rest), and the first frame operation by operation, its dearest twelve logged.
+and at worst, by stage (the operations into the GPU buffers, the scene shown, the layers, the
+rest), and the first frame operation by operation, its dearest twelve logged.
 
 Where the process hangs, what its threads spend their time on and what its memory holds are asked of
 ProcDump, Windows Performance Recorder and VMMap, which need nothing in the DLL; the
@@ -442,8 +459,9 @@ The rest of `src/`:
 * `ddraw/`: DirectDraw as far as the game uses it.
 * `window/`: the game's window, its modes, and the system functions replaced for the game's modules.
 * `game/`: the game's other parts changed: its picture's size, the menus' layout, the settings
-  panel, the files it reads and their mistakes, thumbnails, weather, pacing, camera, the input
-  method, GBK text, the closed multiplayer, 4 GB of address space.
+  panel, the files it reads and their mistakes, the scripts' and the engine's, the pictures added
+  to the game's (`library`), thumbnails, weather,
+  pacing, camera, the input method, GBK text, the closed multiplayer, 4 GB of address space.
 * `sound/` (`docs/audio.md`), `video/`.
 * `base/`: settings, log, files, text, images, patching.
 * `dev/` (development): the pictures saved for the art scripts; the pictures PoqHD reads compared
@@ -487,8 +505,32 @@ original). Each correction:
 * **Silhouettes (flags 0x12).** The game softens a silhouette's edge pixels by hand; the GPU draws
   the silhouette smooth at the buffer's density.
 * **Text.** Drawn in a font at the screen's resolution; control characters the game paints as
-  blanks (a tooltip line's leading tabs) are not text.
+  blanks (a tooltip line's leading tabs) are not text. The game lays its text out by the font's
+  advances (`GetCxFont`), so the font is set as the game's own two are (`font\*.fnt`, measured:
+  a head, a bitmap per code, then each code's advance): its ideographs as tall as the game font's,
+  or as wide where that is less (a script wider than tall would not fit the cells the dialogs are
+  boxed for), and its punctuation marks as the game font of that size sets its own. The 16 high
+  font gives a mark its ink and little more (of an ideograph's 14 pixels ， has 3, ： 4, 。 5), the
+  13 high one a whole cell; a font for Chinese sets every mark on a whole em, with which
+  "属性升级点数：" no longer fits its 95 pixels and the colon went to a line of its own. So for
+  the 16 high font a mark keeps a sixteenth of an em on either side of its ink and no more
+  (`font::Marks`), in the advance the game is given and in the line laid out alike. With `hdtext`
+  off the lines are drawn with the game's own glyphs, read from the SBMP the font builds each in
+  (a member of CFontBuffer at +0x874).
+  The font is the one PoqHD brings, LXGW WenKai GB (its Medium, `PoqHD\fonts`; SIL OFL 1.1), which
+  has every character the game's texts use: the files of that folder are a DirectWrite font
+  collection of their own, not installed, and GDI has them for the game's process, where the input
+  method's window is given the font by its name. The settings' family is looked for among them,
+  then among Windows' fonts; then PoqHD's own, then 微软雅黑.
 * **The UI at its own size.** Windows, tooltips, the cursor and a dragged item at the UI size.
+* **Rain and snow** (`weather.cpp`, `weather_hd`). The game paints a raindrop as an opaque 2x10
+  block, lighter downwards, and a snowflake as a 3x3 block, at whole pixels: blocks of bars and
+  squares on a large screen. Its two paint functions give the GPU the drops instead: a streak along
+  the drop's fall, as long as its way in a tick, as light at its head as the drop's last row and
+  fading to its tail; a soft round flake, half as strong where the block ends. They are drawn into
+  the same buffer at the same point of the frame as the game's, so what the game draws after them
+  (a cutscene's black bars, the windows) is over them. As many as the original has for the
+  picture's area (the game counts for 640, 800 and 1024 wide screens).
 * **Frames.** The newest frame at each refresh, at most a frame late (section 7).
 * **The loop's clock** (`pacing.cpp`, the pacing setting). The game makes a tick every 16 ms, 62.5 a
   second, and draws a frame in each: no display shows those evenly (at 60 Hz, 2.5 a second are never
@@ -524,6 +566,52 @@ original). Each correction:
   nothing. The GPU draws them in their modes. A paint drawn smaller (the map) is averaged over each
   pixel's footprint, not sampled at one point.
 * **Lost devices.** Buffers the game drew once are kept and come back (section 8).
+* **The story's scripts** (`scripts.cpp`). The quests are C++ compiled into EasyRPG.dll, a class for
+  each room, character and thing of the story; a script's mistake is corrected in that code in
+  memory, where it is the code known (the DLL's time stamp and size, then each place's bytes). A
+  string a script gives that is not the one meant is another: of the engine's (the flag `caihua` for
+  `caihuadao`: 长沙 never cleared 采花盗's cave; `taiebaojian` for 泰阿剑's `taiajian` at 骊山's rock;
+  `bifangzhiyui`; the fame a dog's death tells of), or of ours where the engine has none (what 黑暗
+  has on it in 大软老巢 is made of the table's row of 大众软件 and named so, not of 法经's; in the
+  bag it is the magazine, section 5). An exit to an entrance its target's scene has not (始皇墓室 to 骊山's 2, for which
+  the game takes the lowest) leads to the one meant (11, the tomb's door). Five characters' "may it
+  die" methods (slot 10 of their classes' vtables) gave a quest's reward and set its flag at every
+  death, the flag not looked at: they are taken over, and the reward is given once. A table's
+  mistake is mended as the game reads it (`tables.cpp`), and so is a scene's (`scenes.cpp`: its
+  characters' file, `scene\...\*.ONT`, is plain text, each character's place found by the id the
+  script makes it with; three traps at the mouth of 衡山村's cave had a note or nothing for the id
+  and were never made; 始皇陵内城's four gas traps, put in for four of its ropes after the script
+  was written, had the editor's name and no line in the script: they are named, and the room's
+  call that adds 27 ropes adds 23 and the four, `scripts.cpp`; 始皇陵外城's scene has more traps of
+  three kinds than its script adds, and nine with the model of one kind (what is seen) under the
+  name of another (what strikes): seven arrow traps named as boulders, a boulder named as an arrow
+  trap, a rain of burning arrows with a poisoned stake's model. Each is made the kind its place
+  tells, the three that stand in a line and the four of the same run of the file arrow traps, the
+  one alone in a hall's corner a boulder, the one that ends a row of burning arrows from wall to
+  wall one of them; the script's numbers are the scene's so, 23 pits for 22, 13 boulders for 18, 37
+  arrow traps for 23). The engine's own code has three
+  corrections (`engine.cpp`): its text files'
+  lookup by number checks the number (without one's name's number an item ended the game);
+  what takes a quest's things from the team takes those it counted before (by how the id begins,
+  the one held on the cursor too: the hunter of 北地郡 paid for a wolf's bone he then left with
+  the player); and a kill's experience is shared by weights none of which is below 0.05. The
+  person's own weight, with the killed above the person, was written 1 - max(0.05, 0.05 a level)
+  where the companions' is max(0.05, 1 - 0.05 a level): less than nothing from 21 levels on, so a
+  person kept at a low level lost experience whenever a companion killed something far above, and
+  with less than none was of level 99 at once, the level being found by comparing the experience
+  as an unsigned number (now the companions' weight, and signed comparisons). The README lists
+  each of all.
+* **The texts' wrong characters** (`texts.cpp`): one typed for another that sounds or looks like
+  it, one left out or typed twice, a name spelled another way than everywhere else (颖川 for 颍川,
+  赢政 for 嬴政), 191 places, each listed in `docs/text-corrections.md`. A `.dlg` file (the story's
+  pages, what is said in the story, the descriptions) is corrected as the game reads it, with the
+  tables: a head, an index of each number's place, the texts one after the other, each its size,
+  its fields under a key by their sizes and the size again, then how many bytes the texts are; a
+  corrected text is made anew and all that follow are at their new places in the index. What the
+  scripts say is strings of EasyRPG.dll, corrected in memory: in its place where the string is
+  no longer, else it is one of ours and whatever held its address (the DLL's own relocations tell
+  where) holds ours. A room's or a character's path and alias, and a name the engine looks up in a
+  table (严屠夫, the row 严屠户 is made of), are not texts and stay.
 * **The picture's size** (`resolution.cpp`). Any, where the game knew two, up to 8192x4320: a texture
   at feature level 10 is 8192 wide, and the view beside a small map goes no further (below). The view
   of the world is as high as the screen at any width (the game took 720 at 1280 wide, whatever the

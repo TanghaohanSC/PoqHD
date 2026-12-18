@@ -7,11 +7,14 @@
 #include "draw/draw.hpp"
 #include "game/address_space.hpp"
 #include "game/camera.hpp"
+#include "game/engine.hpp"
 #include "game/files.hpp"
 #include "game/menus.hpp"
 #include "game/multiplayer.hpp"
 #include "game/pacing.hpp"
 #include "game/resolution.hpp"
+#include "game/scripts.hpp"
+#include "game/texts.hpp"
 #include "game/thumbs.hpp"
 #include "game/typing.hpp"
 #include "game/weather.hpp"
@@ -93,6 +96,9 @@ void start()
     thumbs::init();
     typing::init();
     files::init();
+    engine::init();
+    scripts::init();
+    texts::init();
     address_space::init();
 
     if constexpr (dev_build)

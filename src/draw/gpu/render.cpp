@@ -25,7 +25,6 @@
 #include "base/text.hpp"
 #include "game/pacing.hpp"
 #include "game/thumbs.hpp"
-#include "game/weather.hpp"
 #include "video/video.hpp"
 
 #include <algorithm>
@@ -56,7 +55,6 @@ std::atomic<bool> g_screenshot;
 std::vector<std::byte> g_routed;        /* the routed operations of the frame being made, in order */
 Buf g_showing;                          /* the buffer the frame is to show pixel for pixel; 0: none, or not so */
 bool g_frame_has;                       /* the frame has what that buffer holds */
-List g_particles;
 Tex g_video;
 std::shared_ptr<const video::Frame> g_video_shown;      /* what g_video holds */
 
@@ -99,19 +97,6 @@ bool draw_video(const std::shared_ptr<const video::Frame>& now, bool* fresh)
     return true;
 }
 
-/* the frame's rain and snow, placed as the buffer shown */
-void draw_weather(const Target& t, std::span<const weather::Particle> particles)
-{
-    if (particles.empty() || (!g_particles.buffer && !g_particles.make(weather::max_particles * sizeof(weather::Particle) / sizeof(Float4))) ||
-        !g_particles.write(std::as_bytes(particles)))
-        return;
-
-    D3D11_RECT all = { 0, 0, t.tex->w, t.tex->h };
-
-    triangles(t, constants_for(t, {}), all, g.vs_particle.get(), g.ps_particle.get(), slot_particles, g_particles,
-        static_cast<int>(particles.size()) * 6, g.over.get());
-}
-
 /* the operations of a route */
 void draw_route(Route route, const Target& t)
 {
@@ -126,7 +111,7 @@ void draw_route(Route route, const Target& t)
     }
 }
 
-/* the game's picture: the buffer shown (has: the frame has it), the weather, the frame's routes */
+/* the game's picture: the buffer shown (has: the frame has it), the frame's routes */
 void draw_game(const OpPresent& op, bool has)
 {
     const Place& p = g_screen.picture;
@@ -149,11 +134,6 @@ void draw_game(const OpPresent& op, bool has)
 
         draw_source(frame, r, *shown, { .cover = Cover::all }, { 1, 1, 0, 0 });
     }
-
-    measure::stage(Stage::weather);
-
-    if (op.weather)
-        draw_weather(frame, { reinterpret_cast<const weather::Particle*>(op.weather), static_cast<size_t>(op.weather_n) });
 
     measure::stage(Stage::layers);
 
@@ -409,7 +389,6 @@ void run(const Step& s)
 
         g_frame_has = false;
         blob_free(op.over);
-        blob_free(op.weather);
         g_routed.clear();
         g_frame++;
         return;
@@ -547,7 +526,6 @@ void release()
     buffers_release();
     paint_release();
     type_release();
-    g_particles = {};
     g_video = {};
     g_video_shown.reset();
     device_release();

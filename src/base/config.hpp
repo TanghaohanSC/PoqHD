@@ -32,9 +32,9 @@ struct Config
     bool window_maximized = false;
 
     std::atomic<bool> hdtext = true;            /* the game's text drawn from a font, else its bitmap font */
-    std::wstring text_font = L"Microsoft YaHei";
+    std::wstring text_font = L"LXGW WenKai GB";   /* the one PoqHD brings (PoqHD\fonts) */
     float text_scale = 1;                       /* relative to the bitmap font's cell */
-    int text_weight = FW_NORMAL;
+    int text_weight = FW_MEDIUM;                /* that font's; of another the nearest it has */
     bool hdart = true;                          /* the redrawn pictures (PoqHD\hdart) */
     std::atomic<bool> weather_hd = true;        /* rain and snow drawn at the display's resolution */
     std::atomic<bool> effect_glow = true;       /* 50% translucent effects blended by brightness */

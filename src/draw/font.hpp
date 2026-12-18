@@ -15,7 +15,10 @@
 namespace draw::font
 {
 
-/* the settings' font (text_font, text_weight) found, or one of Windows's; false: none */
+/* the family of the font PoqHD brings (PoqHD\fonts), the text's unless the settings name another */
+inline constexpr wchar_t default_family[] = L"LXGW WenKai GB";
+
+/* the settings' font (text_font, text_weight) found among PoqHD's and Windows' fonts, or the next best; false: none */
 bool open();
 bool ready();
 
@@ -30,8 +33,21 @@ Metrics metrics();
 /* the height of these characters' ink together, per em; 0: the font has none of them */
 float ink_height(std::wstring_view characters);
 
+/*
+ * The room a punctuation mark takes. A font for Chinese sets its marks
+ * (，。：“（) on a whole em, of which the ink takes a quarter. tight: a mark
+ * keeps a sixteenth of an em on either side of its ink and no more, as a font
+ * does that sets them by their ink (the game's 16 high one: of an ideograph's
+ * 14 pixels ， has 3, ： 4, 。 5, （ 6).
+ */
+enum class Marks : std::uint8_t
+{
+    whole,
+    tight,
+};
+
 /* a character's advance at em pixels, below 0: the font has not got it */
-float advance(wchar_t ch, float em);
+float advance(wchar_t ch, float em, Marks marks);
 
 struct Placed
 {
@@ -47,8 +63,8 @@ struct Line
     std::vector<float> starts;      /* where each character starts, then the end; none: it could not be laid out */
 };
 
-/* text on one line at em pixels */
-Line layout(std::wstring_view text, float em);
+/* text on one line at em pixels, its characters as wide as advance() says */
+Line layout(std::wstring_view text, float em, Marks marks);
 
 /* a glyph's coverage: w x h, its top left pixel at left, top from the pen's pixel on the baseline; w 0: no ink */
 struct Ink

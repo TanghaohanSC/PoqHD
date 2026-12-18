@@ -6,11 +6,13 @@
 
 #include "base/image.hpp"
 #include "ddraw/surface.hpp"
+#include "draw/font.hpp"
 #include "draw/ops.hpp"
 
 #include <windows.h>
 
 #include <filesystem>
+#include <span>
 
 namespace draw
 {
@@ -36,6 +38,9 @@ void shot(BYTE* dbuf, const RECT& r, u32 hash, int scale, const std::filesystem:
 /* dbuf's pixels (a Gfx3D drawing buffer, 16 bits) as the GPU drew them, *pitch their row's bytes; nullptr: none */
 const BYTE* pixels(BYTE* dbuf, int* pitch);
 
+/* rain and snow drawn into dbuf within clip (a GRECT, as a paint's), over what it has: where the game paints its own */
+void particles(BYTE* dbuf, const int* clip, std::span<const Particle> list);
+
 /* everything the GPU buffers hold drawn again by the game, between its next frames: they were resampled, the device was lost (any thread) */
 void repaint();
 
@@ -48,6 +53,7 @@ namespace text
 {
 void init();
 float em_of(int cell);      /* the font's size for the game font's cell height, 0: none */
+font::Marks marks_of(int cell);     /* its marks' room: as the game font of that cell height sets its own */
 }
 
 namespace ui

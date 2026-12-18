@@ -43,13 +43,18 @@ FetchContent_Declare(minhook                    # functions of the game hooked
     URL https://github.com/TsudaKageyu/minhook/archive/refs/tags/v1.3.4.zip
     URL_HASH SHA256=172708123daa0c98d20d3a980b16a50be14af243dc95dee6f79c24193ad010e4
     EXCLUDE_FROM_ALL)
+FetchContent_Declare(nlohmann_json              # the game's list of picture libraries, a JSON file (3.12.0)
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/include.zip
+    URL_HASH SHA256=b8cb0ef2dd7f57f18933997c9934bb1fa962594f701cd5a8d3c2c80541559372
+    SOURCE_SUBDIR none)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.10)          # (MinHook asks for an older one)
-FetchContent_MakeAvailable(openal_soft dr_libs lodepng stb_image_resize wil minhook)
+FetchContent_MakeAvailable(openal_soft dr_libs lodepng stb_image_resize wil minhook nlohmann_json)
 
 # the libraries that are a file or two, compiled as they are
 add_library(third_party STATIC src/third_party.cpp "${lodepng_SOURCE_DIR}/lodepng.cpp")
 target_include_directories(third_party SYSTEM PUBLIC
-    "${openal_soft_SOURCE_DIR}/include" "${dr_libs_SOURCE_DIR}" "${lodepng_SOURCE_DIR}" "${stb_image_resize_SOURCE_DIR}" "${wil_SOURCE_DIR}/include")
+    "${openal_soft_SOURCE_DIR}/include" "${dr_libs_SOURCE_DIR}" "${lodepng_SOURCE_DIR}" "${stb_image_resize_SOURCE_DIR}" "${wil_SOURCE_DIR}/include"
+    "${nlohmann_json_SOURCE_DIR}/single_include")
 target_compile_options(third_party PRIVATE -w)
 set_target_properties(third_party PROPERTIES CXX_EXTENSIONS ON)         # (dr_wav takes wide file names only with them)
 
@@ -108,10 +113,15 @@ add_library(ddraw SHARED exports.def "${SHADERS}"
     src/game/files.cpp
     src/game/game.cpp
     src/game/gbk.cpp
+    src/game/library.cpp
     src/game/menus.cpp
     src/game/multiplayer.cpp
     src/game/pacing.cpp
     src/game/resolution.cpp
+    src/game/engine.cpp
+    src/game/scenes.cpp
+    src/game/scripts.cpp
+    src/game/texts.cpp
     src/game/settings.cpp
     src/game/tables.cpp
     src/game/thumbs.cpp

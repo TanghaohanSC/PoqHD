@@ -391,8 +391,8 @@ float4 ps_video(DV i) : SV_Target
 }
 
 /*
- * Weather particles, 3 float4 each: tail.xy head.xy | width kind | rgba, in
- * game pixels placed as the frame is. Six vertices a particle. Rain: a quad
+ * Weather particles (a Particle), 3 float4 each: tail.xy head.xy | width kind |
+ * rgba, in the target's game pixels. Six vertices a particle. Rain: a quad
  * along tail -> head, uv.x across (-1..1), uv.y along (0..1). Snow: a square
  * around head, uv in -1..1.
  */
@@ -431,7 +431,7 @@ PO vs_particle(uint id : SV_VertexID)
     return o;
 }
 
-float4 ps_particle(PO i) : SV_Target
+Both ps_particle(PO i)
 {
     float a;
 
@@ -443,9 +443,9 @@ float4 ps_particle(PO i) : SV_Target
     else
     {
         float x = saturate(1 - abs(i.uv.x));
-        a = x * x * (3 - 2 * x) * i.uv.y * i.uv.y;
+        a = x * x * (3 - 2 * x) * i.uv.y;
     }
 
     a *= i.col.a;
-    return float4(i.col.rgb * a, a);
+    return both(float4(i.col.rgb * a, a));
 }

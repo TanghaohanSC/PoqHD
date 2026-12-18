@@ -30,6 +30,7 @@ struct
 Tex g_cells;                    /* its cells */
 Tex g_map;                      /* a light map (DimKind::map) */
 Tex g_self;                     /* what a draw reads of its own source */
+List g_particles;               /* an operation's */
 
 /* a buffer drawn into itself: the part px reads of it copied, at the same texels, drawn from */
 bool copy_self(const Target& t, const D3D11_RECT& px, const Float4& map, Source* s)
@@ -155,6 +156,17 @@ void pixels(const OpPixels& op, const Target& t)
         list.push_back({ float4(r.x, r.y, r.x + r.n, r.y + 1), {}, c });
 
     rectangles(t, constants_for(t, op.clip), *px, g.ps_solid.get(), list, nullptr);
+}
+
+void particles(const OpParticles& op, const Target& t)
+{
+    const auto px = pixels_of(t, op.clip);
+    const std::span list(reinterpret_cast<const Particle*>(&op + 1), op.n);
+
+    if (!px || (!g_particles.buffer && !g_particles.make(most_particles * sizeof(Particle) / sizeof(Float4))) || !g_particles.write(std::as_bytes(list)))
+        return;
+
+    triangles(t, constants_for(t, op.clip), *px, g.vs_particle.get(), g.ps_particle.get(), slot_particles, g_particles, op.n * 6, g.over.get());
 }
 
 void dim(const OpDim& op, const Target& t)
@@ -329,6 +341,9 @@ void execute(const Head* h, const Target& t)
     case Kind::text:
         return draw_text(*reinterpret_cast<const OpText*>(h), t);
 
+    case Kind::particles:
+        return particles(*reinterpret_cast<const OpParticles*>(h), t);
+
     default:
         return;
     }
@@ -375,6 +390,7 @@ void paint_release()
     g_cells = {};
     g_map = {};
     g_self = {};
+    g_particles = {};
 }
 
 }

@@ -15,7 +15,7 @@ namespace draw::gpu::measure
 {
 
 /* a frame's stages, as each begins */
-enum class Stage { operations, scene, weather, layers, rest, end };
+enum class Stage { operations, scene, layers, rest, end };
 
 #ifdef POQHD_DEV
 

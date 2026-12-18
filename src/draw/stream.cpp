@@ -173,6 +173,9 @@ Rect16 extent(const Head* h)
         return op->n ? meet(r, op->clip) : Rect16{};
     }
 
+    case Kind::particles:
+        return reinterpret_cast<const OpParticles*>(h)->clip;
+
     default:
         return {};
     }

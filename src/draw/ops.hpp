@@ -61,6 +61,7 @@ enum class Kind : u8
     pixels,         /* single pixels or runs of one colour (SetPixel, Line) */
     dim,            /* what is there darkened (Decline*, Flat) */
     text,           /* a line of the game's text */
+    particles,      /* rain and snow */
     table,          /* a colour table (pixel shade): its matrix */
     grid,           /* the light grid and the light levels' factors */
     present,        /* a buffer shown */
@@ -69,8 +70,8 @@ enum class Kind : u8
     check,          /* development: the game's buffer, to compare with */
 };
 
-/* it draws into its buffer (draw .. text): what a route sends elsewhere */
-constexpr bool draws(Kind k) { return k >= Kind::draw && k <= Kind::text; }
+/* it draws into its buffer (draw .. particles): what a route sends elsewhere */
+constexpr bool draws(Kind k) { return k >= Kind::draw && k <= Kind::particles; }
 
 /*
  * Where an operation into the screen goes while a piece of the UI is painted
@@ -299,6 +300,33 @@ struct OpText
 };
 
 /*
+ * Rain and snow (weather.cpp): a streak from tail to head (kind 0) or a soft
+ * flake at head, width its radius (kind 1), in the buffer's game pixels, over
+ * what is there; as gpu.hlsl reads it. They follow their operation, at most
+ * most_particles.
+ */
+struct Particle
+{
+    float tail[2];
+    float head[2];
+    float width;
+    float kind;
+    float pad[2];
+    float rgba[4];              /* not premultiplied */
+};
+
+inline constexpr int most_particles = 1024;
+
+struct OpParticles
+{
+    Head h;
+    u16 n;
+    u16 pad;
+    Rect16 clip;
+    /* Particle particles[n] */
+};
+
+/*
  * Data too large for a chunk (a check's pixels, a frame's layers), nullptr:
  * none. Made on the game thread, freed by the render thread once the operation
  * that has it is executed.
@@ -362,8 +390,6 @@ struct OpPresent
     Head h;                     /* dst: the buffer shown */
     Rect16 r;                   /* the part of it shown */
     Blob over;                  /* an Over */
-    Blob weather;               /* the frame's rain and snow (weather::Particle), weather_n of them */
-    int weather_n;
 };
 
 /* r of the buffer read back, at its scale, and handed to the thumbnails (src/game/thumbs.cpp) with the rest */
