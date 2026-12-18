@@ -245,11 +245,16 @@ check finds the two buffers different, and each window's own buffer the same.
 **Scale.** A layer is shown at the UI size, around an anchor chosen by the third of the screen its
 window rests in (left, centre, right; top, middle, bottom), so windows in one region keep their
 arrangement; a window larger than the screen at that size is shown as large as fits; a resting
-window is kept on the screen. A hover tooltip of a scaled window is shown by the real mouse, at that
-window's scale. Full-screen windows are not layers. A window's GPU buffer is made for the size the
-window is shown at (section 8), so a scaled window is as sharp as the world; tooltips and the
-cursor, whose operations are kept for the frame, are executed at present straight onto the frame at
-their scale (their translucency over what is really under them).
+window is kept on the screen. A window that slides in begins, in the game, just off the game's
+screen: around an anchor that is not the edge it comes from, that is far off the screen shown (320
+of the game's pixels at 1.5 for the character's window, eleven frames in which nothing is seen), so
+it is put just off the screen as shown when the game begins its slide (`CDialogBox`'s
+`0x1805B0`), a whole count of the game's steps from where it rests. A hover tooltip of a scaled
+window is shown by the real mouse, at that window's scale. Full-screen windows are not layers. A
+window's GPU buffer is made for the size the window is shown at (section 8), so a scaled window is
+as sharp as the world; tooltips and the cursor, whose operations are kept for the frame, are
+executed at present straight onto the frame at their scale (their translucency over what is really
+under them).
 
 **Mouse.** A point over a scaled window is mapped back into the window's own rectangle before the
 game reads it. The cursor layer (the cursor, an item being dragged) is drawn at the UI size around
@@ -603,8 +608,10 @@ original). Each correction:
   each of all.
 * **The texts' wrong characters** (`texts.cpp`): one typed for another that sounds or looks like
   it, one left out or typed twice, a name spelled another way than everywhere else (颖川 for 颍川,
-  赢政 for 嬴政), 191 places, each listed in `docs/text-corrections.md`. A `.dlg` file (the story's
-  pages, what is said in the story, the descriptions) is corrected as the game reads it, with the
+  赢政 for 嬴政), an old spelling or a variant the dictionary knows where the rule is another
+  (好象 for 好像), 401 places, each listed in `docs/text-corrections.md`. A `.dlg` file (the
+  story's pages, what is said in the story, the descriptions, the names) is corrected as the
+  game reads it, with the
   tables: a head, an index of each number's place, the texts one after the other, each its size,
   its fields under a key by their sizes and the size again, then how many bytes the texts are; a
   corrected text is made anew and all that follow are at their new places in the index. What the

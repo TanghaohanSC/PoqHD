@@ -21,6 +21,12 @@
  * at that window's scale; the cursor at the real mouse. A point over a scaled
  * window is mapped back into the window's own rectangle before the game reads
  * it. Full-screen windows are not routed.
+ *
+ * A window that slides in begins just off the screen, the game's: shown
+ * larger around an anchor that is not the edge it comes from, that is far off
+ * the screen shown, and for a while nothing is seen (the character's window,
+ * which rests left of the middle: eleven frames at 1.5). It begins just off
+ * the screen as shown.
  */
 #include "draw/draw.hpp"
 #include "draw/follow.hpp"
@@ -60,6 +66,8 @@ constexpr DWORD cursor_target = 0xA05E0;
 constexpr int cursor_under = 0x40, cursor_which = 0x48;     /* XMOUSE: two DBUFs for what is under it, the one in use */
 constexpr DWORD invalidate_thunk = 0x4381;          /* CUIObject::Invalidate(const GRECT*, BOOL) */
 constexpr DWORD invalidate_target = 0x181590;
+constexpr DWORD animate_thunk = 0x6A1E;             /* CDialogBox: (step, how) it begins to slide or to zoom, in or out */
+constexpr DWORD animate_target = 0x1805B0;
 
 /* the windows' Paint(device, pass) (vtable + D8h): CDialogBox's, and the two that override it */
 constexpr struct
@@ -82,6 +90,10 @@ constexpr int dialog_device = 0x18C;
 constexpr int device_dbuf = 0x04;       /* CGfxRenderDevice: its DBUF */
 constexpr int style_bare = 0x200;       /* it has no buffer of its own to show */
 
+/* how a window is animated: it slides (not: it zooms) from an edge of the screen, in or, with closes, out to it */
+constexpr DWORD slides = 0x40000, closes = 0x10000, at_once = 0x80000;
+constexpr DWORD from_left = 1, from_right = 2, from_top = 4, from_bottom = 8;
+
 /* CToolTipManager: its tooltips, a list as the windows', its first node here */
 constexpr int tips_list = 0x20;
 constexpr int tips_device = 0x18;       /* its scratch (screen size): what is under a tooltip darkened in it */
@@ -95,6 +107,7 @@ using DevicePaint = int __thiscall(BYTE* self, BYTE* dst, int x, int y, int w, i
 using CursorPaint = int __thiscall(BYTE* self, BYTE* dst);
 using DialogGet = int __thiscall(BYTE* self);
 using Invalidate = void __thiscall(BYTE* self, const void* rect, BOOL parent);
+using Animate = int __thiscall(BYTE* self, int step, DWORD how);
 
 bool g_on;
 Paint* g_manager_paint;
@@ -103,6 +116,7 @@ Paint* g_window_paint[std::size(window_paint_at)];
 DevicePaint* g_device_paint;
 CursorPaint* g_cursor_paint;
 Invalidate* g_invalidate;
+Animate* g_animate;
 
 /* where a piece of UI is shown: p -> p x k + (ox, oy) */
 struct Shown
@@ -273,25 +287,43 @@ void hold(BYTE* dialog, float k)
         g_invalidate(dialog, nullptr, FALSE);
 }
 
+Place place_of(BYTE* dialog)
+{
+    return { at<int>(dialog, dialog_x), at<int>(dialog, dialog_y), at<int>(dialog, dialog_w), at<int>(dialog, dialog_h) };
+}
+
+/* where it rests, as large as it is */
+Place rest_of(BYTE* dialog)
+{
+    return { at<int>(dialog, dialog_rest_x), at<int>(dialog, dialog_rest_y), at<int>(dialog, dialog_w), at<int>(dialog, dialog_h) };
+}
+
+/* a window shown at the UI size: one with a buffer of its own that does not fill the screen */
+bool is_layer(BYTE* dialog, Place p)
+{
+    auto [sw, sh] = window::mode();
+    bool whole = p.w >= sw * 9 / 10 && p.h >= sh * 8 / 10;
+
+    return p.w > 0 && p.h > 0 && !whole && !(exe_function<DialogGet>(dialog_style)(dialog) & style_bare);
+}
+
 /* the visible top-level windows that are not full screen */
 void collect()
 {
-    auto [sw, sh] = window::mode();
-    auto is_shown = exe_function<DialogGet>(dialog_is_shown), style = exe_function<DialogGet>(dialog_style);
+    auto is_shown = exe_function<DialogGet>(dialog_is_shown);
 
     g_frame.windows.clear();
 
     each_window([&](BYTE* dialog) {
-        Place p = { at<int>(dialog, dialog_x), at<int>(dialog, dialog_y), at<int>(dialog, dialog_w), at<int>(dialog, dialog_h) };
-        bool whole = p.w >= sw * 9 / 10 && p.h >= sh * 8 / 10;
+        Place p = place_of(dialog);
 
-        if (p.w <= 0 || p.h <= 0 || whole || !is_shown(dialog) || (style(dialog) & style_bare))
+        if (!is_layer(dialog, p) || !is_shown(dialog))
         {
             follow::remade(dbuf_of(at<BYTE*>(dialog, dialog_device)));
             return;
         }
 
-        Shown shown = anchored({ at<int>(dialog, dialog_rest_x), at<int>(dialog, dialog_rest_y), p.w, p.h });
+        Shown shown = anchored(rest_of(dialog));
 
         g_frame.windows.push_back({ dialog, route_new(), p, shown });
         hold(dialog, shown.k);
@@ -299,6 +331,39 @@ void collect()
 
     std::lock_guard lock(g_mouse);
     g_hit = g_frame.windows;
+}
+
+/*
+ * A window begins to slide in: the game has put it just off its screen, at the
+ * edge it comes from. Put where it is just off the screen as shown, a whole
+ * count of steps from where it rests (the game moves it by the step until it
+ * is there or past), and never farther off than the game put it.
+ */
+int __thiscall window_animates(BYTE* self, int step, DWORD how)
+{
+    int result = g_animate(self, step, how);
+    Place p = place_of(self), rest = rest_of(self);
+
+    if (!result || step <= 0 || (how & (slides | closes | at_once)) != slides || !active() || !is_layer(self, p))
+        return result;
+
+    auto [sw, sh] = window::mode();
+    auto [k, ox, oy] = anchored(rest);
+
+    /* the place nearest the rest, steps from it, that is not after (not before) the edge */
+    auto before = [step](float edge, int rest) { return rest - step * static_cast<int>(std::ceil(std::max(rest - edge, 0.0f) / step)); };
+    auto after = [step](float edge, int rest) { return rest + step * static_cast<int>(std::ceil(std::max(edge - rest, 0.0f) / step)); };
+
+    if (how & from_left)
+        at<int>(self, dialog_x) = std::max(p.x, before(-ox / k - p.w, rest.x));
+    else if (how & from_right)
+        at<int>(self, dialog_x) = std::min(p.x, after((sw - ox) / k, rest.x));
+    else if (how & from_top)
+        at<int>(self, dialog_y) = std::max(p.y, before(-oy / k - p.h, rest.y));
+    else if (how & from_bottom)
+        at<int>(self, dialog_y) = std::min(p.y, after((sh - oy) / k, rest.y));
+
+    return result;
 }
 
 int __thiscall manager_paints(BYTE* self, BYTE* device, int pass)
@@ -574,6 +639,11 @@ void init()
 
     if (goes_to(invalidate_thunk, invalidate_target))
         g_invalidate = exe_function<Invalidate>(invalidate_thunk);
+
+    if (goes_to(animate_thunk, animate_target))
+        g_animate = patch::rel32(exe + animate_thunk, window_animates);
+    else
+        log_line("ui: POQ.exe not as expected, a window slides in from where the game puts it");
 
     g_device_paint = patch::pointer(exe + device_paint_slot, device_paints);
     g_tips_paint = patch::pointer(exe + tips_paint_slot, tips_paint);
