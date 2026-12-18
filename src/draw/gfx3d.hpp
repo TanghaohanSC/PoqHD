@@ -63,6 +63,17 @@ struct Classes
 extern Classes g_class;
 extern HMODULE g_module;
 
+enum class Class : u8
+{
+    other,
+    cdd,
+    sbmp,
+    rtbmp,
+};
+
+/* an object's, by its vtable; of a class of the game's (its own CDD, its own SBMP) by DBUF::WhoAmI (game thread) */
+Class class_of(BYTE* o);
+
 bool init();
 
 void* take_thunk(const char* name, void* hook);
@@ -92,9 +103,9 @@ template <class F> F* original(const char* name)
 
 /*
  * Calls into Gfx3D made by a call already followed (CDD::Paint's BltFast, a
- * character's Build and Paint inside CFontBuffer::Paint) or by PoqHD itself:
- * not followed again. Thread-local depth: the outermost call is the one
- * followed.
+ * character's Build and Paint inside CFontBuffer::Paint) or by PoqHD itself
+ * (the development build's reference): not followed again. Thread-local
+ * depth: the outermost call is the one followed.
  */
 struct Inside
 {
@@ -107,20 +118,5 @@ private:
 };
 
 bool inside();      /* in a call being followed (or PoqHD's own) */
-
-/*
- * PoqHD's own calls into Gfx3D (a picture's pixels, its alpha channel's, onto
- * canvases of its own): carried out in every build, not followed.
- */
-struct Own
-{
-    Own();
-    ~Own();
-
-private:
-    Inside in;
-};
-
-bool own();         /* in one of PoqHD's own calls */
 
 }

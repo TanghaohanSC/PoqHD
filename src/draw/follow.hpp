@@ -31,14 +31,11 @@ void draw(BYTE* src, BYTE* dst, int x, int y, int w, int h, int dx, int dy, cons
 /* whether a sw x sh source at dx, dy drawn into dst within x, y, w, h and clip draws anything (Gfx3D returns 1) */
 bool covers(BYTE* dst, int x, int y, int w, int h, int dx, int dy, int sw, int sh, const int* clip);
 
-/*
- * The game's own drawing in a call followed (game: the original): carried out
- * where the game draws (the development build) and for PoqHD's own calls.
- */
+/* the game's own drawing in a call followed (game: the original): carried out where the game draws (the development build) */
 template <class F>
 void reference(F game)
 {
-    if (game_draws || gfx3d::own())
+    if (game_draws)
         game();
 }
 
@@ -53,12 +50,12 @@ void differs(void* caller, int game, bool drawn);
 template <class F>
 int result(bool drawn, F game, void* caller)
 {
-    if (!game_draws && !gfx3d::own())
+    if (!game_draws)
         return drawn;
 
     int r = game();
 
-    if (!gfx3d::own() && (r != 0) != drawn)
+    if ((r != 0) != drawn)
         differs(caller, r, drawn);
 
     return r;

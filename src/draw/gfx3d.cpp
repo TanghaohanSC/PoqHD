@@ -14,7 +14,6 @@ namespace
 {
 
 thread_local int t_depth;
-thread_local int t_own;
 
 std::unordered_map<BYTE*, void*> g_taken;   /* the thunks taken: where they went */
 
@@ -54,6 +53,32 @@ bool init()
     return g_class.sbmp && g_class.rtbmp && g_class.cdd;
 }
 
+Class class_of(BYTE* o)
+{
+    constexpr int who_am_i = 0x34 / 4;      /* DBUF::WhoAmI: CDD 0, SBMP 4 */
+    static std::unordered_map<void*, Class> seen;
+    void* v = vtbl(o);
+
+    if (v == g_class.rtbmp)
+        return Class::rtbmp;
+
+    if (v == g_class.sbmp)
+        return Class::sbmp;
+
+    if (v == g_class.cdd)
+        return Class::cdd;
+
+    if (auto known = seen.find(v); known != seen.end())
+        return known->second;
+
+    const int who = call_virtual<int>(o, who_am_i);
+    const Class c = who == 0 ? Class::cdd : who == 4 ? Class::sbmp : Class::other;
+
+    log_line("draw: class with vtable {} is {}", v, c == Class::cdd ? "a CDD" : c == Class::sbmp ? "an SBMP" : "not known");
+    seen[v] = c;
+    return c;
+}
+
 void* take_thunk(const char* name, void* hook)
 {
     return take_at(exported(name), name, hook);
@@ -87,21 +112,6 @@ Inside::~Inside()
 bool inside()
 {
     return t_depth > 0;
-}
-
-Own::Own()
-{
-    t_own++;
-}
-
-Own::~Own()
-{
-    t_own--;
-}
-
-bool own()
-{
-    return t_own > 0;
 }
 
 }

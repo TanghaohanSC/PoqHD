@@ -148,6 +148,20 @@ it builds again) is a new entry. An entry is freed only when the render thread h
 operation made before it was let go (each entry keeps the stream position of its last use), so an
 operation never draws a picture that has been replaced or reused.
 
+**The original's pixels.** An entry is made from what the game's picture object holds, read by
+PoqHD (`xbm.hpp`), not painted by Gfx3D. The game's library reader (POQ.exe's own) hands Gfx3D a
+picture's data as it is in the file (an "xbm": a 64 byte header, then the alpha channel if it has
+one, then the pixels), and the object Gfx3D makes of it keeps that data and decodes nothing: an
+RTBMP points at its lines of runs (per line a count of bytes that show nothing, a count of bytes of
+pixels and the pixels, until the line is full; each line's offset in a table before them), at its
+alpha channel (a byte a pixel, or in runs of the same form, nothing where there is no run) and
+copies the header; an SBMP has the pixels themselves, those of its key colour showing nothing. All
+500,589 pictures of the game's 22 Libs are RTBMPs, 16 bits, 565, keyed F81F; 6,815 have an alpha
+channel, 4,690 of them in runs. The pixels read are what a redrawn version is found by (FNV-1a over
+them and the size), so they are to be what Gfx3D paints, pixel for pixel: the development build
+paints every picture it reads with Gfx3D as well and compares, and does so for every picture of
+every Lib when asked (section 10): none differs.
+
 **Outline.** A redrawn picture covers exactly the pixels its original covers: the GPU takes the
 coverage from the original's pixel under each point (nearest; an alpha channel filtered only among
 the pixels the original covers), the colour from the redrawn version. The original pictures meet
@@ -160,7 +174,8 @@ see-through. The sprites (`sprite.pak`) stand alone and keep their own redrawn o
 
 **Parts.** Of a picture painted with its alpha channel, the part painted is a picture of its own
 (`pictures::of_alpha`): the fade strip is many cells side by side whose alpha the game rewrites, and
-a part drawn larger than the game's pixels would be mixed at its edge with the cell beside it.
+a part drawn larger than the game's pixels would be mixed at its edge with the cell beside it. Its
+alpha is read at every such paint, as the object has it then, all 8 bits of it (section 13).
 
 **Which object shows which.** An entry is found by the game object's address until the object is
 built again (Build) or gone: a later object at the same address is another picture. Gone means its
@@ -353,8 +368,9 @@ colour equal to the key moved off it by one green step), and the game thread wai
 most, logged) and copies it into the buffer's memory. A buffer is pulled again only if operations
 have gone into it since (a count per GPU buffer).
 
-PoqHD's own uses of Gfx3D (`pictures.cpp`: a picture's pixels, an alpha picture composed on a canvas
-of its own) read what they draw, and run the original in either build (`gfx3d::Own`).
+PoqHD itself calls none of Gfx3D's drawing either: a picture's pixels and its alpha channel are read
+from the picture object's data (section 5). Only the development build's comparisons paint with
+Gfx3D, onto canvases of their own.
 
 Measured in the village, the release build against the previous one (which still drew in software
 as well): the game's CPU time 10.5% of a core standing, 14.4% walking, against 17.8% and 23.6%.
@@ -380,6 +396,15 @@ advances; in brackets what was passed over (section 7).
 The file `<game>\lost` loses the device as a driver's reset does (section 8): the buffers made
 again from their kept copies are logged.
 
+Every picture PoqHD reads from a game object (section 5) is painted by Gfx3D as well, onto a canvas
+of the key colour, and the two compared; its alpha channel against Gfx3D's paint with it on black
+and on white, which tells the alpha it blended with to about a 565 step. A picture not read as
+painted is logged. With the file `<game>\read_check` there, every picture of every `Res\*.lib` is
+made as the game makes it (CreateXBmp) and compared so when the menus make their first picture, a
+line per Lib logged: 500,589 pictures, none read otherwise than painted; of the 6,815 alpha
+channels none otherwise than painted with, once what Gfx3D's paint leaves out is counted (section
+13: 638,630 pixels).
+
 The file `<game>\time` measures the GPU's time for 10 s (timestamp queries): a frame's on average
 and at worst, by stage (the operations into the GPU buffers, the scene shown, the weather, the
 layers, the rest), and the first frame operation by operation, its dearest twelve logged.
@@ -404,6 +429,7 @@ LodePNG (PNG), stb_image_resize (pictures made smaller), WIL (COM pointers and h
 * `text.cpp`, `font.cpp`: lines of text from the characters painted; the font in place of the game's.
 * `ui.cpp`: the window manager, routes, layers, the UI scale, the mouse over scaled windows.
 * `pictures.cpp`: picture entries, hashes, redrawn versions (packs, own files), lifetime.
+* `xbm.cpp`: a picture's pixels and alpha channel read from the game's picture object.
 * `check.cpp` (development): the comparison.
 * `gpu/`, the render thread: `render.cpp` executes the stream and composes the frame, `plan.cpp`
   finds what of it can be seen, `buffers.cpp` the GPU buffers, `paint.cpp` the drawing operations, `textures.cpp` the pictures' textures,
@@ -420,7 +446,8 @@ The rest of `src/`:
   method, GBK text, the closed multiplayer, 4 GB of address space.
 * `sound/` (`docs/audio.md`), `video/`.
 * `base/`: settings, log, files, text, images, patching.
-* `dev/` (development): the pictures saved for the art scripts.
+* `dev/` (development): the pictures saved for the art scripts; the pictures PoqHD reads compared
+  with Gfx3D's paint of them.
 * `third_party.cpp`: the libraries that are a header.
 
 `tools/hlslc.cpp` compiles the shaders while building: the DLL carries their bytecode.
@@ -485,6 +512,13 @@ original). Each correction:
   makes is given to the game as GBK (WM_IME_COMPOSITION's result, as WM_CHAR bytes), the game's own
   encoding: the system would turn it into its code page first, question marks where that is not
   Chinese.
+* **Alpha channels** (`xbm.cpp`, `pictures::of_alpha`). Gfx3D's paint with a picture's alpha
+  channel (the effects: flames, smoke, sparks; the fade strip) blends 4 pixels at a time with the 8
+  bits of it (MMX) and treats what is left of a stretch of pixels, up to 3 at its right end, another
+  way: with the upper 4 bits where the alpha is a byte a pixel, and not at all where it is in runs
+  (4,690 of the effects' pictures: 638,630 of their pixels are never drawn, a row's right end, or
+  all of a detail less than 4 pixels wide, a spark). The GPU draws every pixel with the alpha the
+  picture has.
 * **Scaled paints.** Gfx3D's StretchPaint draws an RTBMP only with flags 0, 1 and 0x100: the others
   the scaled effects (their data's flags) and the text's inline icons (`&2`, `&3`) ask for drew
   nothing. The GPU draws them in their modes. A paint drawn smaller (the map) is averaged over each

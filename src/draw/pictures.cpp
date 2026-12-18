@@ -10,7 +10,12 @@
 #include "base/log.hpp"
 #include "base/text.hpp"
 #include "draw/gfx3d.hpp"
+#include "draw/xbm.hpp"
 #include "game/menus.hpp"
+
+#ifdef POQHD_DEV
+#include "dev/dev.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -59,33 +64,6 @@ std::atomic<int> g_max_texture = 16384;
 u16* canvas_px(BYTE* canvas)
 {
     return canvas ? at<u16*>(canvas, gfx3d::pixels) : nullptr;
-}
-
-/* a canvas of PoqHD's own */
-struct Canvas
-{
-    BYTE* sbmp;
-
-    Canvas(int w, int h) : sbmp(g_create_sbmp(w, h)) {}
-    Canvas(const Canvas&) = delete;
-    Canvas& operator=(const Canvas&) = delete;
-
-    ~Canvas()
-    {
-        if (sbmp)
-            gfx3d::destroy(sbmp);
-    }
-
-    u16* px() const { return canvas_px(sbmp); }
-};
-
-/* the picture painted as Gfx3D does, its top left at x, y */
-void paint(BYTE* paper, const Canvas& canvas, int x, int y, DWORD flags)
-{
-    constexpr int slot = 0x10 / 4;      /* Paint(dst, x, y, flags, clip) */
-    gfx3d::Own own;
-
-    call_virtual<int>(paper, slot, canvas.sbmp, x, y, flags, static_cast<void*>(nullptr));
 }
 
 /* ---- the table ---- */
@@ -581,7 +559,7 @@ int __cdecl create_xbmp(void* data, BYTE** paper)
         return r;
 
     Size size = paper_size(*paper, 2048);
-    std::vector<u16> px = size.w ? pixels_of(*paper, size.w, size.h) : std::vector<u16>();
+    std::vector<u16> px = xbm::pixels(*paper, size.w, size.h);
 
     if (px.empty())
         return r;
@@ -615,7 +593,7 @@ void init()
     for (int i = 0; i < loaders; i++)
         std::thread(loader).detach();
 
-    /* its own canvases (a picture's pixels, a page's background) are not the game's: not followed */
+    /* a page's background is not a canvas the game draws into: not followed */
     g_create_sbmp = gfx3d::original<CreateSbmp>("?CreateSbmp@@YAPAVSBMP@@HH@Z");
     g_create_xbmp = gfx3d::take("?CreateXBmp@@YAHPAXAAPAVVPaper@@@Z", create_xbmp);
 }
@@ -644,21 +622,6 @@ u32 hash_of(std::span<const u16> px, int w, int h)
     return (hash ^ static_cast<u32>(h)) * fnv_prime;
 }
 
-std::vector<u16> pixels_of(BYTE* paper, int w, int h)
-{
-    Canvas canvas(w, h);
-    u16* px = canvas.px();
-
-    if (!px)
-        return {};
-
-    size_t n = static_cast<size_t>(w) * h;
-
-    std::fill_n(px, n, key565);
-    paint(paper, canvas, 0, 0, 0);
-    return { px, px + n };
-}
-
 Pic of_paper(BYTE* paper)
 {
     {
@@ -669,18 +632,22 @@ Pic of_paper(BYTE* paper)
     }
 
     Size size = paper_size(paper, 4096);
-    std::vector<u16> px = size.w ? pixels_of(paper, size.w, size.h) : std::vector<u16>();
+    std::vector<u16> px = xbm::pixels(paper, size.w, size.h);
+
+#ifdef POQHD_DEV
+    dev::read(paper, px, size.w, size.h);
+#endif
 
     return px.empty() ? no_pic : make(paper, std::move(px), size.w, size.h);
 }
 
 /*
- * Painted with its alpha channel (RTBMP 0x100), as this paint shows it: the
- * game rewrites the alpha of some pictures (the fog of war is one black strip
- * whose alpha changes), so it is taken at every such paint: the part shown
- * painted on black and on white. Gfx3D blends 4 pixels at a time with the 8
- * bit alpha (MMX) and the rest of a run with its upper 4 bits: known to about
- * a 565 step, from green: 63 * (256 - alpha) / 256.
+ * With its alpha channel (RTBMP 0x100), as it is at this paint: the game
+ * rewrites the alpha of some pictures (the fog of war is one black strip whose
+ * alpha changes), so it is read at every such paint. It is drawn with as it
+ * is: Gfx3D blends 4 pixels at a time with it (MMX) and the rest of a run, up
+ * to 3 pixels, with its upper 4 bits, or not at all where the alpha is kept in
+ * runs (corrections: docs/architecture.md, 13).
  *
  * The part is a picture of its own: it may be one of many side by side (the
  * strip's cells), and drawn larger its edge is not to be mixed with the next.
@@ -692,44 +659,19 @@ Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh)
     if (!a || vw <= 0 || vh <= 0 || cx < 0 || cy < 0 || cx + vw > a->w || cy + vh > a->h)
         return no_pic;
 
-    Canvas black(vw, vh), white(vw, vh);
-
-    if (!black.px() || !white.px())
-        return no_pic;
-
-    size_t n = static_cast<size_t>(vw) * vh;
-
-    std::fill_n(black.px(), n, 0);
-    std::fill_n(white.px(), n, 0xFFFF);
-    paint(paper, black, -cx, -cy, 0x100);
-    paint(paper, white, -cx, -cy, 0x100);
-
+    const size_t n = static_cast<size_t>(vw) * vh;
     std::vector<u16> px(n);
     std::vector<u8> alpha(n);
 
+    if (!xbm::alpha(paper, cx, cy, vw, vh, alpha))
+        return no_pic;
+
     for (int y = 0; y < vh; y++)
-        for (int x = 0; x < vw; x++)
-        {
-            size_t i = static_cast<size_t>(y) * vw + x;
-            u16 b = black.px()[i], w = white.px()[i];
+        std::copy_n(&a->px[static_cast<size_t>(y + cy) * a->w + cx], vw, &px[static_cast<size_t>(y) * vw]);
 
-            px[i] = a->px[static_cast<size_t>(y + cy) * a->w + x + cx];
-
-            if (px[i] == key565)
-            {
-                if (b != 0 || w != 0xFFFF)
-                    return no_pic;
-
-                continue;
-            }
-
-            int through = (w >> 5 & 63) - (b >> 5 & 63);
-
-            if (through < 0)
-                return no_pic;
-
-            alpha[i] = static_cast<u8>(std::clamp(256 - (through * 256 + 31) / 63, 0, 255));
-        }
+#ifdef POQHD_DEV
+    dev::read_alpha(paper, px, alpha, cx, cy, vw, vh);
+#endif
 
     Key key = { hash_of(px, vw, vh), vw, vh };
 
@@ -891,7 +833,7 @@ u32 hash_of_xbm(void* data)
         return 0;
 
     Size size = paper_size(paper, 2048);
-    std::vector<u16> px = size.w ? pixels_of(paper, size.w, size.h) : std::vector<u16>();
+    std::vector<u16> px = xbm::pixels(paper, size.w, size.h);
 
     gfx3d::destroy(paper);
     return px.empty() ? 0 : hash_of(px, size.w, size.h);

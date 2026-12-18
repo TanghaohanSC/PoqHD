@@ -44,7 +44,7 @@ struct Picture
     u32 hash = 0;
     int w = 0, h = 0;
     std::vector<u16> px;            /* 565, key565 where transparent; none: the slot is free */
-    std::vector<u8> alpha;          /* per pixel alpha 0..255 (painted with its alpha channel), none: it has none */
+    std::vector<u8> alpha;          /* per pixel alpha 0..255 (drawn with its alpha channel), none: it has none */
 
     std::atomic<State> state = State::none;
     const Pack* pack = nullptr;     /* the redrawn version is in a pack */
@@ -63,9 +63,9 @@ void init();
 /* any thread; the entry stays while an operation that draws it is not executed */
 Picture* get(Pic p);
 
-/* a game picture object's (RTBMP, SBMP) entry, made from its pixels if it has none; no_pic: none */
+/* a game picture object's (RTBMP, SBMP) entry, made from its pixels (xbm.hpp) if it has none; no_pic: none */
 Pic of_paper(BYTE* paper);
-/* paper painted with its alpha channel, as this paint shows its part cx, cy, vw, vh: an entry of that part alone */
+/* paper (an RTBMP) with its alpha channel, its part cx, cy, vw, vh as it is now: an entry of that part alone */
 Pic of_alpha(Pic base, BYTE* paper, int cx, int cy, int vw, int vh);
 /* the game object is gone */
 void forget(BYTE* paper);
@@ -73,10 +73,7 @@ void forget(BYTE* paper);
 /* drawn by the operation being made (game thread): its redrawn version asked for, ahead of the render thread */
 void drawn(Pic p);
 
-/* a picture's pixels (565) as Gfx3D paints it onto a canvas of the key colour; none: it can not be */
-std::vector<u16> pixels_of(BYTE* paper, int w, int h);
-
-/* what a redrawn version is found by */
+/* what a redrawn version is found by: its original's pixels (565, key565 where it shows nothing) */
 u32 hash_of(std::span<const u16> px, int w, int h);
 /* the same of the picture an XBM file's data makes, 0: none */
 u32 hash_of_xbm(void* data);

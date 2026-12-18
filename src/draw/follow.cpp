@@ -147,42 +147,11 @@ void obj_reset(Obj& o, bool blank)
     buf_free(o.buf);
     o = { .blank = blank };
 }
+
 /* ---- the classes ---- */
 
-enum class Cls : u8
-{
-    other,
-    cdd,
-    sbmp,
-    rtbmp,
-};
-
-/* by its vtable; the game's subclasses (its own CDD) by DBUF::WhoAmI: CDD 0, SBMP 4 */
-Cls cls_of(BYTE* o)
-{
-    constexpr int who_am_i = 0x34 / 4;
-    static std::unordered_map<void*, Cls> seen;
-    void* v = gfx3d::vtbl(o);
-
-    if (v == gfx3d::g_class.rtbmp)
-        return Cls::rtbmp;
-
-    if (v == gfx3d::g_class.sbmp)
-        return Cls::sbmp;
-
-    if (v == gfx3d::g_class.cdd)
-        return Cls::cdd;
-
-    if (auto known = seen.find(v); known != seen.end())
-        return known->second;
-
-    int who = call_virtual<int>(o, who_am_i);
-    Cls c = who == 0 ? Cls::cdd : who == 4 ? Cls::sbmp : Cls::other;
-
-    log_line("draw: class with vtable {} is {}", v, c == Cls::cdd ? "a CDD" : c == Cls::sbmp ? "an SBMP" : "not known");
-    seen[v] = c;
-    return c;
-}
+using gfx3d::Class;
+using gfx3d::class_of;
 
 ddraw::Surface* surface_of(BYTE* cdd)
 {
@@ -192,7 +161,7 @@ ddraw::Surface* surface_of(BYTE* cdd)
 /* a CDD's GPU buffer, or an SBMP's if it has one; 0: none */
 Buf buf_of(BYTE* dbuf)
 {
-    if (cls_of(dbuf) == Cls::cdd)
+    if (class_of(dbuf) == Class::cdd)
     {
         ddraw::Surface* s = surface_of(dbuf);
 
@@ -658,20 +627,20 @@ bool paint(BYTE* src, BYTE* dst, int x, int y, int w, int h, int sx, int sy, DWO
     if (!follow)
         return true;
 
-    Cls cls = cls_of(src);
+    Class cls = class_of(src);
     Mode m;
 
     if (src[gfx3d::bpp] != 16)
     {
-        not_yet(cls == Cls::rtbmp ? "RTBMP" : "SBMP", flags | 0x8000000, src);
+        not_yet(cls == Class::rtbmp ? "RTBMP" : "SBMP", flags | 0x8000000, src);
         return true;
     }
 
-    if (cls == Cls::rtbmp ? !mode_rtbmp(src, flags, &m) : !mode_dbuf(src, flags, &m))
+    if (cls == Class::rtbmp ? !mode_rtbmp(src, flags, &m) : !mode_dbuf(src, flags, &m))
         return true;
 
     /* a CDD onto a CDD, 0 or 1: DirectDraw's BltFast, 1 opaque (Gfx3D's software copy keys both) */
-    if (cls == Cls::cdd && flags == 1 && cls_of(dst) == Cls::cdd)
+    if (cls == Class::cdd && flags == 1 && class_of(dst) == Class::cdd)
         m.cover = Cover::all;
 
     m.flip = flip;
@@ -704,7 +673,7 @@ bool stretch(BYTE* src, BYTE* dst, int x, int y, int dw, int dh, int sx, int sy,
      * text's icons ask for (drawn, a correction).
      */
     Mode m;
-    bool rtbmp = cls_of(src) == Cls::rtbmp;
+    bool rtbmp = class_of(src) == Class::rtbmp;
 
     if (rtbmp ? !mode_rtbmp(src, flags, &m) : flags > 1)
         return true;
@@ -1430,12 +1399,12 @@ Buf dst_of(BYTE* dbuf)
     if (!dbuf)
         return 0;
 
-    switch (cls_of(dbuf))
+    switch (class_of(dbuf))
     {
-    case Cls::cdd:
+    case Class::cdd:
         return buf_of(dbuf);
 
-    case Cls::sbmp:
+    case Class::sbmp:
     {
         Obj& o = g_obj[dbuf];
 
@@ -1462,10 +1431,10 @@ bool source_of(BYTE* paper, Source* s)
 {
     *s = { 0, no_pic, gfx3d::width(paper), gfx3d::height(paper) };
 
-    Cls c = cls_of(paper);
-    Obj* o = c == Cls::sbmp ? obj_find(paper) : nullptr;
+    Class c = class_of(paper);
+    Obj* o = c == Class::sbmp ? obj_find(paper) : nullptr;
 
-    if (c == Cls::cdd || (o && (o->buf || o->blank)))
+    if (c == Class::cdd || (o && (o->buf || o->blank)))
     {
         s->buf = dst_of(paper);
         return s->buf != 0;
@@ -1802,8 +1771,8 @@ const BYTE* pixels(BYTE* dbuf, int* pitch)
 {
     pull(dbuf);
 
-    Cls c = cls_of(dbuf);
-    Pixels p = c == Cls::cdd ? follow::pixels_of(surface_of(dbuf)) : c == Cls::sbmp ? follow::pixels_of(dbuf) : Pixels{};
+    Class c = class_of(dbuf);
+    Pixels p = c == Class::cdd ? follow::pixels_of(surface_of(dbuf)) : c == Class::sbmp ? follow::pixels_of(dbuf) : Pixels{};
 
     *pitch = p.pitch;
     return p.px;
