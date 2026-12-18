@@ -463,6 +463,17 @@ original). Each correction:
   blanks (a tooltip line's leading tabs) are not text.
 * **The UI at its own size.** Windows, tooltips, the cursor and a dragged item at the UI size.
 * **Frames.** The newest frame at each refresh, at most a frame late (section 7).
+* **The loop's clock** (`pacing.cpp`, the pacing setting). The game makes a tick every 16 ms, 62.5 a
+  second, and draws a frame in each: no display shows those evenly (at 60 Hz, 2.5 a second are never
+  shown). Locked, the main loop's clock counts the display's refreshes in place of the time: a tick
+  every refresh at 60 Hz, every second one at 120, each frame shown as long as every other, the
+  game at 96% of its speed. The loop's wait between ticks is then by that clock too, on a timer as
+  fine as it: its Sleep, which counts the time, woke it before a tick was due, and it drew the frame
+  it had again. A display at a rate that cannot be locked to (144, 165 Hz: the speed would be more
+  than 6% off) is set to the highest rate its mode has that can (120), while a borderless window
+  covers it and the clock is to be locked (`window::fit_display`): only the rate, and its own again
+  when the window is one no more, the setting another, or the game ends (Windows sets it back
+  itself if the game ends in any other way).
 * **The input method** (`typing.cpp`). The game reads its keys as they are pressed and never turned
   the input method off: with a Chinese one every key of play also began a word in the input method's
   window, which the game placed in a corner of the screen. The window has an input method only while

@@ -4,7 +4,8 @@
  * The game believes it runs in an exclusive full screen mode of its own
  * size (a game's, or the menus' page). The window really is a borderless
  * one covering the monitor, or a normal resizable one (Alt+Enter, or 显示方式
- * in the game's settings); the display mode is never changed. The game's
+ * in the game's settings); the display keeps its mode, but for its refresh
+ * rate where the game's clock is to be locked to it (fit_display). The game's
  * picture is shown in the window as large as it fits (picture), and all the
  * game learns of the mouse and of windows' places is translated into its own
  * pixels (hooks.cpp).
@@ -35,6 +36,9 @@ void set_mode(Size size, int depth);
 
 /* between borderless full screen and a window */
 void set_windowed(bool windowed);
+
+/* the display's refresh rate as the pacing setting has it now */
+void fit_display();
 
 /* the window procedure the game set (ours is in front of it) */
 WNDPROC procedure();

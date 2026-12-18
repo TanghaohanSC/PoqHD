@@ -3,6 +3,7 @@
 #include "base/config.hpp"
 #include "base/log.hpp"
 #include "draw/draw.hpp"
+#include "game/pacing.hpp"
 #include "game/resolution.hpp"
 #include "game/typing.hpp"
 #include "video/video.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace window
@@ -35,6 +37,9 @@ Place g_picture;                /* the game's picture in it */
 bool g_placed;                  /* the window has the frame and place of the current window mode */
 bool g_placing;                 /* by us: its WM_SIZE is not the user's */
 bool g_sizing;                  /* the user drags its frame */
+
+std::wstring g_display;         /* the display whose refresh rate is ours for now (its device); empty: none */
+bool g_switching;               /* by us, while the window is being placed: its WM_DISPLAYCHANGE is not to place it */
 
 int width(const RECT& r) { return r.right - r.left; }
 int height(const RECT& r) { return r.bottom - r.top; }
@@ -70,6 +75,15 @@ float shape()
     const Size size = resolution::in_game().size;
 
     return static_cast<float>(size.w) / size.h;
+}
+
+/* a borderless window is all of its monitor */
+bool covers_monitor()
+{
+    RECT r = {};
+    const MONITORINFO on = monitor();
+
+    return GetWindowRect(g_hwnd, &r) && EqualRect(&r, &on.rcMonitor);
 }
 
 /*
@@ -178,6 +192,18 @@ void place_windowed()
         ShowWindow(g_hwnd, SW_MAXIMIZE);
 }
 
+/* a display's mode set (null: its own again); the window stays as it is */
+bool set_display(const std::wstring& device, DEVMODEW* mode)
+{
+    g_switching = true;
+
+    /* (for now, not for good: Windows also sets it back when the process ends, however it ends) */
+    const LONG result = ChangeDisplaySettingsExW(device.c_str(), mode, nullptr, mode ? CDS_FULLSCREEN : 0, nullptr);
+
+    g_switching = false;
+    return result == DISP_CHANGE_SUCCESSFUL;
+}
+
 /* the game's picture as large as it fits, in the middle */
 Place fitted(Size picture, Size client)
 {
@@ -200,6 +226,8 @@ void layout()
         g_client = {};
         return;
     }
+
+    fit_display();
 
     if (!g_placed)
     {
@@ -265,6 +293,10 @@ void destroyed()
 {
     dev_log("exit: window destroyed");
     save_place();
+
+    if (!g_display.empty())
+        set_display(std::exchange(g_display, {}), nullptr);
+
     draw::gpu::stop();
     dev_log("exit: render thread stopped");
     draw::gpu::release();
@@ -375,11 +407,15 @@ std::optional<LRESULT> handle_message(HWND hwnd, UINT message, WPARAM wp, LPARAM
     }
 
     case WM_DISPLAYCHANGE:
-        /* a borderless window covers the monitor's new size */
-        if (!g_config.windowed)
-            g_placed = false;
+        pacing::display_changed();
 
-        layout();
+        /* a borderless window covers the monitor's new size (a window keeps its own, or is given another: WM_SIZE) */
+        if (!g_switching && !g_config.windowed && !covers_monitor())
+        {
+            g_placed = false;
+            layout();
+        }
+
         break;
 
     default:
@@ -530,6 +566,54 @@ void set_windowed(bool windowed)
     ini_write(L"window_mode", windowed);
     g_placed = false;
     layout();
+}
+
+/*
+ * The game's clock can be locked to a display of 60, 120, 180 Hz and so on
+ * (pacing.cpp), not to one of 144 or 165. While it is to be locked and the
+ * window covers the display, a display at such a rate is set to the highest
+ * its mode has that can be locked to (144 Hz: 120); nothing else of the mode
+ * changes. It has its own rate again when the window no longer covers it,
+ * the clock is no longer to be locked, or the game ends.
+ */
+void fit_display()
+{
+    MONITORINFOEXW shows = {};
+    DEVMODEW now = { .dmSize = sizeof(now) }, mode = { .dmSize = sizeof(mode) }, best = {};
+
+    shows.cbSize = sizeof(shows);
+
+    const bool locks = g_hwnd && !g_config.windowed && g_config.pacing == Pacing::locked
+        && GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &shows);
+
+    if (!g_display.empty() && (!locks || g_display != shows.szDevice))
+    {
+        set_display(std::exchange(g_display, {}), nullptr);
+        log_line("window: the display has its own refresh rate again");
+    }
+
+    /* (a rate of 0 or 1 is the display's default, not known) */
+    if (!locks || !g_display.empty() || !EnumDisplaySettingsExW(shows.szDevice, ENUM_CURRENT_SETTINGS, &now, 0)
+        || now.dmDisplayFrequency <= 1 || pacing::refreshes_a_tick(now.dmDisplayFrequency))
+        return;
+
+    for (DWORD i = 0; EnumDisplaySettingsExW(shows.szDevice, i, &mode, 0); i++)
+    {
+        const bool same = mode.dmPelsWidth == now.dmPelsWidth && mode.dmPelsHeight == now.dmPelsHeight && mode.dmBitsPerPel == now.dmBitsPerPel
+            && mode.dmDisplayFlags == now.dmDisplayFlags && mode.dmDisplayOrientation == now.dmDisplayOrientation;
+
+        if (same && mode.dmDisplayFrequency > best.dmDisplayFrequency && pacing::refreshes_a_tick(mode.dmDisplayFrequency))
+            best = mode;
+    }
+
+    if (!best.dmDisplayFrequency || !set_display(shows.szDevice, &best))
+    {
+        log_line("window: the display's {} Hz cannot be locked to, and it has no rate that can", now.dmDisplayFrequency);
+        return;
+    }
+
+    g_display = shows.szDevice;
+    log_line("window: the display's {} Hz cannot be locked to: at {} Hz while the game covers it", now.dmDisplayFrequency, best.dmDisplayFrequency);
 }
 
 /*

@@ -99,6 +99,9 @@ void apply()
     if (now.windowed != before.windowed)
         window::set_windowed(now.windowed);
 
+    /* (the pacing may ask for another refresh rate of the display) */
+    window::fit_display();
+
     if (resolution::choose(now.picture))
         menus::remake_picture();
 
