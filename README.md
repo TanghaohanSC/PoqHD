@@ -203,20 +203,24 @@
 并在运行时修补游戏（Steam 版 POQ.exe）。
 
 ```mermaid
-flowchart LR
-    game["POQ.exe<br>游戏逻辑"]
-    draw["src/draw<br>绘制操作流"]
-    gpu["src/draw/gpu<br>Direct3D 11"]
-    art["PoqHD/hdart<br>高清重绘图"]
-    sound["src/sound<br>OpenAL Soft"]
-    video["src/video<br>Media Foundation"]
-    screen(["屏幕：原生分辨率"])
+flowchart TD
+    game["POQ.exe：游戏"]
+    art["PoqHD/hdart：高清重绘图"]
+    draw["src/draw：绘制操作流"]
+    video["src/video：Media Foundation"]
+    sound["src/sound：OpenAL Soft"]
+    gpu["src/draw/gpu：Direct3D 11"]
+    screen(["屏幕，原生分辨率"])
     device(["声音设备"])
-    game -- "Gfx3D、光照、DirectDraw 的绘制" --> draw --> gpu --> screen
+    game -- "Gfx3D、光照、DirectDraw 的绘制" --> draw
+    game -- "播放视频" --> video
+    game -- "音效库 Mfx、音乐" --> sound
+    draw --> gpu
     art --> gpu
-    game -- "播放视频" --> video --> gpu
-    game -- "音效库 Mfx、音乐" --> sound --> device
-    video -- "视频声音" --> sound
+    video -- "画面" --> gpu
+    video -- "声音" --> sound
+    gpu --> screen
+    sound --> device
 ```
 
 全部是 C++23；已有成熟开源库或 Windows 自带功能能做的事都交给它们（声音 OpenAL Soft、PNG LodePNG、文字 DirectWrite、视频 Media Foundation 等）。
