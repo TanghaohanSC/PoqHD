@@ -7,10 +7,8 @@
  * Chinese (simplified) all of that is garbage.
  *
  * There these functions are replaced for the game's modules (hooks.hpp) by
- * ones that do the same with GBK.
- *
- * Not covered: Chinese typed with an input method comes as WM_CHAR in the
- * system's code page (the game hardly takes any text).
+ * ones that do the same with GBK. (What is typed with an input method comes
+ * as GBK on every system: typing.hpp.)
  */
 #pragma once
 

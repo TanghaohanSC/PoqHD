@@ -114,6 +114,7 @@ add_library(ddraw SHARED exports.def "${SHADERS}"
     src/game/settings.cpp
     src/game/tables.cpp
     src/game/thumbs.cpp
+    src/game/typing.cpp
     src/game/weather.cpp
     src/main.cpp
     src/sound/effects.cpp
@@ -142,7 +143,7 @@ target_compile_options(ddraw PRIVATE -Wall -Wno-unknown-pragmas
 
 add_dependencies(ddraw openal_import)
 target_link_libraries(ddraw PRIVATE third_party minhook "${OPENAL_IMPORT}" delayimp
-    d3d11 dwrite dxgi gdi32 mfplat mfreadwrite mfuuid ole32 synchronization uuid winmm)
+    d3d11 dwrite dxgi gdi32 imm32 mfplat mfreadwrite mfuuid ole32 synchronization uuid winmm)
 target_link_options(ddraw PRIVATE -static -Wl,--enable-stdcall-fixup
     -Wl,--delayload=soft_oal.dll -Wl,--delayload=mfplat.dll -Wl,--delayload=mfreadwrite.dll)
 

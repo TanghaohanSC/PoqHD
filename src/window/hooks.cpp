@@ -3,6 +3,7 @@
 #include "base/config.hpp"
 #include "base/patch.hpp"
 #include "game/gbk.hpp"
+#include "game/typing.hpp"
 #include "window/window.hpp"
 
 #include <span>
@@ -71,6 +72,8 @@ void translate(MSG* message)
 
 BOOL WINAPI peek_message(MSG* message, HWND hwnd, UINT first, UINT last, UINT remove)
 {
+    typing::follow();
+
     const BOOL got = PeekMessageA(message, hwnd, first, last, remove);
 
     if (got)
@@ -81,6 +84,8 @@ BOOL WINAPI peek_message(MSG* message, HWND hwnd, UINT first, UINT last, UINT re
 
 BOOL WINAPI get_message(MSG* message, HWND hwnd, UINT first, UINT last)
 {
+    typing::follow();
+
     const BOOL got = GetMessageA(message, hwnd, first, last);
 
     if (got > 0)

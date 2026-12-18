@@ -92,6 +92,7 @@ struct Target
 {
     const Tex* tex;     /* null: nowhere */
     float ax, ay, bx, by;
+    const Tex* also = nullptr;      /* drawn into with it, pixel for pixel (as large): the frame, while it is to show this buffer */
 };
 
 /* a rectangle of a list (vs_rects): where (the destination's game pixels), its texels, its colour */

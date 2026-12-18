@@ -4,8 +4,10 @@
 #include "base/log.hpp"
 #include "draw/draw.hpp"
 #include "game/resolution.hpp"
+#include "game/typing.hpp"
 #include "video/video.hpp"
 
+#include <imm.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -407,6 +409,18 @@ LRESULT CALLBACK our_procedure(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
         /* (Print Screen comes only as let go) */
         if (wp == static_cast<WPARAM>(g_config.screenshot_key))
             draw::gpu::screenshot();
+
+        break;
+
+    case WM_IME_COMPOSITION:
+        /* what an input method made, to the game as its own text; the rest of the message as it is */
+        if (lp & GCS_RESULTSTR)
+        {
+            for (unsigned char c : typing::composed(hwnd))
+                CallWindowProcA(g_procedure, hwnd, WM_CHAR, c, 1);
+
+            lp &= ~GCS_RESULTSTR;
+        }
 
         break;
 

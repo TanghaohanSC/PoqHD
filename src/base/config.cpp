@@ -100,7 +100,6 @@ void config_load()
     read(L"screenshot_key", c.screenshot_key);
 
     read(L"filter", c.filter);
-    read(L"vsync", c.vsync);
     read(L"frame_pacing", c.pacing);
 
     read(L"window_mode", c.windowed);

@@ -13,6 +13,7 @@
 #include "game/pacing.hpp"
 #include "game/resolution.hpp"
 #include "game/thumbs.hpp"
+#include "game/typing.hpp"
 #include "game/weather.hpp"
 #include "sound/sound.hpp"
 
@@ -90,6 +91,7 @@ void start()
         menus::init();
 
     thumbs::init();
+    typing::init();
     files::init();
     address_space::init();
 

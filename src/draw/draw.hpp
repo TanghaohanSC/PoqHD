@@ -57,6 +57,7 @@ Blob frame();               /* the frame's routes (an Over), a new frame begun *
 void repaint();             /* every window drawn again into its buffer at its next paint, a hidden one when shown (game thread) */
 float scale_now();          /* the UI windows relative to the game's picture */
 POINT mouse_in_window(POINT p);     /* a point of the game's screen: over a scaled window, where it is in the window's own rectangle */
+POINT point_shown(const BYTE* window, POINT p);     /* the other way: a point of a top-level window's own rectangle, where it is shown */
 }
 
 /* the GPU and its render thread (window thread) */

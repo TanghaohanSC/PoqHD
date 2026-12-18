@@ -81,7 +81,23 @@ RV vs_rects(uint id : SV_VertexID)
     return o;
 }
 
-float4 ps_solid(RV i) : SV_Target { return i.col; }
+/*
+ * What is drawn into a GPU buffer goes to a second target with it where there
+ * is one: the frame, while it is to show that buffer (Target::also).
+ */
+struct Both
+{
+    float4 one : SV_Target0;
+    float4 two : SV_Target1;
+};
+
+Both both(float4 c)
+{
+    Both o = { c, c };
+    return o;
+}
+
+Both ps_solid(RV i) { return both(i.col); }
 
 /* ---- colour ---- */
 
@@ -98,6 +114,19 @@ float3 lit(float3 c, float2 p)
         return c;
 
     return saturate(c * (mode.w == 1 ? tlight.SampleLevel(s_lin, p * grid.xy + grid.zw, 0).rgb : lv.yzw));
+}
+
+/* the same on a colour premultiplied, as it stays: the straight colour lit and saturated, times its alpha */
+float3 lit_over(float4 s, float2 p)
+{
+    float3 c = s.rgb;
+
+    [branch] if (mode.w == 1)
+        c = min(c * tlight.SampleLevel(s_lin, p * grid.xy + grid.zw, 0).rgb, s.a);
+    else if (mode.w == 2)
+        c = min(c * lv.yzw, s.a);
+
+    return c;
 }
 
 /*
@@ -156,36 +185,9 @@ float4 src_over(float2 uv, float2 duv, out float outline, out bool shrunk)
     return sum / (n.x * n.y);
 }
 
-/*
- * A source drawn: which of its pixels cover (alpha: the source's, or within
- * the original's outline, as outline_alpha has it, so that a redrawn picture
- * meets the others as the original did), in which
- * colour (mode.y: source, solid, two, grey, mask, scale, table), lit, mixed
- * how with what is there (mode.z: replace, half, level, shade, glow).
- *
- * samples 0: the whole of it (ps_draw). A draw of no outline, not reading what
- * is there, needs less (the render thread chooses: paint.cpp, draw_source): 1,
- * a source not shrunk; 4, one shrunk to half at most, so that it is not aliased.
- */
-float4 draw(DV i, uniform int samples)
+/* a source's sample s in the colour and the mix the modes ask for (draw) */
+float4 mixed(DV i, float4 s, float outline, bool shrunk, uniform bool all)
 {
-    const bool all = samples == 0;
-    float outline = 0;
-    bool shrunk = false;
-    float4 s;
-
-    if (all)
-        s = src_over(i.uv, fwidth(i.uv), outline, shrunk);
-    else if (samples == 1)
-        s = tsrc.SampleLevel(s_lin, i.uv, 0);
-    else
-    {
-        float2 a = fwidth(i.uv) * 0.25, b = float2(a.x, -a.y);
-
-        s = (tsrc.SampleLevel(s_lin, i.uv - a, 0) + tsrc.SampleLevel(s_lin, i.uv + a, 0) + tsrc.SampleLevel(s_lin, i.uv - b, 0) +
-            tsrc.SampleLevel(s_lin, i.uv + b, 0)) / 4;
-    }
-
     float a = s.a;
     float3 c = straight(s);
     uint colour = mode.y, blend = mode.z;
@@ -244,29 +246,73 @@ float4 draw(DV i, uniform int samples)
     return o;
 }
 
-float4 ps_draw(DV i) : SV_Target { return draw(i, 0); }
-float4 ps_draw_one(DV i) : SV_Target { return draw(i, 1); }
-float4 ps_draw_four(DV i) : SV_Target { return draw(i, 4); }
+/*
+ * A source drawn: which of its pixels cover (alpha: the source's, or within
+ * the original's outline, as outline_alpha has it, so that a redrawn picture
+ * meets the others as the original did), in which
+ * colour (mode.y: source, solid, two, grey, mask, scale, table), lit, mixed
+ * how with what is there (mode.z: replace, half, level, shade, glow).
+ *
+ * samples 0: the whole of it (ps_draw). A draw of no outline, not reading what
+ * is there, needs less (the render thread chooses: paint.cpp, draw_source): 1,
+ * a source not shrunk; 4, one shrunk to half at most, so that it is not aliased.
+ * Of those, one in the source's own colour, over what is there or in its
+ * place, is its samples and its light (lit_over): most draws, and the lit
+ * scene, a whole screen in every frame.
+ */
+float4 draw(DV i, uniform int samples)
+{
+    const bool all = samples == 0;
+    float outline = 0;
+    bool shrunk = false;
+    float4 s;
+
+    if (all)
+        s = src_over(i.uv, fwidth(i.uv), outline, shrunk);
+    else if (samples == 1)
+        s = tsrc.SampleLevel(s_lin, i.uv, 0);
+    else
+    {
+        float2 a = fwidth(i.uv) * 0.25, b = float2(a.x, -a.y);
+
+        s = (tsrc.SampleLevel(s_lin, i.uv - a, 0) + tsrc.SampleLevel(s_lin, i.uv + a, 0) + tsrc.SampleLevel(s_lin, i.uv - b, 0) +
+            tsrc.SampleLevel(s_lin, i.uv + b, 0)) / 4;
+    }
+
+    float4 o;
+
+    /* (a branch, so that the rest is not worked out for it) */
+    [branch] if (!all && mode.y == 0 && mode.z == 0)
+        o = float4(lit_over(s, i.p), s.a);
+    else
+        o = mixed(i, s, outline, shrunk, all);
+
+    return o;
+}
+
+Both ps_draw(DV i) { return both(draw(i, 0)); }
+Both ps_draw_one(DV i) { return both(draw(i, 1)); }
+Both ps_draw_four(DV i) { return both(draw(i, 4)); }
 
 /* what is there darkened (DimKind), the factor it is multiplied by: mode.x 0 lv.x, 2 a map's (eighths a pixel, its top left at grid.zw) */
-float4 ps_dim(DV i) : SV_Target
+Both ps_dim(DV i)
 {
-    return mode.x == 0 ? lv.x : tmap.Load(int3((int2)floor(i.p - grid.zw), 0)) / 8.0;
+    return both(mode.x == 0 ? lv.x : tmap.Load(int3((int2)floor(i.p - grid.zw), 0)) / 8.0);
 }
 
 /* what is there through a colour table */
-float4 ps_tint(DV i) : SV_Target
+Both ps_tint(DV i)
 {
     float4 d = tdst.Load(int3(i.pos.xy, 0));
 
-    return float4(tint(straight(d), m0, m1, m2) * d.a, d.a);
+    return both(float4(tint(straight(d), m0, m1, m2) * d.a, d.a));
 }
 
 /* a glyph's coverage (its texels, one a target pixel) in its colour, lv.x of it */
-float4 ps_glyph(RV i) : SV_Target
+Both ps_glyph(RV i)
 {
     float a = tglyph.Load(int3(i.uv, 0)) * lv.x;
-    return float4(i.col.rgb * a, a);
+    return both(float4(i.col.rgb * a, a));
 }
 
 /* ---- the frame ---- */

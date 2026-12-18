@@ -82,7 +82,10 @@ bool copy_texels(const Target& t, const D3D11_RECT& px, const Source& s, const F
 
     D3D11_BOX part = box(px.left + x, px.top + y, px.right + x, px.bottom + y);
 
-    g.ctx->CopySubresourceRegion(t.tex->tex.get(), 0, px.left, px.top, 0, s.tex->tex.get(), 0, &part);
+    for (const Tex* to : { t.tex, t.also })
+        if (to)
+            g.ctx->CopySubresourceRegion(to->tex.get(), 0, px.left, px.top, 0, s.tex->tex.get(), 0, &part);
+
     return true;
 }
 
@@ -127,7 +130,11 @@ void fill(const OpFill& op, const Target& t)
         return;
 
     if (g.ctx1)
-        g.ctx1->ClearView(t.tex->rtv.get(), c.data(), &*px, 1);
+    {
+        for (const Tex* to : { t.tex, t.also })
+            if (to)
+                g.ctx1->ClearView(to->rtv.get(), c.data(), &*px, 1);
+    }
     else
         rectangles(t, constants_for(t, op.r), *px, g.ps_solid.get(), { { { float4(op.r.x0, op.r.y0, op.r.x1, op.r.y1), {}, c } } }, nullptr);
 }

@@ -25,7 +25,6 @@ struct Config
     int screenshot_key = VK_SNAPSHOT;
 
     std::atomic<Filter> filter = Filter::lanczos;
-    bool vsync = false;
     std::atomic<Pacing> pacing = Pacing::standard;
 
     bool windowed = false;                      /* a normal resizable window; else borderless full screen */

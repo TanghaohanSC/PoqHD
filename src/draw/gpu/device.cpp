@@ -141,7 +141,9 @@ void begin(const Target& t, const Constants& c, const D3D11_RECT& px, ID3D11Vert
         g.ctx->Unmap(g.constants.get(), 0);
     }
 
-    g.ctx->OMSetRenderTargets(1, t.tex->rtv.addressof(), nullptr);
+    ID3D11RenderTargetView* const targets[] = { t.tex->rtv.get(), t.also ? t.also->rtv.get() : nullptr };
+
+    g.ctx->OMSetRenderTargets(t.also ? 2 : 1, targets, nullptr);
     g.ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
     g.ctx->RSSetViewports(1, &viewport);
     g.ctx->RSSetScissorRects(1, &px);

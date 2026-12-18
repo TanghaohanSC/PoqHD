@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -537,6 +538,20 @@ POINT mouse_in_window(POINT p)
     }
 
     return p;
+}
+
+POINT point_shown(const BYTE* window, POINT p)
+{
+    bool scaled = active();
+    std::lock_guard lock(g_mouse);
+    auto w = std::ranges::find(g_hit, window, &Window::dialog);
+
+    if (!scaled || w == g_hit.end())
+        return p;
+
+    auto [k, ox, oy] = w->shown;
+
+    return { std::lround(p.x * k + ox), std::lround(p.y * k + oy) };
 }
 
 void init()

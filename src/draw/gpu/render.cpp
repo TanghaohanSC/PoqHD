@@ -8,6 +8,11 @@
  * Nothing is executed before the swap chain takes a frame; then the newest
  * frame there is is shown, and of all the operations up to it those are
  * executed that it, or a later one, shows something of (plan.hpp).
+ *
+ * The buffer that frame shows is as a rule the frame pixel for pixel. What is
+ * drawn into it then goes into the frame with it (a second target of the same
+ * draw), from the operation on that covers it whole: the frame has its picture
+ * when its present comes, with no copy of it.
  */
 #include "draw/gpu/buffers.hpp"
 #include "draw/gpu/measure.hpp"
@@ -28,8 +33,10 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace draw::gpu
@@ -47,6 +54,8 @@ std::atomic<bool> g_run;
 std::atomic<bool> g_screenshot;
 
 std::vector<std::byte> g_routed;        /* the routed operations of the frame being made, in order */
+Buf g_showing;                          /* the buffer the frame is to show pixel for pixel; 0: none, or not so */
+bool g_frame_has;                       /* the frame has what that buffer holds */
 List g_particles;
 Tex g_video;
 std::shared_ptr<const video::Frame> g_video_shown;      /* what g_video holds */
@@ -55,11 +64,9 @@ void device_lost(HRESULT hr);
 
 /* ---- the frame ---- */
 
-/* a playing video in place of the game's frame, as large as it fits; false: none plays */
-bool draw_video(bool* fresh)
+/* a playing video's frame in place of the game's, as large as it fits; false: none plays */
+bool draw_video(const std::shared_ptr<const video::Frame>& now, bool* fresh)
 {
-    auto now = video::frame();
-
     if (!now || !g_video.make(now->w, now->h, DXGI_FORMAT_B8G8R8X8_UNORM))
     {
         g_video_shown.reset();
@@ -119,8 +126,8 @@ void draw_route(Route route, const Target& t)
     }
 }
 
-/* the game's picture: the buffer shown, the weather, the frame's routes */
-void draw_game(const OpPresent& op)
+/* the game's picture: the buffer shown (has: the frame has it), the weather, the frame's routes */
+void draw_game(const OpPresent& op, bool has)
 {
     const Place& p = g_screen.picture;
     const Rect16& r = op.r;
@@ -132,12 +139,16 @@ void draw_game(const OpPresent& op)
     float sx = static_cast<float>(p.w) / (r.x1 - r.x0), sy = static_cast<float>(p.h) / (r.y1 - r.y0);
     float ox = p.x - r.x0 * sx, oy = p.y - r.y0 * sy;
     const Target frame = { &g.frame, sx, sy, ox, oy };
-    const auto shown = source_of(op.h.dst, no_pic, frame);
 
-    if (!shown)
-        return;
+    if (!has)
+    {
+        const auto shown = source_of(op.h.dst, no_pic, frame);
 
-    draw_source(frame, r, *shown, { .cover = Cover::all }, { 1, 1, 0, 0 });
+        if (!shown)
+            return;
+
+        draw_source(frame, r, *shown, { .cover = Cover::all }, { 1, 1, 0, 0 });
+    }
 
     measure::stage(Stage::weather);
 
@@ -201,14 +212,18 @@ void show(const OpPresent* op)
     if (!g.frame)
         return;
 
+    const auto playing = video::frame();
+    const bool has = std::exchange(g_frame_has, false) && op && !playing;
     bool fresh = false;
 
     measure::stage(Stage::scene);
-    g.ctx->ClearRenderTargetView(g.frame.rtv.get(), Float4{ 0, 0, 0, 1 }.data());
 
-    if (!draw_video(&fresh) && op)
+    if (!has)
+        g.ctx->ClearRenderTargetView(g.frame.rtv.get(), Float4{ 0, 0, 0, 1 }.data());
+
+    if (!draw_video(playing, &fresh) && op)
     {
-        draw_game(*op);
+        draw_game(*op, has);
         fresh = true;
     }
 
@@ -220,7 +235,7 @@ void show(const OpPresent* op)
 
     measure::stage(Stage::end);
 
-    HRESULT hr = device_show(g_config.vsync || pacing::locked(), g_config.pacing == Pacing::variable);
+    HRESULT hr = device_show(pacing::locked(), g_config.pacing == Pacing::variable);
 
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         device_lost(hr);
@@ -317,9 +332,46 @@ void device_lost(HRESULT hr)
 
 /* ---- the stream ---- */
 
-/* an operation executed, or (not needed) what came with it let go */
-void run(const Head* h, bool needed)
+/* the buffer a present shows, if the frame is that buffer pixel for pixel; 0: it is not */
+Buf same_as_frame(const OpPresent& op)
 {
+    if (!g.device || !g.frame)
+        return 0;
+
+    const Place& p = g_screen.picture;
+    const Buffer& f = buffer(op.h.dst);
+    const Tex* tex = target_of(op.h.dst).tex;
+    const bool same = tex && tex->w == g.frame.w && tex->h == g.frame.h && p.x == 0 && p.y == 0 && p.w == g.frame.w && p.h == g.frame.h &&
+        op.r.x0 == 0 && op.r.y0 == 0 && op.r.x1 == f.size.w && op.r.y1 == f.size.h;
+
+    return same ? op.h.dst : 0;
+}
+
+/* where an operation into a buffer draws: the buffer, and the frame with it once it shows the same (s covers it whole, or one before did) */
+Target target_for(const Step& s)
+{
+    Target t = target_of(s.h->dst);
+
+    if (s.h->dst != g_showing || !t.tex)
+        return t;
+
+    /* (one that covers whole draws from a buffer, or fills: it does cover if that buffer has a texture) */
+    const bool covers = s.whole && (s.h->kind != Kind::draw || target_of(reinterpret_cast<const OpDraw*>(s.h)->src).tex);
+
+    g_frame_has = (g_frame_has || covers) && t.tex->w == g.frame.w && t.tex->h == g.frame.h;
+
+    if (g_frame_has)
+        t.also = &g.frame;
+
+    return t;
+}
+
+/* an operation executed, or (not needed) what came with it let go */
+void run(const Step& s)
+{
+    const Head* h = s.h;
+    const bool needed = s.needed;
+
     if (h->route)
     {
         auto* bytes = reinterpret_cast<const std::byte*>(h);
@@ -352,6 +404,10 @@ void run(const Head* h, bool needed)
         if (needed && (g.device || remake()))
             present(op);
 
+        if (needed)
+            g_showing = 0;
+
+        g_frame_has = false;
         blob_free(op.over);
         blob_free(op.weather);
         g_routed.clear();
@@ -374,7 +430,7 @@ void run(const Head* h, bool needed)
         if (!needed || !g.device)
             return;
 
-        execute(h, target_of(h->dst));
+        execute(h, target_for(s));
         return buffer_drawn(h);
     }
 }
@@ -392,12 +448,20 @@ bool completes(const std::unique_ptr<Chunk>& c)
 
 void execute_chunks(size_t n, bool shown)
 {
-    for (const Step& s : plan({ g_chunks.data(), n }, shown, g_routed))
+    const auto steps = plan({ g_chunks.data(), n }, shown, g_routed);
+    const auto present = std::ranges::find_if(steps.rbegin(), steps.rend(), [](const Step& s) { return s.h->kind == Kind::present && s.needed; });
+
+    g_showing = present == steps.rend() ? 0 : same_as_frame(*reinterpret_cast<const OpPresent*>(present->h));
+    g_frame_has = false;
+
+    for (const Step& s : steps)
     {
         measure::before(s);
-        run(s.h, s.needed);
+        run(s);
         measure::after(s);
     }
+
+    g_showing = 0;
 
     for (size_t i = 0; i < n; i++)
         done(std::move(g_chunks[i]));

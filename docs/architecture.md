@@ -98,6 +98,11 @@ target's density on whole pixels) is the GPU's copy (CopySubresourceRegion); a f
 its rectangle (ClearView, where the driver has it; a solid quad otherwise). A quad's pixels and its
 scissor are the same set: those whose centres the rectangle holds.
 
+Most draws, the lit scene among them, put the source's own colour over what is there or in its
+place. For those the shader does that and no more: its samples, the light times them (`lit_over`:
+on the premultiplied colour, no division). The other colours and mixes (`mixed`) are arithmetic a
+shader works out for every pixel whether the draw asks for it or not, unless it branches past it.
+
 ## 4. Drawing modes (Gfx3D's flags, each with its GPU form)
 
 Gfx3D chooses a pixel loop by the paint's flags and the source's class. Every one of them has a GPU
@@ -222,10 +227,18 @@ the real mouse, so a dragged item is as large as the scaled window's cells it go
 
 **Present.** The primary has no GPU buffer and no pixels of its own: a Blt onto it is the present
 of its source. The render thread composes the frame straight in the swap chain's back buffer: that
-source's GPU buffer (it has the frame's pixels: a copy; section 8), then
-the weather, then the layers in the game's order (windows with their dims, tooltips, the cursor),
-then the FPS counter (text as the game's is, DirectWrite glyphs drawn by the GPU); a video replaces
-the scene, its frames uploaded from the decoder's own buffers.
+source's GPU buffer, then the weather, then the layers in the game's order (windows with their
+dims, tooltips, the cursor), then the FPS counter (text as the game's is, DirectWrite glyphs drawn
+by the GPU); a video replaces the scene, its frames uploaded from the decoder's own buffers.
+
+**The screen drawn once.** The source has the frame's pixels (section 8), and where the picture
+fills the window the frame is that buffer pixel for pixel. What is drawn into the buffer then goes
+into the frame by the same draw, as a second render target (`Target::also`; a copy or a clear is
+done for both), from the operation on that covers the buffer whole, in play the lit scene: when the
+present comes the frame has the picture, and nothing is copied into it. The buffer keeps its own
+pixels all the same: the game's next frame may draw onto them, or read them (a scene fade's first
+frame). Where the frame is not the buffer (bars beside the picture, a frame whose operations came
+in two parts) the buffer is copied into it.
 
 **One frame a refresh.** The render thread gathers a frame's operations, waits until the swap chain
 takes a frame, and takes what has come meanwhile: the newest frame is shown, at most a
@@ -234,8 +247,10 @@ second). Frames are shown at once: in the swap chain a newer one replaces one no
 takes a second while the first waits for its refresh, and the GPU draws on. Taking one at a time had
 the GPU wait for the display after every frame, a frame's time counted in whole refreshes: one of
 14 ms took three refreshes of a 144 Hz display, 48 frames a second from a GPU idle a third of the
-time. Frames shown each at a refresh (`vsync=1`, the clock locked to the display) would queue there,
-every one a refresh late: those it takes one at a time. Of all that was gathered it then executes what can be seen (`plan.cpp`): what is drawn into
+time. Frames shown each at a refresh (the clock locked to the display: one frame a refresh, none
+replaced) would queue there, every one a refresh late: those it takes one at a time. There is no
+setting to wait for the refresh otherwise: nothing tears either way (the window is composed), it
+would only show every frame later. Of all that was gathered it then executes what can be seen (`plan.cpp`): what is drawn into
 a buffer that is later drawn over whole, with nothing having read it, is passed over. In every frame
 that is the screen's clear and the ground copied onto it before the lit scene covers both; of a
 frame not shown it is nearly all. Executing first and waiting after had each late frame cost a whole
@@ -255,7 +270,14 @@ Measured on the iGPU (AMD Radeon, two compute units), village, with the `time` f
 
 The game's 62 frames a second in each, with the map open over the game too (1440: 14.1 ms a frame,
 17 in those that draw the map anew), and at 6400x3600 (13 ms). This GPU lowers its clock when it
-can: the times are to be compared with each other.
+has time to spare, keeping itself about two thirds busy: the times are to be compared with each
+other, and a change that saves work shows in them only when the GPU is kept busy.
+
+So measured (1440 high in 3840x2160, the lit scene drawn six times a frame): the lit scene took
+4.1 ms and the frame's copy of the screen 1.4. With the shader that does no more than the draw asks
+(section 3) the scene takes 2.85; drawn into the screen's buffer and the frame at once (above) 3.4,
+and there is no copy: 5.5 ms of every frame became 3.5. At 7680x4320 the release build showed 54
+frames a second from a GPU busy all the time; it shows the game's 62 from one busy nine tenths.
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, as sharp as that is.
@@ -394,8 +416,8 @@ The rest of `src/`:
 * `ddraw/`: DirectDraw as far as the game uses it.
 * `window/`: the game's window, its modes, and the system functions replaced for the game's modules.
 * `game/`: the game's other parts changed: its picture's size, the menus' layout, the settings
-  panel, the files it reads and their mistakes, thumbnails, weather, pacing, camera, GBK text, the
-  closed multiplayer, 4 GB of address space.
+  panel, the files it reads and their mistakes, thumbnails, weather, pacing, camera, the input
+  method, GBK text, the closed multiplayer, 4 GB of address space.
 * `sound/` (`docs/audio.md`), `video/`.
 * `base/`: settings, log, files, text, images, patching.
 * `dev/` (development): the pictures saved for the art scripts.
@@ -441,6 +463,17 @@ original). Each correction:
   blanks (a tooltip line's leading tabs) are not text.
 * **The UI at its own size.** Windows, tooltips, the cursor and a dragged item at the UI size.
 * **Frames.** The newest frame at each refresh, at most a frame late (section 7).
+* **The input method** (`typing.cpp`). The game reads its keys as they are pressed and never turned
+  the input method off: with a Chinese one every key of play also began a word in the input method's
+  window, which the game placed in a corner of the screen. The window has an input method only while
+  an edit box that takes text has the keyboard: the control with the focus (`CUIObject::SetFocus`
+  keeps the focused window at `0x555B54` and the control in it at `0x555B50`; the UI's keys go to
+  that control, `0x19DB60`) is a CEditBox or CCombo, shown, and its style neither read only
+  (`0x1000`), nor off (`0x10000`), nor digits (`0x80000`), nor a password (`0x100000`). Its windows are
+  placed under the box as it is shown (at the UI size), what is typed as tall as the box. What it
+  makes is given to the game as GBK (WM_IME_COMPOSITION's result, as WM_CHAR bytes), the game's own
+  encoding: the system would turn it into its code page first, question marks where that is not
+  Chinese.
 * **Scaled paints.** Gfx3D's StretchPaint draws an RTBMP only with flags 0, 1 and 0x100: the others
   the scaled effects (their data's flags) and the text's inline icons (`&2`, `&3`) ask for drew
   nothing. The GPU draws them in their modes. A paint drawn smaller (the map) is averaged over each
