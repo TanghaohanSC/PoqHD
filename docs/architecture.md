@@ -228,9 +228,14 @@ then the FPS counter (text as the game's is, DirectWrite glyphs drawn by the GPU
 the scene, its frames uploaded from the decoder's own buffers.
 
 **One frame a refresh.** The render thread gathers a frame's operations, waits until the swap chain
-takes a frame (one queued), and takes what has come meanwhile: the newest frame is shown, at most a
+takes a frame, and takes what has come meanwhile: the newest frame is shown, at most a
 frame late, the ones before it are not (at 62.5 game frames a second on a 60 Hz display, 2.5 a
-second). Of all that was gathered it then executes what can be seen (`plan.cpp`): what is drawn into
+second). Frames are shown at once: in the swap chain a newer one replaces one not shown yet, so it
+takes a second while the first waits for its refresh, and the GPU draws on. Taking one at a time had
+the GPU wait for the display after every frame, a frame's time counted in whole refreshes: one of
+14 ms took three refreshes of a 144 Hz display, 48 frames a second from a GPU idle a third of the
+time. Frames shown each at a refresh (`vsync=1`, the clock locked to the display) would queue there,
+every one a refresh late: those it takes one at a time. Of all that was gathered it then executes what can be seen (`plan.cpp`): what is drawn into
 a buffer that is later drawn over whole, with nothing having read it, is passed over. In every frame
 that is the screen's clear and the ground copied onto it before the lit scene covers both; of a
 frame not shown it is nearly all. Executing first and waiting after had each late frame cost a whole
@@ -248,9 +253,9 @@ Measured on the iGPU (AMD Radeon, two compute units), village, with the `time` f
 | 1440, 1600 | 3840x2160, full screen | 12.6 ms |
 | 2160 | 3840x2160, full screen | 9.0 ms |
 
-60 frames a second in each; 48 at 1440 with the map open over the game (14.1 ms a frame, 17 in those
-that draw the map anew). This GPU lowers its clock when it can: the times are to be compared with
-each other.
+The game's 62 frames a second in each, with the map open over the game too (1440: 14.1 ms a frame,
+17 in those that draw the map anew), and at 6400x3600 (13 ms). This GPU lowers its clock when it
+can: the times are to be compared with each other.
 
 **Thumbnails.** The redrawn thumbnail beside a save is read back from the GPU buffer the game paints
 the view into for it, as sharp as that is.

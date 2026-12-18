@@ -108,8 +108,9 @@ struct Device
     int max_texture = 0;                        /* the widest and highest (8192 below feature level 11) */
 
     HWND hwnd = nullptr;
-    com_ptr<IDXGISwapChain1> swapchain;
+    com_ptr<IDXGISwapChain2> swapchain;
     wil::unique_handle ready;                   /* the swap chain takes another frame: signalled once for each */
+    UINT ahead = 1;                             /* frames it takes ahead of the display (device_show) */
     bool taking = false;                        /* it has been, and no frame shown since */
     UINT flags = 0;
     bool tearing = false;                       /* a frame can be shown without waiting for the display */

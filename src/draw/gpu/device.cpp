@@ -77,7 +77,7 @@ bool make_swapchain(const Screen& screen)
     com_ptr<IDXGIAdapter> adapter;
     com_ptr<IDXGIFactory2> factory;
     com_ptr<IDXGIFactory5> factory5;
-    com_ptr<IDXGISwapChain2> chain2;
+    com_ptr<IDXGISwapChain1> chain;
     DXGI_ADAPTER_DESC about;
     BOOL tearing = FALSE;
 
@@ -99,14 +99,17 @@ bool make_swapchain(const Screen& screen)
         .Format = bgra,
         .SampleDesc = { 1, 0 },
         .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        .BufferCount = 2,
+        .BufferCount = 3,
         .Scaling = DXGI_SCALING_STRETCH,
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
         .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
         .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0),
     };
 
-    HRESULT hr = factory->CreateSwapChainForHwnd(g.device.get(), screen.hwnd, &desc, nullptr, nullptr, g.swapchain.put());
+    HRESULT hr = factory->CreateSwapChainForHwnd(g.device.get(), screen.hwnd, &desc, nullptr, nullptr, chain.put());
+
+    if (SUCCEEDED(hr))
+        hr = chain->QueryInterface(IID_PPV_ARGS(g.swapchain.put()));
 
     if (FAILED(hr))
     {
@@ -118,13 +121,8 @@ bool make_swapchain(const Screen& screen)
     g.hwnd = screen.hwnd;
     g.flags = desc.Flags;
     g.tearing = tearing;
-
-    if (SUCCEEDED(g.swapchain->QueryInterface(IID_PPV_ARGS(chain2.put()))))
-    {
-        chain2->SetMaximumFrameLatency(1);
-        g.ready.reset(chain2->GetFrameLatencyWaitableObject());
-    }
-
+    g.ready.reset(g.swapchain->GetFrameLatencyWaitableObject());
+    g.ahead = 1;
     return true;
 }
 
@@ -442,13 +440,21 @@ bool device_ready(DWORD most)
         return false;
 
     if (!g.taking)
-        g.taking = !g.ready || WaitForSingleObject(g.ready.get(), most) == WAIT_OBJECT_0;
+        g.taking = WaitForSingleObject(g.ready.get(), most) == WAIT_OBJECT_0;
 
     return g.taking;
 }
 
 HRESULT device_show(bool at_refresh, bool tear)
 {
+    /*
+     * Frames shown at once replace one another in the swap chain: it takes a
+     * second while the first waits for its refresh, so the GPU draws on. Frames
+     * shown each at a refresh would queue there: one at a time.
+     */
+    if (UINT ahead = at_refresh ? 1 : 2; ahead != g.ahead && SUCCEEDED(g.swapchain->SetMaximumFrameLatency(ahead)))
+        g.ahead = ahead;
+
     g.taking = false;
     return g.swapchain->Present(at_refresh ? 1 : 0, tear && g.tearing && !at_refresh ? DXGI_PRESENT_ALLOW_TEARING : 0);
 }
