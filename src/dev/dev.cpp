@@ -5,6 +5,7 @@
 #include "base/log.hpp"
 #include "base/patch.hpp"
 #include "base/text.hpp"
+#include "dev/console.hpp"
 #include "draw/gfx3d.hpp"
 #include "draw/pictures.hpp"
 #include "draw/xbm.hpp"
@@ -151,6 +152,13 @@ public:
 
     size_t count() const { return saved.size(); }
 
+    bool there() const
+    {
+        std::error_code error;
+
+        return is_directory(path, error);
+    }
+
 private:
     Path path;
     std::mutex mutex;
@@ -279,12 +287,14 @@ void check_libraries()
 int __cdecl create_xbmp(void* data, BYTE** paper)
 {
     static Folder dump(g_config.game / L"hdart_dump");
+    static const bool dumped = dump.there();        /* asked for by the folder */
     static std::once_flag libraries;
     const int result = g_create(data, paper);
 
     if (result && *paper && menus::shown())
     {
-        dump.save(*paper);
+        if (dumped)
+            dump.save(*paper);
         std::call_once(libraries, [] {
             save_libraries();
             check_libraries();
@@ -455,6 +465,7 @@ void read_alpha(BYTE* rtbmp, std::span<const draw::u16> px, std::span<const draw
 void init()
 {
     g_create = patch::import(reinterpret_cast<HMODULE>(exe), "Gfx3D.dll", create_name, create_xbmp);
+    console::init();
 }
 
 }

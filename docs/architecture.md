@@ -435,6 +435,40 @@ Where the process hangs, what its threads spend their time on and what its memor
 ProcDump, Windows Performance Recorder and VMMap, which need nothing in the DLL; the
 `ddraw.dll+offset` of an address is found in `build\dev\ddraw.map`.
 
+The development build is also the one to play with when something wrong is to be found. Its log's
+lines begin with the time of day (a screenshot's name has the time too), and the logs of its earlier
+runs are kept, `<game>\poqhd_logs\<when last written>.log`, the newest 30: the release build has the
+one log, begun again at each start. What it writes besides, it writes only where asked: by the files
+above, by the folder `<game>\hdart_dump` (every picture the menus make saved there as
+`<hash>_<w>x<h>.png`, the hash its redrawn version is found by), by `<game>\hdart_lib\libs.txt` (the
+pictures of the Libs it names).
+
+The story's scripts are tried through the engine's own command line (`dev/console.cpp`). EasyRPG.dll
+carries out lines of text, its makers' commands among them (`goto <room>`, `flag <name> <value>`,
+`create <class>` for a character or a thing of the story, `team <id>` for a companion,
+`experience <points>`, `c_changeint <attribute> <by>`, `kill <id> 4`, `objlist`; `help`), for a
+person with rights enough. (A level gained so brings its points as any does: they are spent in the
+character's window, its 升级 button, which opens the skills' window with its + buttons, or by
+`c_extrause2 player <skill's alias> <points>`; a skill is put into a quick slot by a click on its
+picture and a click on the slot, and taken into the hand by the slot's key. `movepos player <x> <y>
+0 0` walks the hero as a script does, the view staying where it is; `create` makes a character
+the scene does not show; `experience <points>` sets the player's whole experience.) Four lines are
+ours, for what the engine has no command: `item <alias> [<level>]` makes the item of a row of the
+tables (the engine's own maker of them, by the row's alias) where the player is and takes it;
+`set <number> <name> <value>` sets a number of any object (`HP_MAX`, `HP`, `DP`: the game shows it
+when the engine next tells it); `slay <dying> <killer> [<how>]` has an object die by another's hand
+through the engine's own function, which shares the experience (a companion as the killer: what the
+hero gets of a kill not his own; a monster inside a thing of the room, as a 兵马俑 in its statue,
+shares none); `hear on|off` logs every message between the game and the engine, those that are not
+text with their numbers (`$528 <object> <HP% and BD% as two words> <HP and HP_MAX as two words> …`
+is how the game learns of an enemy's health: the bar is drawn from the percentage, which the engine
+works out of the whole numbers, so it is right above 65,535 too).
+`tools/console.ps1 '<line>'` sends one to the game (WM_COPYDATA to a window of the DLL's); it is
+carried out as the player's with those rights, by the game's thread that speaks to the engine, after
+that thread's next refresh of it (USER_Refresh, every 0.77 s; not while the game is paused or in a
+dialogue), and what the engine says to it is in the log. So a quest's state is set and its place
+reached without a saved game there.
+
 ## 11. Code
 
 C++23 (clang, libc++, no exceptions, no RTTI), built with CMake. What maintained libraries do is

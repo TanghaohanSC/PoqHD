@@ -1,9 +1,15 @@
 /*
- * The log, <game>\poqhd.log (UTF-8), begun again at each start.
+ * The log, <game>\poqhd.log (UTF-8), begun again at each start with the
+ * version and the build.
  *
  *   log_line("sound: {}, {} Hz", name, rate);
  *
  * Any thread. Nothing is written before log_open.
+ *
+ * The development build is the one played with to find what is wrong: its
+ * lines begin with the time of day (a screenshot's name has it too), and the
+ * logs of its earlier runs are kept, <game>\poqhd_logs\<when last written>.log,
+ * the newest 30.
  */
 #pragma once
 

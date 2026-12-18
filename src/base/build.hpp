@@ -4,6 +4,11 @@
  */
 #pragma once
 
+#include <string_view>
+
+/* the project's (CMakeLists.txt): what the packages are named by */
+inline constexpr std::string_view version = POQHD_VERSION;
+
 #ifdef POQHD_DEV
 inline constexpr bool dev_build = true;
 #else

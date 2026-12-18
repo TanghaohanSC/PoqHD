@@ -311,7 +311,7 @@ flowchart TD
 | `src/video/` | 视频（Media Foundation 播放 MP4） |
 | `src/game/` | 游戏其他部分的改动：`resolution` 分辨率，`menus`、`pages` 16:9 菜单排版，`settings` 游戏设置面板里的补丁设置，`files`、`tables`、`scenes` 读取时改正数据表和场景文件的错误，`library` PoqHD 自己添加的图片（接在游戏图片库之后的 `PoqHD\poqhd.lib`），`scripts`、`engine` 改正任务脚本和引擎自身的错误，`texts` 改正文本里的错别字，`thumbs` 存档缩略图，`weather` 高清雨雪，`pacing` 帧同步，`camera` 镜头平移，`typing` 输入法只在输入框里打开，`gbk` 非中文系统的文字，`multiplayer` 已关闭的多人服务，`address_space` 4 GB 内存 |
 | `src/base/` | 共用部分：设置、日志、文件、文字编码、图片、修补函数 |
-| `src/dev/` | 仅开发版（不发布）：导出图片给重绘脚本；开发版还照常运行游戏自己的 CPU 绘制，作为对照检查的基准 |
+| `src/dev/` | 仅开发版（不发布）：`console` 是引擎的指令入口，配合 `tools/console.ps1` 向游戏发引擎自带的开发指令（`goto` 换地图、`flag` 改任务标记、`create` 造人物和剧情道具、`team` 加队友、`experience` 设经验、`c_changeint` 改属性等）和补丁自己加的几条（`item` 按代号造数据表里的任意道具，`set` 改任意对象的属性，`slay` 让一个对象被另一个击杀并按引擎的规则分经验，`hear` 把游戏和引擎之间的每条消息记入日志），不靠存档就能测任务脚本和引擎的结算；导出图片给重绘脚本；开发版还照常运行游戏自己的 CPU 绘制，作为对照检查的基准 |
 | `tools/hlslc.cpp` | 编译时把着色器编译进 DLL（着色器模型 4.0） |
 | `docs/` | 绘制核心、声音接管的设计（英文）；原版错误每一处的位置与改法（`fixes.md`）；文本错别字的修正清单（`text-corrections.md`） |
 | `hdart/` | 生成重绘图和高清视频的脚本（`upscale.py` 菜单放大、`world_upscale.py` 游戏图片批量放大、`world_pak.py` 打包、`relayout.py` 拼成 16:9 页面、`settings_panel.py` 加高游戏设置面板、`video_encode.py` 视频编码、`magazine.py` 道具《大众软件》的图片、`library.py` 把添加的图片打包成游戏格式的图片库、`common.py` 共用部分）。Real-ESRGAN、FLUX.1 Fill 和 ffmpeg 不在仓库里；工作文件夹和工具文件夹默认在仓库旁边的 `hdart`、`tools`（环境变量 `POQHD_WORK`、`POQHD_TOOLS`） |

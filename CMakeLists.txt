@@ -139,6 +139,7 @@ add_library(ddraw SHARED exports.def "${SHADERS}"
     src/window/window.cpp)
 if(POQHD_DEV)
     target_sources(ddraw PRIVATE
+        src/dev/console.cpp
         src/dev/dev.cpp
         src/draw/check.cpp
         src/draw/gpu/measure.cpp)
@@ -146,7 +147,8 @@ endif()
 set_target_properties(ddraw PROPERTIES PREFIX "")
 target_include_directories(ddraw PRIVATE src "${PROJECT_BINARY_DIR}/generated")
 # Windows 10 and later, as Steam
-target_compile_definitions(ddraw PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN $<$<BOOL:${POQHD_DEV}>:POQHD_DEV>)
+target_compile_definitions(ddraw PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN
+    POQHD_VERSION="${PROJECT_VERSION}" $<$<BOOL:${POQHD_DEV}>:POQHD_DEV>)
 
 # no destructor runs at exit: releasing Direct3D under the loader lock, the other threads gone, can hang it
 target_compile_options(ddraw PRIVATE -Wall -Wno-unknown-pragmas
