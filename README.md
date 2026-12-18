@@ -254,7 +254,7 @@ cmake --build --preset release
 
 ## 许可证
 
-本仓库代码以 [MIT 许可证](LICENSE) 发布。编译进 `ddraw.dll` 的第三方库（不在仓库里，编译时下载）：
+本仓库的代码、脚本和文档以 [PolyForm Noncommercial 1.0.0](LICENSE) 发布：可以自由使用、修改和再分发，但不得用于商业用途；再分发时附上这份许可证（或它的网址）和其中以 `Required Notice:` 开头的版权声明。编译进 `ddraw.dll` 的第三方库（不在仓库里，编译时下载）：
 
 - [LodePNG](https://github.com/lvandeve/lodepng)（zlib 许可证）
 - [dr_wav](https://github.com/mackron/dr_libs) 0.14.6（公有领域或 MIT-0）
